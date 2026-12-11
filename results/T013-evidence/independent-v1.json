@@ -1,0 +1,42 @@
+{
+  "provenance": "Python stdlib json.dumps(sort_keys=True,separators=(',',':')), hashlib.sha256, struct and zlib; independently authored fixed UUIDs, opaque black RGBA f32 tile; no production save/capture/hash helper",
+  "manifest": {
+    "blobs": [
+      {"hash":"bd669af2c58e0e0514054fb764d4cb7df06a1491ec8071a9e3bcb203cbd0591d","kind":"State","length":629},
+      {"hash":"e4b1e7c8d772574a4e647ab9f3dd7515f7efaeda9b7daf9015d3d28f12354777","kind":"LinearPixels","length":32}
+    ],
+    "preview": "merged-srgb8-v1",
+    "project": {
+      "current":{"names":{},"root":{"blob":"bd669af2c58e0e0514054fb764d4cb7df06a1491ec8071a9e3bcb203cbd0591d","length":629,"sources":["86303786431ee3772d8b56d9c9d95945217519a206126b8bbb3d691f916d21c6"],"state":"e04184b0be92f7830a03857009e2afa8d04899cf1ca2e6590cf615167639ef3e"}},
+      "cursor":0,"document":"00000000-0000-4000-8000-000000000001","generation":0,"history":[],
+      "index_hash":"363f9fd9d86196c6d6bbaaaad4dab34b9f71f3631dfb2ed86bc0785b51a1a130",
+      "limits":{"roots":10000,"snapshots":1000},
+      "project_hash":"529e91f5bfeb2961127b0084e89742554dcdb723acc8eccd72adb3be43434a0e",
+      "revision":0,"state_hash":"e04184b0be92f7830a03857009e2afa8d04899cf1ca2e6590cf615167639ef3e","version":1
+    },
+    "required_features":["committed-project-v1","rgba-f32-rec2020","typed-state-v1"],
+    "save_id":"00000000-0000-4000-8000-000000000003",
+    "schema":{"major":1,"minor":0},
+    "sources":[{
+      "channels":4,"height":1,"id":"86303786431ee3772d8b56d9c9d95945217519a206126b8bbb3d691f916d21c6",
+      "identity":{"decode":null,"engine":"core","engine_version":"1","input_profile":null,"orientation":1,"warnings":[]},
+      "original":null,"provenance":"independent",
+      "tiles":[{"byte_length":32,"channels":4,"coord":{"mip":0,"x":0,"y":0},"hash":"e4b1e7c8d772574a4e647ab9f3dd7515f7efaeda9b7daf9015d3d28f12354777","height":1,"width":1}],
+      "width":1
+    }]
+  },
+  "state": {
+    "canvas":{"dpi_x":300.0,"dpi_y":300.0,"height":1,"width":1},
+    "layers":{"00000000-0000-4000-8000-000000000002":{
+      "blend":"Normal","clipped_to":null,"id":"00000000-0000-4000-8000-000000000002",
+      "kind":{"Raster":{"edits":[],"ops":[],"source":"86303786431ee3772d8b56d9c9d95945217519a206126b8bbb3d691f916d21c6"}},
+      "locked":false,"mask":null,"name":"Independent","opacity":1.0,
+      "transform":[1.0,0,0,0,1.0,0,0,0,1.0],"visible":true
+    }},
+    "metadata":{"fields":{},"original_exif":null,"original_iptc":null,"original_xmp":null},
+    "profiles":{"input":null,"output":null,"proof":null},
+    "roots":["00000000-0000-4000-8000-000000000002"],"selection":null
+  },
+  "tile_hex":"564c595354494c4501000100010004010000000000000000000000000000803f",
+  "png_hex":"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489000000017352474201d9c92c7f0000000d49444154789c63606060f80f00010401005fe5c34b0000000049454e44ae426082"
+}

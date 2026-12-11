@@ -1,0 +1,11 @@
+[package]
+name = "visualysium-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = "1.25.2"
+visualysium-core.workspace = true
+wgpu.workspace = true

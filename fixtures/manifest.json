@@ -1,0 +1,340 @@
+{
+  "schema_version": 1,
+  "task": "T006/att-001",
+  "purpose": "I0 baseline inputs and bootstrap header evidence; not codec/feature acceptance",
+  "policy": "Immutable input bytes; revisions require new hashes and independent observations. Never regenerate to satisfy a failing product test.",
+  "fixtures": [
+    {
+      "path": "fixtures/raw/nikon-d70s-bayer.nef",
+      "bytes": 5193213,
+      "sha256": "6c46f9854033e7623ebbb5de8c951df6762ca44f05d45035ccc5cb7e9f4e5692",
+      "origin": "original-camera",
+      "license": "CC0-1.0",
+      "source": "https://raw.pixls.us/getfile.php/1117/nice/Nikon%20-%20D70s%20-%2012bit%2012bit%20compressed%20%28Lossy%20%28type%201%29%29%20%283:2%29.NEF",
+      "catalogue_row": [
+        "Nikon",
+        "D70s",
+        "12bit 12bit compressed (Lossy (type 1)) (3:2)",
+        6.12,
+        "",
+        "<a href='https://creativecommons.org/publicdomain/zero/1.0/' title='Creative Commons 0 - Public Domain' class='cc'>co</a>",
+        "2017-02-19",
+        "<a href='https://raw.pixls.us/getfile.php/1117/nice/Nikon - D70s - 12bit 12bit compressed (Lossy (type 1)) (3:2).NEF'>Nikon - D70s - 12bit 12bit compressed (Lossy (type 1)) (3:2).NEF</a><div class='checksumdata'><span title='sha256 Checksum'>6c46f9854033e7623ebbb5de8c951df6762ca44f05d45035ccc5cb7e9f4e5692</span>&nbsp;(4.95MB)</div>",
+        "<a target='_blank' href='https://raw.pixls.us/getfile.php/1117/exif/RAW_NIKON_D70S.NEF.exif.txt'>exifdata</a>"
+      ],
+      "published_sha256": "6c46f9854033e7623ebbb5de8c951df6762ca44f05d45035ccc5cb7e9f4e5692",
+      "container": "NEF",
+      "camera": {
+        "make": "Nikon",
+        "model": "D70s",
+        "firmware": "Ver.1.00",
+        "firmware_basis": "LibRaw idata.software, not an independently parsed firmware tag",
+        "cfa": "Bayer",
+        "filters": 505290270,
+        "xtrans": "000000000000000000000000000000000000"
+      },
+      "width": 3039,
+      "height": 2014,
+      "raw_width": 3040,
+      "raw_height": 2014,
+      "depth": 12,
+      "channels": "CFA mosaic",
+      "alpha": "none",
+      "profile": "camera-native, no RGB working profile assumed",
+      "reference": {
+        "tool": "direct LibRaw 0.21.2-Release",
+        "method": "open_file header inspection and unpack of original CFA mosaic; reference_raw.cpp; no developed RGB claim",
+        "properties": {
+          "version": "0.21.2-Release",
+          "make": "Nikon",
+          "model": "D70s",
+          "software": "Ver.1.00 ",
+          "raw_width": "3040",
+          "raw_height": "2014",
+          "width": "3039",
+          "height": "2014",
+          "filters": "505290270",
+          "raw_bps": "12",
+          "maximum": "4095",
+          "xtrans": "000000000000000000000000000000000000",
+          "mosaic_min": "0",
+          "mosaic_max": "4095",
+          "mosaic_distinct_codes": "681"
+        }
+      },
+      "product_decode_status": "unimplemented; header probe only"
+    },
+    {
+      "path": "fixtures/raw/fujifilm-xe1-xtrans.raf",
+      "bytes": 26146816,
+      "sha256": "0fa01fa1a674bcfa40f659225b4e66c5bedf15d2f78407ca1966dc8f38cd0e9f",
+      "origin": "original-camera",
+      "license": "CC0-1.0",
+      "source": "https://raw.pixls.us/getfile.php/3098/nice/Fujifilm%20-%20X-E1%20-%2012bit%2012bit%20uncompressed%20%283:2%29.RAF",
+      "catalogue_row": [
+        "Fujifilm",
+        "X-E1",
+        "12bit 12bit uncompressed (3:2)",
+        16.83,
+        "",
+        "<a href='https://creativecommons.org/publicdomain/zero/1.0/' title='Creative Commons 0 - Public Domain' class='cc'>co</a>",
+        "2019-04-22",
+        "<a href='https://raw.pixls.us/getfile.php/3098/nice/Fujifilm - X-E1 - 12bit 12bit uncompressed (3:2).RAF'>Fujifilm - X-E1 - 12bit 12bit uncompressed (3:2).RAF</a><div class='checksumdata'><span title='sha256 Checksum'>0fa01fa1a674bcfa40f659225b4e66c5bedf15d2f78407ca1966dc8f38cd0e9f</span>&nbsp;(24.94MB)</div>",
+        "<a target='_blank' href='https://raw.pixls.us/getfile.php/3098/exif/DSCF6490.RAF.exif.txt'>exifdata</a>"
+      ],
+      "published_sha256": "0fa01fa1a674bcfa40f659225b4e66c5bedf15d2f78407ca1966dc8f38cd0e9f",
+      "container": "RAF",
+      "camera": {
+        "make": "Fujifilm",
+        "model": "X-E1",
+        "firmware": "Digital Camera X-E1 Ver2.70",
+        "firmware_basis": "LibRaw idata.software, not an independently parsed firmware tag",
+        "cfa": "X-Trans",
+        "filters": 9,
+        "xtrans": "110112112110201021112110110112021201"
+      },
+      "width": 4952,
+      "height": 3288,
+      "raw_width": 5120,
+      "raw_height": 3288,
+      "depth": 12,
+      "channels": "CFA mosaic",
+      "alpha": "none",
+      "profile": "camera-native, no RGB working profile assumed",
+      "reference": {
+        "tool": "direct LibRaw 0.21.2-Release",
+        "method": "open_file header inspection and unpack of original CFA mosaic; reference_raw.cpp; no developed RGB claim",
+        "properties": {
+          "version": "0.21.2-Release",
+          "make": "Fujifilm",
+          "model": "X-E1",
+          "software": "Digital Camera X-E1 Ver2.70",
+          "raw_width": "5120",
+          "raw_height": "3288",
+          "width": "4952",
+          "height": "3288",
+          "filters": "9",
+          "raw_bps": "12",
+          "maximum": "4095",
+          "xtrans": "110112112110201021112110110112021201",
+          "mosaic_min": "0",
+          "mosaic_max": "4094",
+          "mosaic_distinct_codes": "3847"
+        }
+      },
+      "product_decode_status": "unimplemented; header probe only"
+    },
+    {
+      "path": "fixtures/images/ramp16.tiff",
+      "bytes": 4328,
+      "sha256": "a99fdd5a617bf5d5caf32511a09f2ab4604d96bbcbee542ff534725174d5fddc",
+      "origin": "mathematical",
+      "license": "CC0-1.0",
+      "source": "tests/acceptance/prepare_fixtures.py",
+      "container": "TIFF",
+      "width": 32,
+      "height": 16,
+      "depth": 16,
+      "channels": "RGBA",
+      "alpha": "straight, A=(197*i)%65536",
+      "profile": "untagged; nominal sRGB primaries and transfer; numeric code ramp, no transform",
+      "formula": "i=y*32+x; R=127*i; G=65535-127*i; B=(313*i)%65536; A=(197*i)%65536",
+      "reference": {
+        "tool": "ffmpeg",
+        "method": "decode rgba64le and compare every sample byte to mathematical input",
+        "decoded_sha256": "650c8d6d6a8ee6d2760e23cc7a2de24451dc7cf3696b222e5ea90ebac86b16a8",
+        "exact": true,
+        "tool_version": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+      },
+      "product_decode_status": "unimplemented; no product pixel assertion"
+    },
+    {
+      "path": "fixtures/images/ramp16.png",
+      "bytes": 4213,
+      "sha256": "3ca00132718cbe99feb3d9ca6ef50610469a702c0853d03fcb7ae131fee603d8",
+      "origin": "mathematical",
+      "license": "CC0-1.0",
+      "source": "tests/acceptance/prepare_fixtures.py",
+      "container": "PNG",
+      "width": 32,
+      "height": 16,
+      "depth": 16,
+      "channels": "RGBA",
+      "alpha": "straight, A=(197*i)%65536",
+      "profile": "untagged; nominal sRGB primaries and transfer; numeric code ramp, no transform",
+      "formula": "i=y*32+x; R=127*i; G=65535-127*i; B=(313*i)%65536; A=(197*i)%65536",
+      "reference": {
+        "tool": "ffmpeg",
+        "method": "decode rgba64le and compare every sample byte to mathematical input",
+        "decoded_sha256": "650c8d6d6a8ee6d2760e23cc7a2de24451dc7cf3696b222e5ea90ebac86b16a8",
+        "exact": true,
+        "tool_version": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+      },
+      "product_decode_status": "unimplemented; no product pixel assertion"
+    },
+    {
+      "path": "fixtures/images/signed-float.exr",
+      "bytes": 955,
+      "sha256": "1b7ce77c126baca4fdb58843c65587390b51647cf5142c15a1c11a15586170cc",
+      "origin": "mathematical",
+      "license": "CC0-1.0",
+      "source": "tests/acceptance/prepare_fixtures.py",
+      "container": "EXR",
+      "width": 8,
+      "height": 4,
+      "depth": 32,
+      "channels": "RGBA FLOAT",
+      "alpha": "straight A=(i%4)/4",
+      "profile": "untagged scene-linear; nominal Rec.2020 primaries; no chromaticities attribute or conversion",
+      "formula": "i=y*8+x; R=(i%8-2)/4; G=(i%8)/4; B=2-(i%8)/4; A=(i%4)/4",
+      "reference": {
+        "tool": "ffmpeg",
+        "method": "decode gbrapf32le and compare every FLOAT byte, including negative and >1 values",
+        "decoded_sha256": "376fe4f943d423b5cc8bdeed3eb99716da5809e85c8fa1219da50ed147ce9917",
+        "exact": true,
+        "tool_version": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+      },
+      "product_decode_status": "unimplemented; no product pixel assertion"
+    },
+    {
+      "path": "fixtures/images/ramp10.heic",
+      "bytes": 1074,
+      "sha256": "45a4643d8db1acf99790f378c5cc523d00aa51fad2137c3d0102118181fb97ef",
+      "origin": "mathematical-derived",
+      "license": "CC0-1.0",
+      "source": "fixtures/images/ramp16.png",
+      "container": "HEIC",
+      "width": 32,
+      "height": 16,
+      "depth": 10,
+      "channels": "YCbCr + alpha",
+      "alpha": "straight; independent decode observed",
+      "profile": "nclx primaries=1 (BT.709), transfer=13 (sRGB), matrix=6; input untagged assumed sRGB",
+      "formula": "lossy q90 10-bit derivative of ramp16.png; no exact-pixel or 16-bit preservation claim",
+      "reference": {
+        "tool": "libheif 1.17.6 with explicit x265/aom plugins",
+        "method": "heif-info and actual heif-convert decode; dimensions checked with ffprobe",
+        "info": "MIME type: image/heic\nmain brand: heic\ncompatible brands: mif1, heic, miaf\n\nimage: 32x16 (id=1), primary\n  colorspace: YCbCr, 4:2:0\n  bit depth: 10\n  color profile: nclx\n  alpha channel: yes \n  depth channel: no\nmetadata:\n  none\ntransformations:\n  crop: left=0 top=0 right=32 bottom=48\nregion annotations:\n  none\nproperties:\n",
+        "decoded_stream": {
+          "programs": [],
+          "streams": [
+            {
+              "width": 32,
+              "height": 16,
+              "pix_fmt": "rgba64be"
+            }
+          ]
+        },
+        "encoder_inventory": "HEIC encoders:\n- x265 = x265 HEVC encoder (3.5+1-f0c1022b6) [default]\nAVIF encoders:\n- aom = AOMedia Project AV1 Encoder v3.8.2 [default]\nJPEG encoders:\nJPEG 2000 encoders:\nUncompressed encoders:\n- uncompressed = uncompressed [default]\n",
+        "encoder_id": "x265"
+      },
+      "product_decode_status": "unimplemented; header probe only"
+    },
+    {
+      "path": "fixtures/images/ramp10.avif",
+      "bytes": 661,
+      "sha256": "03bf71c6cf82a2b0a4e73425e520f3fa2b7a130389f2ffba122f3fe88929fbdf",
+      "origin": "mathematical-derived",
+      "license": "CC0-1.0",
+      "source": "fixtures/images/ramp16.png",
+      "container": "AVIF",
+      "width": 32,
+      "height": 16,
+      "depth": 10,
+      "channels": "YCbCr + alpha",
+      "alpha": "straight; independent decode observed",
+      "profile": "nclx primaries=1 (BT.709), transfer=13 (sRGB), matrix=6; input untagged assumed sRGB",
+      "formula": "lossy q90 10-bit derivative of ramp16.png; no exact-pixel or 16-bit preservation claim",
+      "reference": {
+        "tool": "libheif 1.17.6 with explicit x265/aom plugins",
+        "method": "heif-info and actual heif-convert decode; dimensions checked with ffprobe",
+        "info": "MIME type: image/avif\nmain brand: avif\ncompatible brands: avif, mif1, miaf\n\nimage: 32x16 (id=1), primary\n  colorspace: YCbCr, 4:4:4\n  bit depth: 10\n  color profile: nclx\n  alpha channel: yes \n  depth channel: no\nmetadata:\n  none\ntransformations:\n  none\nregion annotations:\n  none\nproperties:\n",
+        "decoded_stream": {
+          "programs": [],
+          "streams": [
+            {
+              "width": 32,
+              "height": 16,
+              "pix_fmt": "rgba64be"
+            }
+          ]
+        },
+        "encoder_inventory": "HEIC encoders:\n- x265 = x265 HEVC encoder (3.5+1-f0c1022b6) [default]\nAVIF encoders:\n- aom = AOMedia Project AV1 Encoder v3.8.2 [default]\nJPEG encoders:\nJPEG 2000 encoders:\nUncompressed encoders:\n- uncompressed = uncompressed [default]\n",
+        "encoder_id": "aom"
+      },
+      "product_decode_status": "unimplemented; header probe only"
+    },
+    {
+      "path": "fixtures/icc/linear-rec2020.icc",
+      "bytes": 568,
+      "sha256": "45c64847685529ccc556b33b0a5e0a0019bb2dc24394f3732426011b38c92169",
+      "origin": "mathematical",
+      "license": "CC0-1.0",
+      "source": "tests/acceptance/prepare_fixtures.py",
+      "container": "ICC",
+      "profile": "RGB linear Rec.2020 D65, gamma 1 per channel",
+      "whitepoint": [
+        0.3127,
+        0.329,
+        1
+      ],
+      "primaries": [
+        [
+          0.708,
+          0.292,
+          1
+        ],
+        [
+          0.17,
+          0.797,
+          1
+        ],
+        [
+          0.131,
+          0.046,
+          1
+        ]
+      ],
+      "trc_gamma": [
+        1,
+        1,
+        1
+      ],
+      "reference": {
+        "tool": "LittleCMS 2.14",
+        "method": "cmsCreateRGBProfile, save, reopen and verify RGB signature"
+      },
+      "product_decode_status": "fixture only; no colour-transform claim"
+    },
+    {
+      "path": "fixtures/fonts/copyright",
+      "bytes": 3859,
+      "sha256": "63d3ba759d12804c5b31a9d5940d855c1820d1f5999e6b0872eb1c7ff045fbc9",
+      "origin": "installed-license",
+      "license": "Bitstream-Vera and Debian packaging GPL-2+",
+      "source": "/usr/share/doc/fonts-dejavu-core/copyright",
+      "container": "text",
+      "reference": {
+        "tool": "copy",
+        "method": "installed package copyright retained verbatim",
+        "installed_package": "fonts-dejavu-core\t2.37-8"
+      }
+    },
+    {
+      "path": "fixtures/fonts/DejaVuSans.ttf",
+      "bytes": 759720,
+      "sha256": "ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280",
+      "origin": "installed-font",
+      "license": "Bitstream-Vera; DejaVu changes public domain",
+      "source": "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "container": "TrueType",
+      "license_file": "fixtures/fonts/copyright",
+      "reference": {
+        "tool": "fc-scan",
+        "method": "fontconfig parses family/style/version",
+        "output": "DejaVu Sans\nBook\n155320\n",
+        "installed_package": "fonts-dejavu-core\t2.37-8"
+      }
+    }
+  ]
+}

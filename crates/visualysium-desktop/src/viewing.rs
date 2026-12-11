@@ -1,0 +1,640 @@
+use crate::{
+    canvas::{display_pixel, DisplayFrame, MAX_DISPLAY_BYTES},
+    view::RenderRegion,
+};
+use std::{
+    collections::VecDeque,
+    fs::{File, Metadata},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use visualysium_core::{limits, CancelToken, LinearFrame, ResourceLimits};
+use visualysium_formats::{decode_for_viewing, ViewingRaster};
+
+const MAX_RETAINED_BYTES: usize = 192 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    identity: [u64; 3],
+    times: [i64; 4],
+}
+
+impl From<Metadata> for FileStamp {
+    fn from(meta: Metadata) -> Self {
+        Self {
+            identity: [meta.dev(), meta.ino(), meta.len()],
+            times: [
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSource {
+    pub path: PathBuf,
+    pub dimensions: [u32; 2],
+    stamp: FileStamp,
+}
+
+impl ViewSource {
+    pub fn open(&self) -> Result<File, String> {
+        let file = File::open(&self.path).map_err(|e| e.to_string())?;
+        self.validate(&file)?;
+        Ok(file)
+    }
+
+    pub fn validate(&self, file: &File) -> Result<(), String> {
+        let opened = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
+        let current = FileStamp::from(std::fs::metadata(&self.path).map_err(|e| e.to_string())?);
+        if opened != self.stamp || current != self.stamp {
+            return Err(
+                "The photo changed on disk. Reopen the file to view its latest contents.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub struct ViewedPhoto {
+    pub source: ViewSource,
+    pub fit: DisplayFrame,
+    pub decoded: Option<Arc<ViewingRaster>>,
+}
+
+pub(crate) struct FitRenderer {
+    try_gpu: bool,
+    gpu: Option<visualysium_gpu::FitPacker>,
+}
+
+impl FitRenderer {
+    pub(crate) fn new() -> Self {
+        Self {
+            try_gpu: std::env::var_os("VISUALYSIUM_WGPU_VIEW").is_some_and(|value| value == "1"),
+            gpu: None,
+        }
+    }
+
+    fn pack(&mut self, frame: &LinearFrame, cancel: &CancelToken) -> Option<DisplayFrame> {
+        if frame.pixels().len() < 4 * 1024 * 1024 || cancel.check().is_err() {
+            return None;
+        }
+        if std::mem::take(&mut self.try_gpu) {
+            let started = Instant::now();
+            match visualysium_gpu::FitPacker::new() {
+                Ok(gpu) => {
+                    if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
+                        eprintln!("open_probe viewer_gpu_adapter={}", gpu.adapter_name());
+                    }
+                    self.gpu = Some(gpu);
+                }
+                Err(error) => report_gpu_fallback(&error),
+            }
+            super::loading_stage("viewer_gpu_init", started);
+        }
+        let gpu = self.gpu.as_ref()?;
+        let result = gpu.pack(frame, &limits::Resources::default(), cancel).and_then(|packed| {
+            if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
+                for (stage, elapsed) in [
+                    ("viewer_gpu_upload", packed.upload),
+                    ("viewer_gpu_compute_copy", packed.compute_and_copy),
+                    ("viewer_gpu_readback", packed.readback),
+                ] {
+                    eprintln!("open_probe stage={stage} us={}", elapsed.as_micros());
+                }
+            }
+            DisplayFrame::reserved(
+                frame.width(), frame.height(), frame.width() as usize * 4,
+                packed.rgba, packed.reservation,
+            )
+        });
+        match result {
+            Ok(display) => Some(display),
+            Err(error) => {
+                if cancel.check().is_ok() {
+                    report_gpu_fallback(&error);
+                    self.gpu = None;
+                }
+                None
+            }
+        }
+    }
+}
+
+fn report_gpu_fallback(error: &str) {
+    if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
+        eprintln!("open_probe viewer_gpu_fallback={error}");
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WarmFits(VecDeque<(u32, ViewedPhoto)>);
+
+impl WarmFits {
+    const CACHE_BYTES: usize = 48 * 1024 * 1024;
+    const CACHE_ENTRIES: usize = 8;
+
+    pub(crate) fn open(
+        &mut self,
+        path: &Path,
+        edge: u32,
+        use_warm_fit: bool,
+        renderer: &mut FitRenderer,
+        cancel: &CancelToken,
+    ) -> Result<Option<ViewedPhoto>, String> {
+        cancel.check().map_err(|e| e.to_string())?;
+        self.0.retain(|(_, cached)| cached.source.path.parent() == path.parent());
+        if use_warm_fit {
+            let started = Instant::now();
+            if let Some(cached) = self.take_current(path, edge) {
+                self.remember(edge, cached.source.clone(), cached.fit.clone());
+                super::loading_stage("viewer_warm_fit_hit", started);
+                return Ok(Some(cached));
+            }
+        }
+        let photo =
+            open_with_limits(path, edge, &ResourceLimits::default(), Some(renderer), cancel)?;
+        if let Some(photo) = photo.as_ref().filter(|_| use_warm_fit) {
+            self.remember(edge, photo.source.clone(), photo.fit.clone());
+        }
+        Ok(photo)
+    }
+
+    pub(crate) fn warm(&mut self, path: &Path, edge: u32, cancel: &CancelToken) {
+        if cancel.check().is_err() {
+            return;
+        }
+        self.0.retain(|(cached_edge, photo)| {
+            *cached_edge == edge && photo.source.path.parent() == path.parent()
+        });
+        if let Some(cached) = self.take_current(path, edge) {
+            self.0.push_back((edge, cached));
+            return;
+        }
+        let mut resources = limits::Resources::default();
+        resources.cpu = limits::ResourcePool::bounded_by(320 << 20, resources.cpu)
+            .expect("adjacent photo CPU budget");
+        // The TIFF and JPEG decoders validate the possible RGBA float size
+        // before allocating native samples. The actual CPU charge is capped above.
+        let limits = ResourceLimits::new(32_000_000, 512 << 20, 96 << 20)
+            .expect("adjacent photo decode limits")
+            .with_resources(resources);
+        let started = Instant::now();
+        let Ok(Some(photo)) = open_with_limits(path, edge, &limits, None, cancel) else {
+            return;
+        };
+        if cancel.check().is_ok() {
+            self.remember(edge, photo.source, photo.fit);
+            super::loading_stage("viewer_warm_fit", started);
+        }
+    }
+
+    fn remember(&mut self, edge: u32, source: ViewSource, fit: DisplayFrame) {
+        let bytes = fit.as_ref().len();
+        if bytes > Self::CACHE_BYTES {
+            return;
+        }
+        while self.0.len() >= Self::CACHE_ENTRIES
+            || self.0.iter().map(|(_, entry)| entry.fit.as_ref().len()).sum::<usize>()
+                + bytes > Self::CACHE_BYTES
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back((edge, ViewedPhoto { source, fit, decoded: None }));
+    }
+
+    fn take_current(&mut self, path: &Path, edge: u32) -> Option<ViewedPhoto> {
+        let index = self.0.iter().position(|(cached_edge, photo)| {
+            *cached_edge == edge && photo.source.path == path
+        })?;
+        let (_, photo) = self.0.remove(index)?;
+        photo.source.open().ok()?;
+        Some(photo)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DecodedPhotos(VecDeque<(ViewSource, Arc<ViewingRaster>)>);
+
+impl DecodedPhotos {
+    pub(crate) fn get(&mut self, source: &ViewSource) -> Option<Arc<ViewingRaster>> {
+        let index = self.0.iter().position(|(cached, _)| cached == source)?;
+        let entry = self.0.remove(index)?;
+        let pixels = entry.1.clone();
+        self.0.push_back(entry);
+        Some(pixels)
+    }
+
+    pub(crate) fn remember(&mut self, source: &ViewSource, pixels: Arc<ViewingRaster>) {
+        let bytes = pixels.retained_bytes();
+        if bytes > MAX_RETAINED_BYTES {
+            return;
+        }
+        self.remove(&source.path);
+        while self.0.len() >= WarmFits::CACHE_ENTRIES
+            || self.0.iter().map(|(_, pixels)| pixels.retained_bytes()).sum::<usize>() + bytes
+                > MAX_RETAINED_BYTES
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back((source.clone(), pixels));
+    }
+
+    pub(crate) fn remove(&mut self, path: &Path) {
+        self.0.retain(|(source, _)| source.path != path);
+    }
+
+    pub(crate) fn retain_folder(&mut self, path: &Path) {
+        self.0.retain(|(source, _)| source.path.parent() == path.parent());
+    }
+}
+
+pub(crate) fn supports(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff"]
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
+#[cfg(test)]
+fn open(
+    path: &Path,
+    edge: u32,
+    cancel: &CancelToken,
+) -> Result<Option<ViewedPhoto>, String> {
+    open_with_limits(path, edge, &ResourceLimits::default(), None, cancel)
+}
+
+fn open_with_limits(
+    path: &Path,
+    edge: u32,
+    limits: &ResourceLimits,
+    renderer: Option<&mut FitRenderer>,
+    cancel: &CancelToken,
+) -> Result<Option<ViewedPhoto>, String> {
+    if !supports(path) {
+        return Ok(None);
+    }
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let stamp = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
+    let started = Instant::now();
+    let Some(decoded) =
+        decode_for_viewing(&mut file, Some(edge), limits, cancel).map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    super::loading_stage("viewer_decode", started);
+    let source = ViewSource {
+        path: path.to_owned(),
+        dimensions: decoded.dimensions,
+        stamp,
+    };
+    let display = fit_display(&decoded, edge, limits, renderer, cancel)?;
+    source.validate(&file)?;
+    let decoded = keep(decoded);
+    Ok(Some(ViewedPhoto {
+        source,
+        fit: display,
+        decoded,
+    }))
+}
+
+fn fit_display(
+    decoded: &ViewingRaster,
+    edge: u32,
+    limits: &ResourceLimits,
+    renderer: Option<&mut FitRenderer>,
+    cancel: &CancelToken,
+) -> Result<DisplayFrame, String> {
+    if renderer.as_ref().is_none_or(|r| !r.try_gpu && r.gpu.is_none()) {
+        let started = Instant::now();
+        if let Some(packed) = decoded.fit_srgb8(edge, limits, cancel).map_err(|e| e.to_string())? {
+            let [width, height] = packed.dimensions;
+            let display = DisplayFrame::reserved(
+                width, height, width as usize * 4, packed.rgba, packed.reservation,
+            )?;
+            super::loading_stage("viewer_srgb8_fit", started);
+            return Ok(display);
+        }
+    }
+    let started = Instant::now();
+    let fit = decoded
+        .fit(edge, limits, cancel)
+        .map_err(|e| e.to_string())?;
+    super::loading_stage("viewer_reduce_fit", started);
+    let started = Instant::now();
+    let display = match renderer.and_then(|renderer| renderer.pack(&fit, cancel)) {
+        Some(display) => display,
+        None => display_region(&fit, RenderRegion::full([fit.width(), fit.height()]), cancel)?,
+    };
+    super::loading_stage("viewer_pack_fit", started);
+    Ok(display)
+}
+
+pub struct Detail {
+    pub frame: DisplayFrame,
+    pub decoded: Option<Arc<ViewingRaster>>,
+}
+
+pub(crate) fn detail(
+    source: &ViewSource,
+    region: RenderRegion,
+    cached: Option<Arc<ViewingRaster>>,
+    cancel: &CancelToken,
+) -> Result<Detail, String> {
+    let mut file = source.open()?;
+    if let Some(frame) = cached {
+        let rendered = encode_detail(&frame, region, cancel)?;
+        source.validate(&file)?;
+        return Ok(Detail {
+            frame: rendered,
+            decoded: Some(frame),
+        });
+    }
+    let decoded = decode_for_viewing(&mut file, None, &ResourceLimits::default(), cancel)
+        .map_err(|e| e.to_string())?
+        .filter(|image| image.dimensions == source.dimensions)
+        .ok_or("The photo no longer matches the displayed source.")?;
+    let frame = encode_detail(&decoded, region, cancel)?;
+    source.validate(&file)?;
+    Ok(Detail {
+        frame,
+        decoded: keep(decoded),
+    })
+}
+
+fn keep(frame: ViewingRaster) -> Option<Arc<ViewingRaster>> {
+    (frame.is_full_resolution() && frame.retained_bytes() <= MAX_RETAINED_BYTES)
+        .then(|| Arc::new(frame))
+}
+
+fn encode_detail(
+    source: &ViewingRaster,
+    region: RenderRegion,
+    cancel: &CancelToken,
+) -> Result<DisplayFrame, String> {
+    let limits = ResourceLimits::default();
+    if region.mip == 0 && source.supports_srgb8_detail() {
+        let roi = region.roi;
+        let stride = roi.width as usize * 4;
+        let size = stride
+            .checked_mul(roi.height as usize)
+            .filter(|n| *n <= MAX_DISPLAY_BYTES)
+            .ok_or("Display frame budget exceeded.")?;
+        let reservation = limits
+            .resources()
+            .ui
+            .reserve(size)
+            .map_err(|e| e.to_string())?;
+        let mut bytes = vec![0; size];
+        source
+            .copy_srgb8_detail(roi, &mut bytes, &limits, cancel)
+            .map_err(|e| e.to_string())?;
+        return DisplayFrame::reserved(roi.width, roi.height, stride, bytes, reservation);
+    }
+    let frame = source
+        .region(region.roi, &limits, cancel)
+        .map_err(|e| e.to_string())?;
+    let mut local = RenderRegion::full([frame.width(), frame.height()]);
+    local.mip = region.mip;
+    display_region(&frame, local, cancel)
+}
+
+fn display_region(
+    source: &LinearFrame,
+    region: RenderRegion,
+    cancel: &CancelToken,
+) -> Result<DisplayFrame, String> {
+    let roi = region.roi;
+    let x0 = u32::try_from(roi.x).map_err(|_| "Invalid view region")?;
+    let y0 = u32::try_from(roi.y).map_err(|_| "Invalid view region")?;
+    let x1 = x0.checked_add(roi.width).filter(|x| *x <= source.width());
+    let y1 = y0.checked_add(roi.height).filter(|y| *y <= source.height());
+    let (Some(x1), Some(y1)) = (x1, y1) else {
+        return Err("View region exceeds image bounds.".into());
+    };
+    let step = 1u32 << region.mip;
+    let width = roi.width.div_ceil(step);
+    let height = roi.height.div_ceil(step);
+    let stride = width as usize * 4;
+    let size = stride
+        .checked_mul(height as usize)
+        .filter(|n| *n <= MAX_DISPLAY_BYTES)
+        .ok_or("Display frame budget exceeded.")?;
+    let reservation = limits::Resources::default()
+        .ui
+        .reserve(size)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(size);
+    let pixel = |x: u32, y: u32| {
+        let at = (y as usize * source.width() as usize + x as usize) * 4;
+        &source.pixels()[at..at + 4]
+    };
+    for y in (y0..y1).step_by(step as usize) {
+        cancel.check().map_err(|e| e.to_string())?;
+        for x in (x0..x1).step_by(step as usize) {
+            if step == 1 {
+                bytes.extend(display_pixel(pixel(x, y)));
+                continue;
+            }
+            let end_x = (x + step).min(x1);
+            let end_y = (y + step).min(y1);
+            let mut sum = [0.0; 4];
+            for sy in y..end_y {
+                if sy % 16 == 0 {
+                    cancel.check().map_err(|e| e.to_string())?;
+                }
+                for sx in x..end_x {
+                    let p = pixel(sx, sy);
+                    for channel in 0..3 {
+                        sum[channel] += p[channel] * p[3];
+                    }
+                    sum[3] += p[3];
+                }
+            }
+            if sum[3] > 0.0 {
+                for channel in 0..3 {
+                    sum[channel] /= sum[3];
+                }
+            }
+            sum[3] /= ((end_x - x) * (end_y - y)) as f32;
+            bytes.extend(display_pixel(&sum));
+        }
+    }
+    DisplayFrame::reserved(width, height, stride, bytes, reservation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_srgb8_fit_matches_colour_pipeline() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster");
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        for (fixture, direct) in [
+            ("baseline.jpg", true),
+            ("srgb.png", true),
+            ("grayalpha8.png", true),
+            ("rgb8.tiff", true),
+            ("rgba8.tiff", true),
+            ("orientation6.png", false),
+            ("rgba16.png", false),
+            ("associated16.tiff", false),
+            ("tagged.jpg", false),
+        ] {
+            let mut file = File::open(fixtures.join(fixture)).unwrap();
+            let source = decode_for_viewing(&mut file, None, &limits, &cancel)
+                .unwrap()
+                .unwrap();
+            for edge in [1, source.dimensions[0].max(source.dimensions[1])] {
+                let packed = source.fit_srgb8(edge, &limits, &cancel).unwrap();
+                assert_eq!(packed.is_some(), direct, "{fixture}");
+                let reference = source.fit(edge, &limits, &cancel).unwrap();
+                let dimensions = [reference.width(), reference.height()];
+                let reference = display_region(&reference, RenderRegion::full(dimensions), &cancel)
+                    .unwrap();
+                if let Some(packed) = packed {
+                    assert_eq!(packed.dimensions, dimensions, "{fixture}");
+                    assert_eq!(packed.rgba.len(), reference.as_ref().len(), "{fixture}");
+                }
+                let actual = fit_display(&source, edge, &limits, None, &cancel).unwrap();
+                assert_eq!(actual.as_ref().len(), reference.as_ref().len(), "{fixture}");
+                for (a, b) in actual.as_ref().chunks_exact(4).zip(reference.as_ref().chunks_exact(4)) {
+                    assert_eq!(a[3], b[3], "{fixture}");
+                    for c in 0..3 {
+                        assert!(a[c].abs_diff(b[c]) <= u8::from(direct), "{fixture}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srgb8_detail_matches_colour_pipeline() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster");
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        for (fixture, direct) in [
+            ("baseline.jpg", true),
+            ("srgb.png", true),
+            ("orientation6.png", true),
+            ("grayalpha8.png", true),
+            ("rgb8.tiff", true),
+            ("rgba8.tiff", true),
+            ("rgba16.png", false),
+            ("associated16.tiff", false),
+            ("tagged16.png", false),
+            ("tagged.jpg", false),
+        ] {
+            let mut file = File::open(fixtures.join(fixture)).unwrap();
+            let source = decode_for_viewing(&mut file, None, &limits, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.supports_srgb8_detail(), direct, "{fixture}");
+            let region = RenderRegion::full(source.dimensions);
+            let expected = source.region(region.roi, &limits, &cancel).unwrap();
+            assert_eq!(
+                encode_detail(&source, region, &cancel).unwrap().as_ref(),
+                display_region(&expected, region, &cancel).unwrap().as_ref(),
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn replaced_file_is_refused_during_edit_preparation() {
+        let dir = std::env::temp_dir().join(format!(
+            "visualysium-view-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("photo.jpg");
+        let replacement = dir.join("new.jpg");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+        std::fs::copy(&fixture, &path).unwrap();
+        let viewed = open(&path, 1440, &CancelToken::default())
+            .unwrap()
+            .unwrap();
+        assert!(viewed.decoded.is_some());
+        let source = viewed.source;
+        assert!(source.open().is_ok());
+        let mut warm_fits = WarmFits::default();
+        let cancel = CancelToken::default();
+        warm_fits.warm(&path, 1440, &cancel);
+        let cached = warm_fits.take_current(&path, 1440).unwrap();
+        assert_eq!(cached.source, source);
+        assert!(cached.decoded.is_none());
+        warm_fits.warm(&path, 1440, &cancel);
+        std::fs::copy(&fixture, &replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(warm_fits.take_current(&path, 1440).is_none());
+        let result = source.open().unwrap_err();
+        let zoom = detail(
+            &source,
+            RenderRegion::full(source.dimensions),
+            viewed.decoded,
+            &cancel,
+        );
+        assert!(zoom.is_err_and(|error| error.contains("changed on disk")));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(result.contains("changed on disk"));
+    }
+
+    #[test]
+    fn recent_fit_frames_survive_more_than_two_separate_switches() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+        let cancel = CancelToken::default();
+        let photo = open(&fixture, 1440, &cancel).unwrap().unwrap();
+        let mut cache = WarmFits::default();
+        for index in 0..(WarmFits::CACHE_ENTRIES + 1) {
+            let mut source = photo.source.clone();
+            source.path = fixture.with_file_name(format!("photo-{index}.jpg"));
+            cache.remember(1440, source, photo.fit.clone());
+        }
+        assert_eq!(cache.0.len(), WarmFits::CACHE_ENTRIES);
+        assert!(cache.0.front().unwrap().1.source.path.ends_with("photo-1.jpg"));
+        assert!(cache.0.back().unwrap().1.source.path.ends_with("photo-8.jpg"));
+    }
+
+    #[test]
+    fn decoded_cache_uses_file_identity_and_drops_other_folders() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+        let cancel = CancelToken::default();
+        let photo = open(&fixture, 1440, &cancel).unwrap().unwrap();
+        let pixels = photo.decoded.unwrap();
+        let mut cache = DecodedPhotos::default();
+        cache.remember(&photo.source, pixels.clone());
+        assert!(Arc::ptr_eq(&cache.get(&photo.source).unwrap(), &pixels));
+        let mut replaced = photo.source.clone();
+        replaced.stamp.times[1] += 1;
+        assert!(cache.get(&replaced).is_none());
+        cache.remember(&replaced, pixels.clone());
+        assert!(cache.get(&photo.source).is_none());
+        let mut different_folder = replaced.clone();
+        different_folder.path = fixture.parent().unwrap().join("other/photo.jpg");
+        cache.remember(&different_folder, pixels);
+        cache.retain_folder(&different_folder.path);
+        assert!(cache.get(&replaced).is_none());
+        assert!(cache.get(&different_folder).is_some());
+    }
+}

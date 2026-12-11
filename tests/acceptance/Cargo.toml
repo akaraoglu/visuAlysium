@@ -1,0 +1,34 @@
+[package]
+name = "visualysium-acceptance"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "GPL-3.0-only"
+publish = false
+
+# Independent test package; never a fifth production workspace member.
+[workspace]
+
+[features]
+default = []
+native = ["dep:gtk", "dep:adw", "dep:visualysium-desktop", "dep:visualysium-gpu"]
+
+[dependencies]
+gtk = { package = "gtk4", version = "=0.9.7", default-features = false, features = ["v4_14"], optional = true }
+adw = { package = "libadwaita", version = "=0.7.2", default-features = false, features = ["v1_5"], optional = true }
+visualysium-desktop = { path = "../../crates/visualysium-desktop", optional = true }
+visualysium-gpu = { path = "../../crates/visualysium-gpu", optional = true }
+
+[[test]]
+name = "native_bridge"
+required-features = ["native"]
+
+[[test]]
+name = "bridge_contract"
+required-features = ["native"]
+
+[dev-dependencies]
+visualysium-core = { path = "../../crates/visualysium-core" }
+visualysium-formats = { path = "../../crates/visualysium-formats" }
+serde_json = "=1.0.140"
+sha2 = "=0.10.8"

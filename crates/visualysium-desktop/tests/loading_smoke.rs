@@ -1,0 +1,175 @@
+//! Narrow native loading smoke. Compile in the worker; Lead runs on its
+//! existing owned private display. No timing threshold is a performance claim.
+use adw::prelude::*;
+use gtk::{gio, glib};
+use std::time::{Duration, Instant};
+use visualysium_desktop::canvas::Canvas;
+
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut widgets = vec![widget.clone()];
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        widgets.extend(descendants(&widget));
+        child = widget.next_sibling();
+    }
+    widgets
+}
+fn named(window: &adw::ApplicationWindow, name: &str) -> gtk::Widget {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+fn until(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let context = glib::MainContext::default();
+        while context.pending() {
+            context.iteration(false);
+        }
+        if ready() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{description} timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn activate(window: &adw::ApplicationWindow, action: &str) {
+    gtk::prelude::WidgetExt::activate_action(window, &format!("win.{action}"), None).unwrap();
+}
+
+#[test]
+fn real_folder_thumbnails_open_first_frame_and_respond_to_input() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1"),
+        "Run once through the existing owned native_session.py wrapper"
+    );
+    adw::init().expect("owned private display");
+    // Snapshot the same canvas while empty, after dimensions arrive, and
+    // after transparent pixels load. Only the last state should show a grid.
+    let waiting = Canvas::default();
+    let surface = gtk::Window::builder()
+        .default_width(160)
+        .default_height(160)
+        .child(&waiting)
+        .build();
+    surface.present();
+    until("waiting canvas", || {
+        waiting.is_mapped() && waiting.width() > 0
+    });
+    let pixels = || {
+        let snapshot = gtk::Snapshot::new();
+        // Call snapshot directly to avoid reusing WidgetPaintable's cached frame.
+        surface.snapshot_child(&waiting, &snapshot);
+        let node = snapshot.to_node().expect("canvas background");
+        let texture = surface.renderer().unwrap().render_texture(&node, None);
+        let stride = texture.width() as usize * 4;
+        let mut bytes = vec![0; stride * texture.height() as usize];
+        texture.download(&mut bytes, stride);
+        bytes
+    };
+    let empty = pixels();
+    assert!(empty.chunks_exact(4).all(|p| p == &empty[..4]));
+    waiting.install_editor(0, None, None, [64, 64], Default::default(), [None; 2]);
+    assert_eq!(
+        pixels(),
+        empty,
+        "dimensions alone must not expose checkerboard"
+    );
+    let transparent =
+        visualysium_desktop::canvas::DisplayFrame::new(64, 64, 64 * 4, vec![0; 64 * 64 * 4])
+            .unwrap()
+            .texture();
+    waiting.install_editor(
+        1,
+        Some(transparent.upcast()),
+        None,
+        [64, 64],
+        Default::default(),
+        [None; 2],
+    );
+    let loaded = pixels();
+    let levels = loaded
+        .chunks_exact(4)
+        .filter(|p| p[0] == p[1] && p[1] == p[2])
+        .map(|p| p[0])
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        levels.len() >= 2,
+        "transparent loaded pixels reveal checkerboard"
+    );
+    waiting.install_editor(0, None, None, [128, 96], Default::default(), [None; 2]);
+    assert_eq!(
+        pixels(),
+        empty,
+        "document switch clears loaded checkerboard"
+    );
+    waiting.clear_image();
+    assert_eq!(pixels(), empty);
+    surface.close();
+    let folder = std::env::temp_dir().join(format!("vlys-t037-smoke-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../visualysium-formats/tests/data/common-raster");
+    for i in 0..8 {
+        std::fs::copy(
+            fixtures.join("baseline.jpg"),
+            folder.join(format!("{i:02}.jpg")),
+        )
+        .unwrap();
+    }
+    let app = visualysium_desktop::application();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    app.open(&[gio::File::for_path(&folder)], "");
+    let window = app
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<adw::ApplicationWindow>().ok())
+        .unwrap();
+    until("window", || window.is_mapped());
+    let grid = named(&window, "browser-grid")
+        .downcast::<gtk::GridView>()
+        .unwrap();
+    until("folder model", || {
+        grid.model().is_some_and(|m| m.n_items() == 8)
+    });
+    // Selection and Open must work while optional previews are still absent.
+    grid.model().unwrap().select_item(0, true);
+    activate(&window, "open-selected");
+    let canvas = named(&window, "editor-canvas")
+        .downcast::<Canvas>()
+        .unwrap();
+    until("authoritative selected-image texture", || {
+        canvas.is_mapped() && canvas.texture().is_some()
+    });
+    let status = named(&window, "document-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    assert!(!status.text().contains("Loading"));
+    assert!(canvas.grab_focus(), "ready canvas responds to focus");
+    activate(&window, "actual");
+    until("view responds at actual size", || {
+        let view = canvas.inspection_view();
+        !view.fit && view.zoom == 1.
+    });
+    activate(&window, "browser");
+    until("return to retained folder", || {
+        grid.is_mapped() && grid.model().is_some_and(|m| m.n_items() == 8)
+    });
+    until("real thumbnail texture", || {
+        descendants(grid.upcast_ref()).iter().any(|w| {
+            w.downcast_ref::<gtk::Picture>()
+                .is_some_and(|p| p.paintable().is_some())
+        })
+    });
+    activate(&window, "folder-refresh");
+    until("refresh retains real previews", || {
+        descendants(grid.upcast_ref()).iter().any(|w| {
+            w.downcast_ref::<gtk::Picture>()
+                .is_some_and(|p| p.paintable().is_some())
+        })
+    });
+    window.close();
+    std::fs::remove_dir_all(folder).unwrap();
+}

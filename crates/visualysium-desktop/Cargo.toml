@@ -1,0 +1,21 @@
+[package]
+name = "visualysium-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "visualysium"
+path = "src/main.rs"
+
+[[test]]
+name = "desktop_smoke"
+path = "tests/desktop_smoke.rs"
+
+[dependencies]
+visualysium-core.workspace = true
+visualysium-formats.workspace = true
+visualysium-gpu.workspace = true
+gtk.workspace = true
+adw.workspace = true

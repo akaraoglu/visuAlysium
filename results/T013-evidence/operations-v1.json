@@ -1,0 +1,38 @@
+{
+  "schema": "visualysium-operation-fixture-1",
+  "operations": [
+    {"Exposure":{"ev":1.25}},
+    {"Brightness":{"amount":0.125}},
+    {"Contrast":{"gain":1.5}},
+    {"Gamma":{"gamma":2.2}},
+    {"ShadowHighlight":{"shadow_ev":0.5,"highlight_ev":-0.25}},
+    {"BlackWhite":{"black":-0.25,"white":1.5}},
+    {"TemperatureTint":{"kelvin":5600,"tint":0.01,"baseline_kelvin":6500,"baseline_tint":0}},
+    {"RgbGain":{"gains":[1.1,0.9,1.2]}},
+    {"HueSaturation":{"degrees":15,"saturation":1.25}},
+    {"Vibrance":{"amount":0.25}},
+    {"Levels":{"channels":[
+      {"input_black":0,"input_white":1,"gamma":1,"output_black":0,"output_white":1},
+      {"input_black":0.1,"input_white":1,"gamma":1.1,"output_black":0,"output_white":1},
+      {"input_black":0,"input_white":1.2,"gamma":0.9,"output_black":0,"output_white":1},
+      {"input_black":0,"input_white":1,"gamma":1,"output_black":0,"output_white":1}
+    ]}},
+    {"Curves":{"scopes":[
+      [{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[0.5,0.6],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}],
+      [{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}],
+      [{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}]
+    ]}},
+    {"GaussianBlur":{"sigma_px":1.5}},
+    {"Unsharp":{"amount":0.75,"sigma_px":2,"threshold":0.05}},
+    {"BilateralDenoise":{"spatial_px":2,"range":0.1,"strength":0.5}},
+    {"Vignette":{"center":[0.4,0.6],"radii":[0.8,0.7],"softness":0.25,"ev":-1}},
+    {"CubeLut":{"edge":2,"shaper":[[0,0,0],[1,1,1]],"entries":[
+      [0,0,0],[1,0,0],[0,1,0],[1,1,0],[0,0,1],[1,0,1],[0,1,1],[1,1,1]
+    ],"min":[0,0,0],"max":[1,1,1],"domain":"LinearWorking"}},
+    {"Resample":{"transform":[1,0,0.25,0,1,0.5,0,0,1],"sampling":"Lanczos3"}}
+  ],
+  "blends": [
+    "Normal","Multiply","Screen","Overlay","HardLight","SoftLight","Darken","Lighten",
+    "ColourDodge","ColourBurn","Difference","Exclusion","Hue","Saturation","Colour","Luminosity"
+  ]
+}

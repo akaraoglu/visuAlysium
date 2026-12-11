@@ -1,0 +1,38 @@
+{
+  "provenance": "T014 independent public-consumer parameters from the accepted 18 operation domains and 16 compositor tags; dyadic values make JSON and f32 expectations exact.",
+  "operations": [
+    {"Exposure":{"ev":-0.5}},
+    {"Brightness":{"amount":-0.25}},
+    {"Contrast":{"gain":0.75}},
+    {"Gamma":{"gamma":1.5}},
+    {"ShadowHighlight":{"shadow_ev":0.25,"highlight_ev":-0.5}},
+    {"BlackWhite":{"black":-0.125,"white":2}},
+    {"TemperatureTint":{"kelvin":5000,"tint":0.03125,"baseline_kelvin":6500,"baseline_tint":-0.03125}},
+    {"RgbGain":{"gains":[0.75,1.25,1.5]}},
+    {"HueSaturation":{"degrees":-30,"saturation":0.75}},
+    {"Vibrance":{"amount":-0.5}},
+    {"Levels":{"channels":[
+      {"input_black":-0.125,"input_white":1.5,"gamma":1.25,"output_black":0,"output_white":1},
+      {"input_black":0.125,"input_white":1,"gamma":0.75,"output_black":0,"output_white":1},
+      {"input_black":0,"input_white":2,"gamma":1.5,"output_black":0,"output_white":1},
+      {"input_black":0,"input_white":1,"gamma":1,"output_black":0,"output_white":1}
+    ]}},
+    {"Curves":{"scopes":[
+      [{"nodes":[[0,0],[0.5,0.75],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}],
+      [{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}],
+      [{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]},{"nodes":[[0,0],[1,1]]}]
+    ]}},
+    {"GaussianBlur":{"sigma_px":0.75}},
+    {"Unsharp":{"amount":1.25,"sigma_px":1.5,"threshold":0.125}},
+    {"BilateralDenoise":{"spatial_px":1.5,"range":0.25,"strength":0.75}},
+    {"Vignette":{"center":[0.25,0.75],"radii":[1,0.5],"softness":0.5,"ev":-2}},
+    {"CubeLut":{"edge":2,"shaper":[[0,0,0],[1,1,1]],"entries":[
+      [0,0,0],[1,0,0],[0,1,0],[1,1,0],[0,0,1],[1,0,1],[0,1,1],[1,1,1]
+    ],"min":[0,0,0],"max":[1,1,1],"domain":"LinearWorking"}},
+    {"Resample":{"transform":[1,0,0.5,0,1,-0.25,0,0,1],"sampling":"Bilinear"}}
+  ],
+  "blends": [
+    "Normal","Multiply","Screen","Overlay","SoftLight","HardLight","Darken","Lighten",
+    "ColourDodge","ColourBurn","Difference","Exclusion","Hue","Saturation","Colour","Luminosity"
+  ]
+}

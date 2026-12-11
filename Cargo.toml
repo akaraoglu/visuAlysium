@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "crates/visualysium-core",
+    "crates/visualysium-formats",
+    "crates/visualysium-gpu",
+    "crates/visualysium-desktop",
+]
+exclude = ["tests/acceptance"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.96"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+visualysium-core = { path = "crates/visualysium-core" }
+visualysium-formats = { path = "crates/visualysium-formats" }
+visualysium-gpu = { path = "crates/visualysium-gpu" }
+gtk = { package = "gtk4", version = "=0.9.7", default-features = false, features = ["v4_14"] }
+adw = { package = "libadwaita", version = "=0.7.2", default-features = false, features = ["v1_5"] }
+wgpu = { version = "=24.0.5", default-features = false, features = ["wgsl", "vulkan-portability"] }
+
+# Keep local image work responsive without rebuilding GTK or the dependency graph
+# with release settings. Tests inherit these dev overrides.
+[profile.dev.package.visualysium-core]
+opt-level = 2
+
+[profile.dev.package.visualysium-formats]
+opt-level = 2
+
+[profile.dev.package.visualysium-desktop]
+opt-level = 2
+
+# Measured to reduce editable source staging and first-render hashing costs.
+[profile.dev.package.sha2]
+opt-level = 2
+
+# Measured separately on fresh photograph opens; optimize the existing PNG decoder.
+[profile.dev.package.png]
+opt-level = 2
+
+# PNG uses this dependency for image-data inflation.
+[profile.dev.package.fdeflate]
+opt-level = 2

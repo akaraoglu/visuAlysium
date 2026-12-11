@@ -1,0 +1,576 @@
+use super::*;
+impl Workspace {
+    pub(super) fn open_dialog(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Open local photograph or native project")
+            .modal(true)
+            .build();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(
+            "Native .vlys · JPEG · PNG · TIFF · OpenEXR · RAW · HEIF",
+        ));
+        for suffix in [
+            "vlys", "jpg", "jpeg", "png", "tif", "tiff", "exr", "nef", "raf", "heif", "heic",
+            "avif",
+        ] {
+            filter.add_suffix(suffix);
+        }
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files · unsupported formats report an error"));
+        all.add_pattern("*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        filters.append(&all);
+        dialog.set_filters(Some(&filters));
+        dialog.set_default_filter(Some(&filter));
+        let weak = Rc::downgrade(self);
+        dialog.open(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(ui) = weak.upgrade() {
+                    match result {
+                        Ok(file) => {
+                            if let Some(path) = file.path() {
+                                ui.open_path(path);
+                            } else {
+                                ui.message("Only local files can be opened.");
+                            }
+                        }
+                        Err(e)
+                            if e.matches(gtk::DialogError::Dismissed)
+                                || e.matches(gtk::DialogError::Cancelled) => {}
+                        Err(e) => ui.message(&format!(
+                            "The file chooser failed: {e}. Use Open to try again."
+                        )),
+                    }
+                }
+            },
+        );
+    }
+    pub(super) fn new_dialog(self: &Rc<Self>) {
+        let dialog = adw::MessageDialog::new(
+            Some(&self.window),
+            Some("New document"),
+            Some("Create a transparent float canvas in linear Rec.2020."),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create")]);
+        dialog.set_default_response(Some("create"));
+        dialog.set_close_response("cancel");
+        let fields = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let width = gtk::SpinButton::with_range(1., 131072., 1.);
+        width.set_value(1920.);
+        width.set_digits(0);
+        let height = gtk::SpinButton::with_range(1., 131072., 1.);
+        height.set_value(1080.);
+        height.set_digits(0);
+        for (label, spin) in [("Width (pixels)", &width), ("Height (pixels)", &height)] {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            let l = gtk::Label::new(Some(label));
+            l.set_hexpand(true);
+            l.set_xalign(0.);
+            row.append(&l);
+            row.append(spin);
+            spin.update_property(&[gtk::accessible::Property::Label(label)]);
+            fields.append(&row);
+        }
+        dialog.set_extra_child(Some(&fields));
+        dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None,move |_,response|{if response=="create"{if let Some(ui)=weak.upgrade(){
+            width.update();height.update();let w=width.value_as_int() as u32;let h=height.value_as_int() as u32;
+            match CanvasSpec::new(w,h){Ok(_)=>ui.new_document(w,h),Err(e)=>ui.message(&format!("Canvas dimensions were not accepted: {e}. Use New to choose valid dimensions."))}
+        }}});
+        dialog.present();
+    }
+    pub(super) fn rename_dialog(self: &Rc<Self>) {
+        let selected = {
+            let tabs = self.tabs.borrow();
+            tabs.active().and_then(|t| {
+                t.session
+                    .as_ref()
+                    .and_then(|s| s.selected_layer().map(|l| (t.id, l)))
+            })
+        };
+        let Some((tab, layer)) = selected else {
+            return;
+        };
+        let dialog = adw::MessageDialog::new(Some(&self.window), Some("Rename layer"), None);
+        dialog.add_responses(&[("cancel", "Cancel"), ("rename", "Rename")]);
+        dialog.set_default_response(Some("rename"));
+        dialog.set_close_response("cancel");
+        let entry = gtk::Entry::new();
+        entry.set_text(&layer.name);
+        entry.set_activates_default(true);
+        entry.select_region(0, -1);
+        entry.update_property(&[gtk::accessible::Property::Label("Layer name")]);
+        dialog.set_extra_child(Some(&entry));
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            if response == "rename" {
+                if let Some(ui) = weak.upgrade() {
+                    if ui.tabs.borrow().active != Some(tab) {
+                        return;
+                    }
+                    let name = entry.text().to_string();
+                    ui.edit(
+                        move |s| {
+                            s.apply(EditCommand::SetLayer {
+                                layer: layer.id,
+                                patch: LayerPatch {
+                                    name: Some(name),
+                                    ..Default::default()
+                                },
+                            })
+                        },
+                        true,
+                    );
+                }
+            }
+        });
+        dialog.present();
+    }
+    pub(super) fn request_close(self: &Rc<Self>, id: TabId) {
+        if self.text_dirty.get() && !self.resolving_text.get() {
+            let weak = Rc::downgrade(self);
+            self.resolve_text(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.request_close(id);
+                }
+            });
+            return;
+        }
+        if self.close_prompt.get() {
+            return;
+        }
+        // Leaving a native numeric field commits its valid value before asking
+        // whether this document can be discarded.
+        gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        let info = {
+            let tabs = self.tabs.borrow();
+            tabs.items
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.title.clone(), t.dirty(), t.saving))
+        };
+        let Some((title, dirty, saving)) = info else {
+            return;
+        };
+        if saving {
+            self.message("Waiting for the current native save receipt. The document remains open.");
+            return;
+        }
+        if !dirty {
+            self.remove_tab(id);
+            return;
+        }
+        self.close_prompt.set(true);
+        let dialog = adw::MessageDialog::new(
+            Some(&self.window),
+            Some(&format!("Save changes to “{title}”?")),
+            Some("Save the complete native project, discard this document, or return to editing."),
+        );
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("discard", "Discard"),
+            ("save", "Save"),
+        ]);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            if let Some(ui) = weak.upgrade() {
+                ui.close_prompt.set(false);
+                match response {
+                    "discard" => ui.remove_tab(id),
+                    "save" => {
+                        if let Some(t) = ui.tabs.borrow_mut().get_mut(id) {
+                            t.close_after_save = true;
+                        }
+                        ui.save_tab(id, false);
+                    }
+                    _ => {
+                        ui.quit_pending.set(false);
+                        if let Some(t) = ui.tabs.borrow_mut().get_mut(id) {
+                            t.close_after_save = false;
+                        }
+                    }
+                }
+            }
+        });
+        dialog.present();
+    }
+    pub(super) fn remove_tab(self: &Rc<Self>, id: TabId) {
+        self.worker.borrow_mut().cancel_tab(id);
+        self.tabs.borrow_mut().remove(id);
+        self.refresh(true);
+        if self.quit_pending.get() {
+            self.continue_quit();
+        }
+    }
+    pub(super) fn continue_quit(self: &Rc<Self>) {
+        if self.close_prompt.get() {
+            return;
+        }
+        let (dirty, saving) = {
+            let tabs = self.tabs.borrow();
+            (
+                tabs.items
+                    .iter()
+                    .find(|t| t.dirty() && !t.saving)
+                    .map(|t| t.id),
+                tabs.items.iter().any(|t| t.saving),
+            )
+        };
+        if let Some(id) = dirty {
+            self.tabs.borrow_mut().active = Some(id);
+            self.refresh(true);
+            self.request_close(id);
+        } else if !saving {
+            self.quit_pending.set(false);
+            self.window.close();
+        }
+    }
+    pub(super) fn save_active(self: &Rc<Self>, save_as: bool) {
+        if self.prepare_view(PrepareAction::Save(save_as)) {
+            return;
+        }
+        let id = self.tabs.borrow().active;
+        if let Some(id) = id {
+            self.save_tab(id, save_as);
+        }
+    }
+    pub(super) fn save_tab(self: &Rc<Self>, id: TabId, save_as: bool) {
+        if self.text_dirty.get() && !self.resolving_text.get() {
+            let weak = Rc::downgrade(self);
+            self.resolve_text(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.save_tab(id, save_as);
+                }
+            });
+            return;
+        }
+        let info = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(t) = tabs.get_mut(id) else {
+                return;
+            };
+            if t.saving {
+                return;
+            }
+            let Some(s) = t.session.as_mut() else {
+                return;
+            };
+            if let Err(e) = s.commit() {
+                self.message(&format!(
+                    "The active adjustment could not be committed: {e}."
+                ));
+                return;
+            }
+            (s.path().map(PathBuf::from), t.title.clone())
+        };
+        if let (false, Some(path)) = (save_as, info.0) {
+            self.start_save(id, path);
+            return;
+        }
+        let dialog = gtk::FileDialog::builder()
+            .title("Save native Visualysium project")
+            .initial_name(format!("{}.vlys", info.1.trim_end_matches(".vlys")))
+            .modal(true)
+            .build();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Complete native project (.vlys)"));
+        filter.add_suffix("vlys");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        dialog.set_filters(Some(&filters));
+        dialog.set_default_filter(Some(&filter));
+        let weak = Rc::downgrade(self);
+        dialog.save(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(ui) = weak.upgrade() {
+                    match result {
+                        Ok(file) => {
+                            if let Some(path) = file.path() {
+                                ui.start_save(id, path);
+                            } else {
+                                ui.save_cancelled(id);
+                                ui.message("Choose a local destination for native saving.");
+                            }
+                        }
+                        Err(e)
+                            if e.matches(gtk::DialogError::Dismissed)
+                                || e.matches(gtk::DialogError::Cancelled) =>
+                        {
+                            ui.save_cancelled(id)
+                        }
+                        Err(e) => {
+                            ui.save_cancelled(id);
+                            ui.message(&format!(
+                                "The save chooser failed: {e}. Unsaved work is retained."
+                            ));
+                        }
+                    }
+                }
+            },
+        );
+    }
+    pub(super) fn save_cancelled(&self, id: TabId) {
+        self.quit_pending.set(false);
+        if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
+            t.close_after_save = false;
+        }
+    }
+    pub(super) fn start_save(self: &Rc<Self>, id: TabId, path: PathBuf) {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vlys"))
+        {
+            self.save_cancelled(id);
+            self.message("Choose a filename ending in .vlys so this native project can be reopened. Use Save As to choose the destination again; unsaved work is retained.");
+            return;
+        }
+        let job = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(t) = tabs.get_mut(id) else {
+                return;
+            };
+            if t.saving {
+                return;
+            }
+            let Some(s) = t.session.as_mut() else {
+                return;
+            };
+            let capture = match s.document.capture_project() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.message(&format!(
+                        "Could not capture the native project: {e}. Unsaved work is retained."
+                    ));
+                    t.close_after_save = false;
+                    self.quit_pending.set(false);
+                    return;
+                }
+            };
+            t.job_cancel = CancelToken::default();
+            t.saving = true;
+            t.error = None;
+            Job {
+                tab: id,
+                ticket: 0,
+                cancel: t.job_cancel.clone(),
+                task: Task::Save {
+                    coordinator: std::mem::take(&mut s.saves),
+                    capture,
+                    path,
+                    options: s.save_options.clone(),
+                },
+            }
+        };
+        let result = self.worker.borrow_mut().try_enqueue(job);
+        if let Err((job, error)) = result {
+            if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
+                t.saving = false;
+                t.close_after_save = false;
+                if let (Some(s), Task::Save { coordinator, .. }) = (t.session.as_mut(), job.task) {
+                    s.saves = coordinator;
+                }
+            }
+            self.quit_pending.set(false);
+            self.message(&error);
+        }
+        self.refresh(false);
+    }
+    pub(super) fn search_dialog(self: &Rc<Self>) {
+        let width = 640.min((self.window.width() - 32).max(240));
+        let dialog = adw::Window::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .destroy_with_parent(true)
+            .title("Search editor actions")
+            .default_width(width)
+            .resizable(false)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(16);
+        content.set_margin_bottom(16);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
+        let entry = gtk::SearchEntry::new();
+        entry.set_placeholder_text(Some("Search actions, layers, view…"));
+        content.append(&entry);
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(320)
+            .max_content_height(320)
+            .child(&list)
+            .build();
+        content.append(&scroll);
+        let feedback = gtk::Label::new(Some(
+            "↑ ↓ select · Enter runs an available action · Escape closes",
+        ));
+        feedback.set_wrap(true);
+        feedback.set_xalign(0.);
+        feedback.add_css_class("muted");
+        content.append(&feedback);
+        dialog.set_content(Some(&content));
+        let ids = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let populate = {
+            let weak = Rc::downgrade(self);
+            let entry = entry.downgrade();
+            let list = list.downgrade();
+            let ids = ids.clone();
+            Rc::new(move || {
+                let (Some(ui), Some(entry), Some(list)) =
+                    (weak.upgrade(), entry.upgrade(), list.upgrade())
+                else {
+                    return;
+                };
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                let query = entry.text().to_lowercase();
+                ids.borrow_mut().clear();
+                for a in INVENTORY.iter().filter(|a| {
+                    format!("{} {}", a.label, a.context)
+                        .to_lowercase()
+                        .contains(&query)
+                }) {
+                    ids.borrow_mut().push(a.id);
+                    let row = gtk::ListBoxRow::new();
+                    row.add_css_class("action-result");
+                    row.set_height_request(40);
+                    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let label = gtk::Label::new(Some(a.label));
+                    label.set_xalign(0.);
+                    label.set_hexpand(true);
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    line.append(&label);
+                    let context = gtk::Label::new(Some(a.context));
+                    context.add_css_class("muted");
+                    line.append(&context);
+                    let shortcut = gtk::Label::new(Some(&ui.binding_label(a)));
+                    shortcut.add_css_class("numeric");
+                    line.append(&shortcut);
+                    box_.append(&line);
+                    if let Some(reason) = ui.reason(a.id) {
+                        let reason_label = gtk::Label::new(Some(&reason));
+                        reason_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        reason_label.set_xalign(0.);
+                        reason_label.add_css_class("muted");
+                        box_.append(&reason_label);
+                        row.set_tooltip_text(Some(&reason));
+                    }
+                    row.set_child(Some(&box_));
+                    list.append(&row);
+                }
+                list.select_row(list.row_at_index(0).as_ref());
+            })
+        };
+        populate();
+        let repopulate = populate.clone();
+        entry.connect_search_changed(move |_| repopulate());
+        let run = {
+            let weak = Rc::downgrade(self);
+            let dialog = dialog.downgrade();
+            let list = list.downgrade();
+            let feedback = feedback.downgrade();
+            let ids = ids.clone();
+            Rc::new(move || {
+                let (Some(ui), Some(dialog), Some(list)) =
+                    (weak.upgrade(), dialog.upgrade(), list.upgrade())
+                else {
+                    return;
+                };
+                let Some(id) = list
+                    .selected_row()
+                    .and_then(|r| ids.borrow().get(r.index() as usize).copied())
+                else {
+                    return;
+                };
+                if let Some(reason) = ui.reason(id) {
+                    if let Some(feedback) = feedback.upgrade() {
+                        feedback.set_text(&reason);
+                    }
+                } else {
+                    dialog.close();
+                    ui.dispatch(id);
+                }
+            })
+        };
+        let run_entry = run.clone();
+        entry.connect_activate(move |_| run_entry());
+        let run_row = run;
+        list.connect_row_activated(move |_, _| run_row());
+        let keys = gtk::EventControllerKey::new();
+        let list_weak = list.downgrade();
+        let dialog_weak = dialog.downgrade();
+        let scroll_weak = scroll.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                if let Some(dialog) = dialog_weak.upgrade() {
+                    dialog.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            if matches!(key, gdk::Key::Up | gdk::Key::Down) {
+                if let Some(list) = list_weak.upgrade() {
+                    let at = list.selected_row().map_or(0, |r| r.index());
+                    let next = if key == gdk::Key::Down {
+                        at + 1
+                    } else {
+                        (at - 1).max(0)
+                    };
+                    if let Some(row) = list.row_at_index(next) {
+                        list.select_row(Some(&row));
+                        if let Some(scroll) = scroll_weak.upgrade() {
+                            let adjustment = scroll.vadjustment();
+                            let y = row
+                                .compute_bounds(&list)
+                                .map_or(0., |rect| f64::from(rect.y()));
+                            let bottom = y + f64::from(row.height());
+                            if y < adjustment.value() {
+                                adjustment.set_value(y);
+                            } else if bottom > adjustment.value() + adjustment.page_size() {
+                                adjustment.set_value(bottom - adjustment.page_size());
+                            }
+                        }
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        dialog.add_controller(keys);
+        dialog.present();
+        entry.grab_focus();
+    }
+    pub(super) fn help_dialog(self: &Rc<Self>) {
+        let (dialog, content, _) =
+            self.workflow_window("Editor keyboard and capabilities", 760, 640);
+        let text=gtk::Label::new(Some("Native text and spin editing keeps its own undo and navigation. Enter commits a numeric value; Escape restores its pre-edit value. Canvas drag / Space pans; wheel zooms at the pointer. The opening snapshot is pinned for this session. Native saves retain source float data and undo history."));
+        text.set_wrap(true);
+        text.set_xalign(0.);
+        content.append(&text);
+        for a in INVENTORY {
+            let text = if let Some(reason) = a.unavailable {
+                format!("{} — {reason}", a.label)
+            } else {
+                format!("{}   {}   · {}", self.binding_label(a), a.label, a.context)
+            };
+            let label = gtk::Label::new(Some(&text));
+            label.set_wrap(true);
+            label.set_xalign(0.);
+            label.set_selectable(true);
+            content.append(&label);
+        }
+        dialog.present();
+    }
+}

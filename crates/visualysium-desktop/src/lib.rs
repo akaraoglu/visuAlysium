@@ -1,0 +1,16 @@
+//! Native GTK application shell.
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod browser;
+pub use app::{application, create_window};
+
+pub mod actions;
+pub mod canvas;
+pub mod clipboard;
+pub mod editor;
+pub mod selection;
+pub mod tabs;
+pub mod view;
+pub mod worker;
+pub mod workspace;

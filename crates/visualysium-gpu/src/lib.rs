@@ -1,0 +1,36 @@
+//! Vulkan viewport display conversion and diagnostic compute.
+#![forbid(unsafe_code)]
+
+/// The approved native backend selection for future adapter enumeration.
+pub fn native_backends() -> wgpu::Backends {
+    wgpu::Backends::VULKAN
+}
+
+/// Reuse core's allocation arithmetic at the future readback boundary.
+pub fn rgba8_readback_bytes(
+    limits: &visualysium_core::ResourceLimits,
+    width: u32,
+    height: u32,
+) -> Result<usize, visualysium_core::CoreError> {
+    limits.image_bytes(width, height, 4, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_selection_and_readback_budget() {
+        assert_eq!(native_backends(), wgpu::Backends::VULKAN);
+        let limits = visualysium_core::ResourceLimits::new(4, 16, 16).unwrap();
+        assert_eq!(rgba8_readback_bytes(&limits, 2, 2), Ok(16));
+        assert!(rgba8_readback_bytes(&limits, 3, 2).is_err());
+    }
+}
+
+pub mod adapter;
+mod executor;
+pub mod readback;
+mod viewport;
+pub use executor::{compute_probe, compute_probe_frame, ProbeOutput};
+pub use viewport::{FitPacker, PackedFit};

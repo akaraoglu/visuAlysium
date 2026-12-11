@@ -1,0 +1,849 @@
+//! Developer-owned native smoke. Execute only on the Lead's owned display.
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use std::time::{Duration, Instant};
+use visualysium_desktop::{canvas::Canvas, worker};
+
+fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut all = vec![root.clone()];
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        all.extend(descendants(&w));
+        child = w.next_sibling();
+    }
+    all
+}
+fn named(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::Widget {
+    descendants(root.as_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+fn button(root: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
+    let button = descendants(root.as_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| b.label().as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("missing {label}"));
+    if !button.is_mapped() {
+        if let Some(popover) = button
+            .ancestor(gtk::Popover::static_type())
+            .and_downcast::<gtk::Popover>()
+        {
+            popover.popup();
+        }
+    }
+    button
+}
+fn until(name: &str, condition: impl FnMut() -> bool) {
+    until_observed(name, condition, String::new);
+}
+fn until_observed(name: &str, mut condition: impl FnMut() -> bool, observed: impl Fn() -> String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let c = glib::MainContext::default();
+        while c.pending() {
+            c.iteration(false);
+        }
+        if condition() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} timed out: {}",
+            observed()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn activate(window: &adw::ApplicationWindow, id: &str) {
+    let action = window.lookup_action(id).unwrap();
+    assert!(action.is_enabled(), "{id} disabled");
+    action.activate(None);
+}
+fn key(widget: &gtk::Widget, key: gdk::Key) -> bool {
+    let controllers = widget.observe_controllers();
+    let keys = (0..controllers.n_items())
+        .filter_map(|i| {
+            controllers
+                .item(i)
+                .and_downcast::<gtk::EventControllerKey>()
+        })
+        .collect::<Vec<_>>();
+    assert!(!keys.is_empty(), "missing key controller");
+    // The grip registers navigation and popup handlers separately. Deliver
+    // synthetic keys to registered handlers until one consumes the key.
+    keys.into_iter().any(|controller| {
+        controller.emit_by_name("key-pressed", &[&key, &0u32, &gdk::ModifierType::empty()])
+    })
+}
+
+fn pixels(texture: &gdk::Texture) -> (i32, i32, Vec<u8>) {
+    let stride = texture.width() as usize * 4;
+    let mut data = vec![0; stride * texture.height() as usize];
+    texture.download(&mut data, stride);
+    (texture.width(), texture.height(), data)
+}
+
+fn canvas_pixels(
+    window: &adw::ApplicationWindow,
+    canvas: &Canvas,
+    paintable: &gtk::WidgetPaintable,
+) -> Option<(i32, i32, Vec<u8>)> {
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(
+        &snapshot,
+        f64::from(canvas.width()),
+        f64::from(canvas.height()),
+    );
+    let node = snapshot.to_node()?;
+    Some(pixels(&window.renderer().unwrap().render_texture(
+        &node,
+        Some(&gtk::graphene::Rect::new(
+            0.,
+            0.,
+            canvas.width() as f32,
+            canvas.height() as f32,
+        )),
+    )))
+}
+
+fn horizontal_wipe_matches(
+    actual: &(i32, i32, Vec<u8>),
+    before: &(i32, i32, Vec<u8>),
+    after: &(i32, i32, Vec<u8>),
+    position: f64,
+) -> bool {
+    if (actual.0, actual.1) != (before.0, before.1) || (actual.0, actual.1) != (after.0, after.1) {
+        return false;
+    }
+    let edge = f64::from(actual.1) * position;
+    let stride = actual.0 as usize * 4;
+    // Canvas paints a one-pixel line and a seven-pixel handle at the edge.
+    // Compare every row outside that presentation mark and endpoint marks.
+    (5..actual.1 - 5)
+        .filter(|y| (f64::from(*y) - edge).abs() > 5.)
+        .all(|y| {
+            let row = y as usize * stride..(y as usize + 1) * stride;
+            let expected = if f64::from(y) < edge {
+                &before.2[row.clone()]
+            } else {
+                &after.2[row.clone()]
+            };
+            // Native GSK clipping changes 8-bit rasterization by up to two
+            // levels on this renderer. The source texture is checked exactly.
+            actual.2[row]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(*b) <= 2)
+        })
+}
+
+fn draft_strip_is_clear(window: &adw::ApplicationWindow) -> bool {
+    let overlay = named(window, "canvas-draft-overlay");
+    let canvas = named(window, "editor-canvas");
+    let origin = canvas
+        .compute_point(&overlay, &gtk::graphene::Point::zero())
+        .expect("canvas must map into its draft overlay");
+    assert!(overlay.is_mapped() && canvas.width() > 334 && canvas.height() > 28);
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(&overlay)).snapshot(
+        &snapshot,
+        f64::from(overlay.width()),
+        f64::from(overlay.height()),
+    );
+    let Some(node) = snapshot.to_node() else {
+        return true;
+    };
+    let texture = window.renderer().unwrap().render_texture(
+        &node,
+        Some(&gtk::graphene::Rect::new(
+            origin.x() + 24.,
+            origin.y() + (canvas.height() - 28) as f32,
+            310.,
+            24.,
+        )),
+    );
+    let stride = texture.width() as usize * 4;
+    let mut pixels = vec![0; stride * texture.height() as usize];
+    texture.download(&mut pixels, stride);
+    pixels.chunks_exact(4).all(|pixel| pixel[3] == 0)
+}
+
+#[test]
+fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1"),
+        "Use the existing owned native_session.py wrapper"
+    );
+    adw::init().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff");
+    let cancel = visualysium_core::CancelToken::default();
+    let worker::Opened::Editable(source) = worker::open(&fixture, &cancel).unwrap() else {
+        panic!("editable fixture")
+    };
+    let path = std::env::temp_dir().join(format!("vlys-t027-canvas-{}.vlys", std::process::id()));
+    visualysium_formats::save_native(
+        &source.document.capture_project().unwrap(),
+        &path,
+        &visualysium_formats::SaveOptions::default(),
+        &cancel,
+    )
+    .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let app = visualysium_desktop::application();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = visualysium_desktop::create_window(&app);
+    window.present();
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.open-file",
+        Some(&gio::File::for_path(&path).uri().to_variant()),
+    )
+    .unwrap();
+    let canvas = named(&window, "editor-canvas")
+        .downcast::<Canvas>()
+        .unwrap();
+    let status = named(&window, "document-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    until("native clean preview", || {
+        canvas.texture().is_some()
+            && status.text().contains("Current preview")
+            && status.text().ends_with("Saved")
+    });
+    until("Navigate has no idle diagnostic strip", || {
+        draft_strip_is_clear(&window)
+    });
+    let opening_state = status.tooltip_text().unwrap();
+    let viewer_stamp = canvas.published_stamp();
+    activate(&window, "crop");
+    let crop = named(&window, "panel-crop");
+    // Viewer -> editing changes the viewport and legitimately renders its new
+    // region. The status can still say "Current preview" for a pending frame.
+    // Wait for that publication and stable allocation before testing a draft.
+    let mut settled = (canvas.width(), canvas.height(), canvas.published_stamp());
+    let mut stable_since = Instant::now();
+    until_observed(
+        "editing viewport preview settles before crop draft",
+        || {
+            let current = (canvas.width(), canvas.height(), canvas.published_stamp());
+            if current != settled {
+                settled = current;
+                stable_since = Instant::now();
+            }
+            crop.is_mapped()
+                && canvas.published_stamp() > viewer_stamp
+                && status.text().contains("Current preview")
+                && stable_since.elapsed() >= Duration::from_millis(100)
+        },
+        || {
+            format!(
+                "canvas={}x{}, stamp={} (Viewer {}), status={}",
+                canvas.width(),
+                canvas.height(),
+                canvas.published_stamp(),
+                viewer_stamp,
+                status.text()
+            )
+        },
+    );
+    assert_eq!(status.tooltip_text().as_ref(), Some(&opening_state));
+    assert!(status.text().ends_with("Saved"));
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let stamp = canvas.published_stamp();
+    let settled_pixels = pixels(&canvas.texture().unwrap());
+    named(&crop, "X (px)")
+        .downcast::<gtk::SpinButton>()
+        .unwrap()
+        .set_value(4.);
+    named(&crop, "geometry-width")
+        .downcast::<gtk::SpinButton>()
+        .unwrap()
+        .set_value(20.);
+    assert!(button(&crop, "Apply crop").is_sensitive());
+    until("actual crop draft is drawn", || {
+        !draft_strip_is_clear(&window)
+    });
+    assert!(status.text().ends_with("Saved"));
+    assert_eq!(status.tooltip_text().as_ref(), Some(&opening_state));
+    assert_eq!(canvas.published_stamp(), stamp);
+    assert_eq!(pixels(&canvas.texture().unwrap()), settled_pixels);
+    key(canvas.upcast_ref(), gdk::Key::Escape);
+    until("cancel clears the draft strip", || {
+        draft_strip_is_clear(&window)
+    });
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+    for (tool, field, value) in [
+        ("crop", "geometry-width", 20.),
+        ("transform", "Translation x (px)", 3.),
+    ] {
+        activate(&window, tool);
+        let panel = named(&window, &format!("panel-{tool}"));
+        named(&panel, field)
+            .downcast::<gtk::SpinButton>()
+            .unwrap()
+            .set_value(value);
+        let state = status.tooltip_text().unwrap();
+        activate(&window, "viewer");
+        until("View clears geometry overlay", || {
+            !panel.is_mapped() && draft_strip_is_clear(&window)
+        });
+        key(canvas.upcast_ref(), gdk::Key::Return);
+        key(canvas.upcast_ref(), gdk::Key::Right);
+        let controllers = canvas.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .unwrap();
+        drag.emit_by_name::<()>("drag-begin", &[&100f64, &100f64]);
+        drag.emit_by_name::<()>("drag-update", &[&20f64, &10f64]);
+        drag.emit_by_name::<()>("drag-end", &[&20f64, &10f64]);
+        assert_eq!(status.tooltip_text().as_ref(), Some(&state));
+        assert!(!window.lookup_action("undo").unwrap().is_enabled());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        activate(&window, "edit-image");
+        until("Edit enters Move", || named(&window, "view-image").is_mapped());
+        activate(&window, "photography");
+        until("Photo Edit opens the inspector", || {
+            named(&window, "photo-value-0-0").is_mapped()
+        });
+    }
+    // Use the existing native gesture-signal route and the displayed view to
+    // exercise pointer synchronization and Apply.
+    let geometry_smoke = || {
+        let controllers = canvas.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .unwrap();
+        for (tool, apply, field) in [
+            ("crop", "Apply crop", "geometry-width"),
+            ("rotate", "Apply straighten", "Angle (degrees)"),
+            ("transform", "Apply transform", "Top left x"),
+        ] {
+            activate(&window, tool);
+            let panel = named(&window, &format!("panel-{tool}"));
+            until("geometry allocation", || panel.is_mapped());
+            assert!(
+                !button(&panel, apply).is_sensitive(),
+                "{tool} starts neutral"
+            );
+            let dimensions = [
+                source.snapshot().state.canvas().width,
+                source.snapshot().state.canvas().height,
+            ];
+            let view = canvas.inspection_view();
+            let viewport = [f64::from(canvas.width()), f64::from(canvas.height())];
+            let rect = view.rect(dimensions, viewport, canvas.scale_factor());
+            let start = if tool == "transform" {
+                [rect[0], rect[1]]
+            } else {
+                [rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.25]
+            };
+            let end = [start[0] + rect[2] * 0.2, start[1] + rect[3] * 0.1];
+            let original_value = named(&panel, field)
+                .downcast::<gtk::SpinButton>()
+                .unwrap()
+                .value();
+            for completion in 0..3 {
+                let untouched_file = std::fs::read(&path).unwrap();
+                drag.emit_by_name::<()>("drag-begin", &[&start[0], &start[1]]);
+                // Emitting drag-begin does not establish GTK's private event
+                // sequence. Match the input callback's observed origin, then
+                // pass offsets to update/end, including the synthetic case.
+                let origin = drag.start_point().unwrap_or((0., 0.));
+                let offset = [end[0] - origin.0, end[1] - origin.1];
+                drag.emit_by_name::<()>("drag-update", &[&offset[0], &offset[1]]);
+                assert!(
+                    button(&panel, apply).is_sensitive(),
+                    "{tool} pointer enables Apply"
+                );
+                assert_ne!(
+                    named(&panel, field)
+                        .downcast::<gtk::SpinButton>()
+                        .unwrap()
+                        .value(),
+                    original_value,
+                    "{tool}/{field}: view={view:?}, viewport={viewport:?}, rect={rect:?}, \
+                     start={start:?}, origin={origin:?}, offset={offset:?}, \
+                     document_end={:?}, coordinates={}",
+                    view.image_point(end, dimensions, viewport, canvas.scale_factor()),
+                    named(&window, "canvas-coordinates")
+                        .downcast::<gtk::Label>()
+                        .unwrap()
+                        .text()
+                );
+                if completion < 2 {
+                    if completion == 0 {
+                        key(canvas.upcast_ref(), gdk::Key::Escape);
+                    } else {
+                        drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+                        button(&panel, "Cancel").emit_clicked();
+                    }
+                    assert!(!button(&panel, apply).is_sensitive());
+                    assert_eq!(
+                        named(&panel, field)
+                            .downcast::<gtk::SpinButton>()
+                            .unwrap()
+                            .value(),
+                        original_value
+                    );
+                    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+                    assert_eq!(std::fs::read(&path).unwrap(), untouched_file);
+                } else {
+                    drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+                    assert!(button(&panel, apply).is_sensitive());
+                    button(&panel, apply).emit_clicked();
+                    for dialog in gtk::Window::list_toplevels()
+                        .into_iter()
+                        .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
+                        .filter(|w| w.widget_name() == "redo-branch-prompt")
+                    {
+                        dialog.response("continue");
+                    }
+                    assert!(window.lookup_action("undo").unwrap().is_enabled());
+                    activate(&window, "save");
+                    until("saved pointer geometry", || {
+                        status.text().ends_with("Saved")
+                    });
+                    let worker::Opened::Editable(changed) = worker::open(&path, &cancel).unwrap()
+                    else {
+                        panic!("geometry readback")
+                    };
+                    if tool == "transform" {
+                        assert_ne!(
+                            changed.selected_layer().unwrap().transform,
+                            source.selected_layer().unwrap().transform
+                        );
+                        assert_eq!(
+                            changed.selected_layer().unwrap().id,
+                            source.selected_layer().unwrap().id
+                        );
+                    } else {
+                        assert_ne!(
+                            [
+                                changed.snapshot().state.canvas().width,
+                                changed.snapshot().state.canvas().height,
+                            ],
+                            dimensions
+                        );
+                    }
+                    activate(&window, "undo");
+                    assert!(
+                        !window.lookup_action("undo").unwrap().is_enabled(),
+                        "single geometry commit"
+                    );
+                    activate(&window, "save");
+                    until("saved pointer undo", || status.text().ends_with("Saved"));
+                    let worker::Opened::Editable(restored) = worker::open(&path, &cancel).unwrap()
+                    else {
+                        panic!("geometry undo readback")
+                    };
+                    assert_eq!(
+                        [
+                            restored.snapshot().state.canvas().width,
+                            restored.snapshot().state.canvas().height,
+                        ],
+                        dimensions
+                    );
+                    assert_eq!(
+                        (
+                            restored.snapshot().state.canvas().dpi_x,
+                            restored.snapshot().state.canvas().dpi_y,
+                        ),
+                        (
+                            source.snapshot().state.canvas().dpi_x,
+                            source.snapshot().state.canvas().dpi_y,
+                        )
+                    );
+                    assert_eq!(
+                        restored.selected_layer().unwrap().transform,
+                        source.selected_layer().unwrap().transform
+                    );
+                }
+            }
+        }
+    };
+    activate(&window, "sampler");
+    let sampler = named(&window, "panel-sampler");
+    named(&sampler, "Sample x (document px)")
+        .downcast::<gtk::SpinButton>()
+        .unwrap()
+        .set_value(7.);
+    named(&sampler, "Sample y (document px)")
+        .downcast::<gtk::SpinButton>()
+        .unwrap()
+        .set_value(9.);
+    assert!(named(&window, "canvas-coordinates")
+        .downcast::<gtk::Label>()
+        .unwrap()
+        .text()
+        .contains("x 7.00 y 9.00"));
+    assert!(!button(&sampler, "Sample / Pin / Remove").is_sensitive());
+    activate(&window, "guides");
+    let navigate = named(&window, "panel-guides");
+    let guide_details = named(&navigate, "session-guides-details")
+        .downcast::<gtk::Expander>()
+        .unwrap();
+    guide_details.set_expanded(true);
+    until("guide fields mapped", || {
+        named(&navigate, "Guide position (document px)").is_mapped()
+    });
+    named(&navigate, "Guide position (document px)")
+        .downcast::<gtk::SpinButton>()
+        .unwrap()
+        .set_value(8.);
+    button(&navigate, "Add guide").emit_clicked();
+    let guides = named(&navigate, "session-guides")
+        .downcast::<gtk::DropDown>()
+        .unwrap();
+    assert_eq!(guides.model().unwrap().n_items(), 1);
+    let position = named(&navigate, "Guide position (document px)")
+        .downcast::<gtk::SpinButton>()
+        .unwrap();
+    position.set_value(10.);
+    button(&navigate, "Update selected guide").emit_clicked();
+    let guide_text = || {
+        guides
+            .model()
+            .unwrap()
+            .item(0)
+            .unwrap()
+            .downcast::<gtk::StringObject>()
+            .unwrap()
+            .string()
+    };
+    assert!(guide_text().contains("10.00"));
+    canvas.grab_focus();
+    key(canvas.upcast_ref(), gdk::Key::Right);
+    assert!(guide_text().contains("11.00"));
+    let rulers = descendants(&navigate)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+        .find(|w| w.label().as_deref() == Some("Session rulers / guides"))
+        .unwrap();
+    rulers.set_active(true);
+    let dimensions = [
+        source.snapshot().state.canvas().width,
+        source.snapshot().state.canvas().height,
+    ];
+    let rect = canvas.inspection_view().rect(
+        dimensions,
+        [canvas.width() as f64, canvas.height() as f64],
+        canvas.scale_factor(),
+    );
+    let x = rect[0] + 11. / dimensions[0] as f64 * rect[2];
+    let y = rect[1] + rect[3] / 2.;
+    let offset = 3. / dimensions[0] as f64 * rect[2];
+    let controllers = canvas.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+    drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+    // Synthetic gestures do not supply GTK's private start_point.
+    drag.emit_by_name::<()>("drag-update", &[&(x + offset), &y]);
+    drag.emit_by_name::<()>("drag-end", &[&offset, &0f64]);
+    assert!(guide_text().contains("14.00"));
+    key(canvas.upcast_ref(), gdk::Key::Delete);
+    assert_eq!(guides.model().unwrap().n_items(), 0);
+    button(&navigate, "Add guide").emit_clicked();
+    button(&navigate, "Remove selected guide").emit_clicked();
+    assert_eq!(guides.model().unwrap().n_items(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    activate(&window, "photography");
+    button(&window, "Curves…").emit_clicked();
+    let host = named(&window, "curve-instrument");
+    until("floating curve allocation", || {
+        host.is_mapped() && host.width() == 420 && host.height() == 304
+    });
+    for (items, selected) in [(3, 1), (4, 1), (3, 0), (4, 0)] {
+        let selector = descendants(&host)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
+            .find(|w| w.model().is_some_and(|m| m.n_items() == items))
+            .unwrap();
+        selector.set_selected(selected);
+        until("virtual Curves remains mounted", || host.is_mapped());
+        assert_eq!(
+            descendants(&host)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
+                .find(|w| w.model().is_some_and(|m| m.n_items() == items))
+                .unwrap()
+                .selected(),
+            selected
+        );
+        assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    }
+    let position = (host.margin_start(), host.margin_top());
+    button(&host, "Move").emit_clicked();
+    key(&named(&host, "curve-title"), gdk::Key::Left);
+    assert_eq!(host.margin_start(), position.0 - 1);
+    key(&named(&host, "curve-title"), gdk::Key::Escape);
+    assert_eq!((host.margin_start(), host.margin_top()), position);
+    until(
+        "expanded instrument allocated before collapse baseline",
+        || host.is_mapped() && host.height() == 304,
+    );
+    let expanded_height = host.height();
+    button(&host, "Collapse").emit_clicked();
+    let scroller = named(&host, "curve-shell");
+    let title = named(&host, "curve-title");
+    let shell = title.parent().unwrap();
+    let expand = button(&host, "Expand");
+    let observed = || {
+        format!(
+            "host={}x{} minimum={:?} expanded_height={} margins=({}, {}); \
+             scroller={}x{} request={:?} minimum={:?}; shell_children={}; title={}x{}; \
+             expand mapped={} sensitive={} focusable={} bounds={:?}",
+            host.width(),
+            host.height(),
+            host.measure(gtk::Orientation::Vertical, host.width()),
+            expanded_height,
+            host.margin_start(),
+            host.margin_top(),
+            scroller.width(),
+            scroller.height(),
+            scroller.size_request(),
+            scroller.measure(gtk::Orientation::Vertical, scroller.width()),
+            shell.observe_children().n_items(),
+            title.width(),
+            title.height(),
+            expand.is_mapped(),
+            expand.is_sensitive(),
+            expand.is_focusable(),
+            expand.compute_bounds(&host),
+        )
+    };
+    until_observed(
+        "collapsed instrument",
+        || {
+            // 40 is the scroller's request, not a promise about the host's
+            // allocation: GTK also measures native header/scrollbar minimums.
+            scroller.height_request() == 40
+                && shell.first_child().as_ref() == Some(&title)
+                && title.next_sibling().is_none()
+                && host.is_mapped()
+                && host.height()
+                    == scroller
+                        .measure(gtk::Orientation::Vertical, scroller.width())
+                        .0
+                && host.height() < expanded_height
+                && title.height() > 0
+                && expand.is_mapped()
+                && expand.is_sensitive()
+                && expand.is_focusable()
+        },
+        observed,
+    );
+    // Collapse/Expand now lives in the native title menu. Its menu button
+    // remains in the compact shell; popup command bounds belong to the popover.
+    assert!(descendants(&title)
+        .iter()
+        .any(|w| w.is::<gtk::MenuButton>() && w.is_mapped()));
+    expand.emit_clicked();
+    until("expanded instrument", || host.height() == 304);
+    let dock = descendants(&host)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| b.tooltip_text().as_deref() == Some("Dock"))
+        .unwrap();
+    dock.emit_clicked();
+    until_observed(
+        "curve docks in shared inspector",
+        || host.is_mapped() && host.ancestor(gtk::ScrolledWindow::static_type()).is_some(),
+        observed,
+    );
+    let float = descendants(&host)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| b.tooltip_text().as_deref() == Some("Float"))
+        .unwrap();
+    float.emit_clicked();
+    until("floating restored", || {
+        host.is_mapped() && host.height() == 304
+    });
+    until("reference ready", || {
+        window.lookup_action("wipe").unwrap().is_enabled()
+    });
+    let original_pixels = pixels(&canvas.texture().unwrap());
+    let exposure = named(&window, "photo-value-0-0")
+        .downcast::<gtk::SpinButton>()
+        .unwrap();
+    exposure.set_value(1.25);
+    until("distinct edited comparison pixels", || {
+        pixels(&canvas.texture().unwrap()) != original_pixels
+    });
+    activate(&window, "wipe");
+    let toggle = named(&window, "comparison-toggle")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert!(toggle.is_active());
+    assert!(!descendants(window.upcast_ref())
+        .iter()
+        .any(|w| w.widget_name() == "wipe-percent"));
+    let grip = named(&window, "comparison-wipe-grip");
+    assert!(grip.is_mapped() && grip.is_focusable());
+    let popover = descendants(&grip)
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::Popover>().ok())
+        .unwrap();
+    let observed = || {
+        let controllers = grip.observe_controllers();
+        format!(
+            "grip mapped={} realized={} size={}x{} focus={}; window focus={:?} surface={:?}; \
+             key controllers={:?}; popover mapped={} realized={} size={}x{}",
+            grip.is_mapped(),
+            grip.is_realized(),
+            grip.width(),
+            grip.height(),
+            grip.has_focus(),
+            gtk::prelude::GtkWindowExt::focus(&window).map(|w| w.widget_name()),
+            window.surface().map(|s| s.is_mapped()),
+            (0..controllers.n_items())
+                .filter_map(|i| controllers
+                    .item(i)
+                    .and_downcast::<gtk::EventControllerKey>())
+                .map(|c| c.propagation_phase())
+                .collect::<Vec<_>>(),
+            popover.is_mapped(),
+            popover.is_realized(),
+            popover.width(),
+            popover.height()
+        )
+    };
+    until_observed(
+        "wipe grip allocated",
+        || grip.is_mapped() && grip.width() > 0 && grip.height() > 0,
+        observed,
+    );
+    assert!(grip.grab_focus(), "{}", observed());
+    until_observed("wipe grip focused", || grip.has_focus(), observed);
+    assert!(
+        key(&grip, gdk::Key::Menu),
+        "Menu reaches a registered handler: {}",
+        observed()
+    );
+    until_observed("handle orientation menu", || popover.is_mapped(), observed);
+    let orientation = named(&popover, "wipe-orientation")
+        .downcast::<gtk::DropDown>()
+        .unwrap();
+    orientation.set_selected(1);
+    popover.popdown();
+    until("comparison popup closed", || !popover.is_mapped());
+    assert!(key(&grip, gdk::Key::End), "End is handled");
+    assert!(grip.tooltip_text().unwrap().contains("100"));
+    assert!(key(&grip, gdk::Key::Home), "Home is handled");
+    assert!(grip.tooltip_text().unwrap().contains("0"));
+    let controllers = grip.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+    // Await live paint publication at both endpoints before using their
+    // pixels as the exact reference for rapid divider motion.
+    let paintable = gtk::WidgetPaintable::new(Some(&canvas));
+    let endpoint_started = Instant::now();
+    until("edited endpoint paint settles", || {
+        endpoint_started.elapsed() >= Duration::from_millis(100)
+    });
+    let current_texture = pixels(&canvas.texture().unwrap());
+    let stamp = canvas.published_stamp();
+    let view = canvas.inspection_view();
+    let state = status.tooltip_text();
+    until("live edited canvas snapshot available", || {
+        canvas_pixels(&window, &canvas, &paintable).is_some()
+    });
+    let after = canvas_pixels(&window, &canvas, &paintable).unwrap();
+    key(&grip, gdk::Key::End);
+    until("opening side publishes", || {
+        canvas_pixels(&window, &canvas, &paintable).is_some_and(|p| p != after)
+    });
+    let before = canvas_pixels(&window, &canvas, &paintable).unwrap();
+    key(&grip, gdk::Key::Home);
+    until("edited side publishes", || {
+        canvas_pixels(&window, &canvas, &paintable)
+            .is_some_and(|p| horizontal_wipe_matches(&p, &before, &after, 0.))
+    });
+    let overlay = canvas.parent().unwrap();
+    let grip_origin = grip
+        .compute_point(&overlay, &gtk::graphene::Point::zero())
+        .unwrap();
+    drag.emit_by_name::<()>("drag-begin", &[&0f64, &0f64]);
+    for position in [0.95, 0.05, 0.8, 0.2, 1., 0.] {
+        let local_origin = grip
+            .compute_point(&overlay, &gtk::graphene::Point::zero())
+            .unwrap();
+        let local_y =
+            f64::from(canvas.height()) * position - f64::from(local_origin.y() - grip_origin.y());
+        drag.emit_by_name::<()>("drag-update", &[&0f64, &local_y]);
+        until_observed(
+            "rapid wipe preserves side pixels",
+            || {
+                canvas_pixels(&window, &canvas, &paintable)
+                    .is_some_and(|p| horizontal_wipe_matches(&p, &before, &after, position))
+            },
+            || {
+                let mut mismatches = Vec::new();
+                let mut max_delta = 0;
+                if let Some(actual) = canvas_pixels(&window, &canvas, &paintable) {
+                    let edge = actual.1 as f64 * position;
+                    for y in 5..actual.1 - 5 {
+                        if (y as f64 - edge).abs() <= 5. {
+                            continue;
+                        }
+                        let reference = if (y as f64) < edge { &before } else { &after };
+                        for x in 0..actual.0 {
+                            let at = ((y * actual.0 + x) * 4) as usize;
+                            let a = &actual.2[at..at + 4];
+                            let b = &reference.2[at..at + 4];
+                            max_delta = max_delta
+                                .max(a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap());
+                            if a != b && mismatches.len() < 8 {
+                                mismatches.push((x, y, a.to_vec(), b.to_vec()));
+                            }
+                        }
+                    }
+                }
+                format!("position={position} grip={:?} canvas={}x{} local_y={local_y} origin={grip_origin:?} current_origin={local_origin:?} max_delta={max_delta} first_mismatches={mismatches:?}",
+                    grip.tooltip_text(), canvas.width(), canvas.height())
+            },
+        );
+        assert_eq!(
+            canvas.published_stamp(),
+            stamp,
+            "wipe must not schedule image work"
+        );
+        assert_eq!(canvas.inspection_view(), view);
+        assert_eq!(pixels(&canvas.texture().unwrap()), current_texture);
+        assert_eq!(status.tooltip_text(), state, "wipe does not edit");
+    }
+    drag.emit_by_name::<()>("drag-end", &[&0f64, &0f64]);
+    drag.emit_by_name::<()>("drag-begin", &[&0f64, &0f64]);
+    drag.emit_by_name::<()>("drag-update", &[&0f64, &100f64]);
+    assert!(!grip.tooltip_text().unwrap().contains("· 0%"));
+    drag.emit_by_name::<()>("cancel", &[&None::<gdk::EventSequence>]);
+    assert!(grip.tooltip_text().unwrap().contains("· 0%"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    activate(&window, "wipe");
+    until("comparison off restores edited view", || {
+        canvas_pixels(&window, &canvas, &paintable)
+            .is_some_and(|p| horizontal_wipe_matches(&p, &before, &after, 0.))
+    });
+    assert!(key(exposure.upcast_ref(), gdk::Key::Escape));
+    geometry_smoke();
+    window.close();
+    until("owned dirty close", || {
+        for w in gtk::Window::list_toplevels() {
+            if let Ok(d) = w.downcast::<adw::MessageDialog>() {
+                d.response("discard");
+            }
+        }
+        app.windows().is_empty()
+    });
+    app.quit();
+    std::fs::remove_file(path).unwrap();
+}

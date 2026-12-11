@@ -1,0 +1,252 @@
+/* Native GTK material. System fonts, semantic states and high contrast remain authoritative. */
+.bootstrap-status { padding: 32px; }
+.editor { background: @window_bg_color; color: @window_fg_color; }
+.workspace-header { min-height: 0; padding: 0; }
+.workspace-header > windowhandle > box { min-height: 48px; padding: 0 12px; }
+.workspace-header button { min-height: 32px; min-width: 32px; padding: 0 8px; }
+.workspace-header button.image-button { min-width: 32px; padding: 0; }
+.workspace-header button:not(.suggested-action),
+.workspace-header menubutton > button,
+.tool-options button,
+.browser-location button,
+.selection-bar button:not(.suggested-action) { background: transparent; box-shadow: none; }
+.workspace-modes { padding: 2px; border-radius: 6px; background: alpha(@window_fg_color, .04); }
+.workspace-modes button { min-width: 64px; }
+.workspace-modes button.active { background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.workspace-header button:not(.suggested-action):hover,
+.tool-options button:hover, .browser-location button:hover,
+.selection-bar button:not(.suggested-action):hover { background: alpha(@window_fg_color, .06); }
+.workspace-header button:not(.suggested-action):active,
+.tool-options button:active, .browser-location button:active { background: alpha(@window_fg_color, .1); }
+.document-tabs { min-height: 32px; padding: 0 8px; }
+.document-tab { border-bottom: 2px solid transparent; }
+.document-tab.active { background: alpha(@accent_bg_color, .18); border-bottom-color: @accent_color; }
+.document-tab button { min-height: 28px; padding: 0 8px; background: transparent; box-shadow: none; }
+.tool-options { min-height: 36px; padding: 0 12px; border-bottom: 1px solid @borders; }
+.tool-options button, .tool-options dropdown { min-height: 28px; }
+.tool-rail { min-width: 128px; padding: 8px 0; }
+.tool-rail button { min-width: 104px; min-height: 32px; padding: 0 8px; margin: 0 4px; font-size: inherit; font-weight: 400; }
+.tool-rail separator { margin: 4px 12px; }
+.inspector { padding: 12px 16px; }
+.inspector-tabs { padding: 8px 12px 0; }
+.editor .inspector-tabs button { min-width: 0; min-height: 32px; }
+.inspector-tabs button { padding: 0 8px; background: transparent; box-shadow: none; border-radius: 0; border-bottom: 2px solid transparent; }
+.inspector-tabs button:checked { background: alpha(@accent_bg_color, .08); border-bottom-color: @accent_color; color: @accent_color; }
+.inspector-tabs button:hover { background: alpha(@window_fg_color, .06); }
+.inspector .heading { margin-top: 4px; }
+.inspector list { background: transparent; }
+.inspector list row { min-height: 34px; border-radius: 6px; }
+.inspector .history-list row { min-height: 32px; padding: 0 8px; }
+.inspector .adjustment-list row { padding: 4px 8px; }
+.status-bar { min-height: 26px; padding: 0 12px; font-size: .92em; }
+.photo-opening-progress > trough, .photo-opening-progress > trough > progress {
+    min-height: 3px;
+    border-radius: 3px;
+}
+.muted, .status-bar { color: alpha(@window_fg_color, .8); }
+.numeric, spinbutton text { font-family: monospace; font-variant-numeric: tabular-nums; }
+.direct-photo { padding: 4px 0 8px; }
+.direct-photo spinbutton { min-width: 80px; min-height: 32px; }
+.direct-photo spinbutton text { min-width: 40px; padding: 0 2px; }
+.direct-photo spinbutton button { min-width: 12px; padding: 0; }
+.direct-photo scale { margin: 0; padding: 6px 0; }
+.direct-photo scale.outside-quick-range { border-right: 2px solid @accent_color; }
+.direct-photo .parameter-row { padding: 0; }
+.direct-photo .parameter-row > box { min-height: 32px; }
+.direct-photo .parameter-row scale { min-height: 16px; padding: 2px 0 6px; }
+.direct-photo .parameter-row button.flat { min-width: 24px; min-height: 28px; padding: 0; }
+#photo-target { min-height: 32px; }
+#photo-target button { min-height: 28px; padding: 0 4px; }
+.export-form { padding: 8px; }
+.editor paned > separator { min-width: 6px; background: @window_bg_color; box-shadow: inset -1px 0 @borders; }
+.notice-bar { padding: 8px 12px; background: @card_bg_color; border-top: 1px solid @borders; }
+.action-result { min-height: 40px; padding: 0 8px; }
+.zoom-hud, .floating-instrument, .selection-bar {
+  background: alpha(@window_bg_color, .96);
+  color: @window_fg_color;
+  border: 1px solid alpha(@window_fg_color, .5);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px alpha(black, .24);
+}
+.zoom-hud { padding: 4px 8px; }
+.zoom-hud button, .zoom-hud menubutton > button { min-width: 24px; min-height: 32px; padding: 0 4px; background: transparent; box-shadow: none; }
+.zoom-hud spinbutton { min-width: 80px; min-height: 32px; }
+.zoom-hud spinbutton text { min-width: 40px; padding: 0 4px; }
+.zoom-hud spinbutton button { min-width: 32px; padding: 0; }
+.zoom-hud separator { margin: 4px; }
+.zoom-hud button:hover, .instrument-title button:hover { background: alpha(@window_fg_color, .06); }
+.zoom-hud button:active, .instrument-title button:active { background: alpha(@window_fg_color, .1); }
+.instrument-title button:checked { background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.instrument-title { min-height: 36px; padding: 2px 8px; border-bottom: 1px solid @borders; }
+.instrument-title button, .instrument-title menubutton > button { min-height: 28px; min-width: 28px; padding: 0; background: transparent; box-shadow: none; }
+.instrument-body { padding: 12px; }
+.docked-instrument { background: @window_bg_color; border-bottom: 1px solid @borders; }
+.browser-location { min-height: 40px; padding: 0 12px; }
+.browser-location button, .browser-location menubutton > button { min-width: 32px; min-height: 32px; padding: 0 6px; }
+.browser-tools { min-height: 36px; padding: 0 12px; }
+.browser-menu-options { min-width: 132px; background: transparent; }
+.browser-menu-options > row { padding: 3px 8px; border-radius: 4px; }
+.browser-navigation { padding: 8px 12px; }
+#browser-folder-tree { background: transparent; }
+#browser-folder-tree > row { min-height: 28px; border-radius: 4px; }
+#browser-folder-tree > row:selected, .browser-rows > row:selected { background: alpha(@accent_bg_color, .2); }
+.browser-rows { background: transparent; }
+.browser-file-row { min-height: 30px; padding: 0 14px; }
+.browser-details-header { padding: 6px 16px 6px 46px; border-bottom: 1px solid @borders; }
+.browser-details-header label { font-weight: 600; }
+.browser-preview { padding: 12px; }
+.browser-preview .heading { min-height: 32px; }
+.browser-preview picture { background: alpha(@window_fg_color, .03); }
+#browser-selected-preview:focus-visible { outline: 2px solid @accent_color; outline-offset: -2px; }
+.browser-metadata { padding: 0; font-size: .92em; }
+.browser-state { padding: 16px; }
+.photo-grid { padding: 12px; }
+.photo-grid > child { padding: 4px; border-radius: 0; border: 1px solid transparent; }
+.photo-grid > child:selected { border-color: @accent_color; background: alpha(@accent_bg_color, .2); }
+.browser-tile { padding: 0; }
+.browser-tile label { min-height: 20px; }
+.browser-tile picture, .film-tile picture { border-radius: 0; }
+.selection-bar { min-height: 36px; padding: 0 12px; border-radius: 0; border-top: 1px solid @borders; }
+.selection-bar button { min-height: 28px; padding: 0 8px; }
+.selection-bar label { padding: 0 12px 0 0; }
+.film-tile { padding: 6px 8px; }
+.film-tile label { min-height: 20px; }
+.comparison-label { padding: 8px 12px; border-bottom: 1px solid @borders; }
+.comparison-policy { padding: 6px 12px; }
+.utility-footer { border-top: 1px solid @borders; }
+.utility-footer button:not(.suggested-action) { background: transparent; box-shadow: none; }
+.utility-footer button:not(.suggested-action):hover { background: alpha(@window_fg_color, .06); }
+/* Explicit palette roles; no whole-widget transparency or web-only CSS. */
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) { background: #181a1d; color: #f0f2f5; }
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .workspace-header,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .document-tabs,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .tool-options,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .tool-rail,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .inspector,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .inspector-tabs,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .status-bar,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .browser-navigation,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .browser-preview,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .browser-metadata,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .browser-tools,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .browser-location { background: #22252a; }
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .zoom-hud,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .floating-instrument,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .selection-bar { background: alpha(#22252a, .96); color: #f0f2f5; border-color: alpha(#98a2b0, .5); }
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .muted,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .status-bar { color: #b7bec8; }
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) .document-tab.active,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) list row:selected,
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) gridview > child:selected { background: #30445e; color: #f0f2f5; }
+.editor:not(.high-contrast):not(.theme-light):not(.theme-system) button.suggested-action { background: #94bfff; color: #181a1d; }
+.editor.theme-gray:not(.high-contrast) { background: #303236; }
+.editor.theme-gray:not(.high-contrast) .workspace-header,
+.editor.theme-gray:not(.high-contrast) .document-tabs,
+.editor.theme-gray:not(.high-contrast) .tool-options,
+.editor.theme-gray:not(.high-contrast) .tool-rail,
+.editor.theme-gray:not(.high-contrast) .inspector,
+.editor.theme-gray:not(.high-contrast) .inspector-tabs,
+.editor.theme-gray:not(.high-contrast) .status-bar,
+.editor.theme-gray:not(.high-contrast) .browser-navigation,
+.editor.theme-gray:not(.high-contrast) .browser-preview,
+.editor.theme-gray:not(.high-contrast) .browser-metadata,
+.editor.theme-gray:not(.high-contrast) .browser-tools,
+.editor.theme-gray:not(.high-contrast) .browser-location { background: #393c42; }
+.editor.theme-gray:not(.high-contrast) .zoom-hud,
+.editor.theme-gray:not(.high-contrast) .floating-instrument,
+.editor.theme-gray:not(.high-contrast) .selection-bar { background: alpha(#393c42, .96); }
+.editor.theme-light:not(.high-contrast) { background: #e3e6ea; color: #20242a; }
+.editor.theme-light:not(.high-contrast) .workspace-header,
+.editor.theme-light:not(.high-contrast) .document-tabs,
+.editor.theme-light:not(.high-contrast) .tool-options,
+.editor.theme-light:not(.high-contrast) .tool-rail,
+.editor.theme-light:not(.high-contrast) .inspector,
+.editor.theme-light:not(.high-contrast) .inspector-tabs,
+.editor.theme-light:not(.high-contrast) .browser-navigation,
+.editor.theme-light:not(.high-contrast) .browser-preview,
+.editor.theme-light:not(.high-contrast) .browser-metadata { background: #f4f5f7; }
+.editor.theme-light:not(.high-contrast) .zoom-hud,
+.editor.theme-light:not(.high-contrast) .floating-instrument,
+.editor.theme-light:not(.high-contrast) .selection-bar { background: alpha(#f4f5f7, .96); color: #20242a; border-color: alpha(#657181, .5); }
+.editor.high-contrast .zoom-hud, .editor.high-contrast .floating-instrument,
+.editor.high-contrast .selection-bar {
+  background: @window_bg_color; color: @window_fg_color;
+  border: 2px solid @window_fg_color; box-shadow: none;
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud {
+  background: alpha(#15191f, .79);
+  color: #f6f7f9;
+  border-color: alpha(white, .24);
+  box-shadow: 0 3px 14px alpha(black, .30);
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom spinbutton {
+  background: alpha(black, .32);
+  color: #f6f7f9;
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:hover {
+  background: alpha(white, .13);
+}
+
+/* The comparator reserves its controls below the photographs at every size. */
+.comparison-tools { padding: 6px 12px; }
+.comparison-tools button, .comparison-tools menubutton > button {
+  min-height: 28px; padding: 0 8px; background: transparent; box-shadow: none;
+}
+.comparison-tools button:hover { background: alpha(@window_fg_color, .06); }
+.comparison-tools button:checked { background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.comparison-pane { border: 1px solid @borders; }
+.comparison-pane:hover { border-color: alpha(@window_fg_color, .6); }
+.comparison-pane.active { border-color: @accent_color; }
+.comparison-label { padding: 4px 8px; }
+.comparison-facts { min-height: 28px; padding: 0 12px; font-size: .92em; }
+.editor:not(.theme-system):not(.high-contrast) .workspace-modes button.active,
+.editor:not(.theme-system):not(.high-contrast) .inspector-tabs button:checked,
+.editor:not(.theme-system):not(.high-contrast) .comparison-tools button:checked,
+.editor:not(.theme-system):not(.high-contrast) .document-tab.active {
+  background: alpha(#94bfff, .15); color: #94bfff; border-bottom-color: #94bfff;
+}
+.editor.theme-light:not(.high-contrast) .workspace-modes button.active,
+.editor.theme-light:not(.high-contrast) .inspector-tabs button:checked,
+.editor.theme-light:not(.high-contrast) .comparison-tools button:checked,
+.editor.theme-light:not(.high-contrast) .document-tab.active { color: #1c63b8; border-bottom-color: #1c63b8; }
+.editor:not(.theme-system):not(.high-contrast) .comparison-pane.active { border-color: #94bfff; }
+.editor.theme-light:not(.high-contrast) .comparison-pane.active { border-color: #1c63b8; }
+.comparison-heading { min-height: 32px; background: alpha(@window_fg_color, .035); }
+.comparison-heading button, .comparison-heading menubutton > button { min-width: 28px; min-height: 28px; padding: 0 4px; background: transparent; box-shadow: none; }
+
+/* Ordered editing controls use native focus, checked and expanded states. */
+.adjustment-list row { border-bottom: 1px solid @borders; border-left: 2px solid transparent; }
+.inspector .adjustment-list row { padding: 0; border-radius: 0; }
+.adjustment-list row:selected { border-left-color: @accent_color; }
+.adjustment-header { min-height: 36px; padding: 0 4px; }
+.adjustment-header button, .adjustment-header menubutton > button { min-width: 24px; min-height: 32px; padding: 0 2px; background: transparent; box-shadow: none; }
+.adjustment-header button label { font-weight: 600; }
+.adjustment-parameters { padding: 8px 10px 12px; }
+.adjustment-summary { font-size: .92em; padding: 0 12px 8px 30px; }
+.adjustment-parameters spinbutton { min-width: 120px; min-height: 32px; }
+.adjustment-parameters spinbutton text { min-width: 44px; padding: 0 4px; }
+.adjustment-parameters spinbutton button { min-width: 24px; padding: 0 2px; }
+.adjustment-add { min-height: 32px; }
+.adjustment-picker { padding: 8px; }
+.adjustment-picker button { min-height: 32px; padding: 0 8px; }
+.adjustment-picker expander { padding: 4px 0; }
+
+.adjustment-list row:selected .adjustment-parameters { background: @window_bg_color; color: @window_fg_color; }
+.editor .tool-rail button.suggested-action { background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-parameters { background: #22252a; color: #f0f2f5; }
+.editor.theme-gray:not(.high-contrast) .adjustment-parameters { background: #393c42; }
+.editor.theme-light:not(.high-contrast) .adjustment-parameters { background: #f4f5f7; color: #20242a; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .tool-rail button.suggested-action { background: #30445e; color: #94bfff; }
+.editor.theme-light:not(.high-contrast) .tool-rail button.suggested-action { background: #dce9fa; color: #174f94; }
+
+/* Custom accents stay local to editing controls; native System/HC roles survive. */
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-list row:selected { border-left-color: #94bfff; background: #30445e; color: #f0f2f5; }
+.editor.theme-light:not(.high-contrast) .adjustment-list row:selected { border-left-color: #174f94; background: #dce9fa; color: #20242a; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-header checkbutton check:checked { background: #94bfff; border-color: #94bfff; color: #181a1d; }
+.editor.theme-light:not(.high-contrast) .adjustment-header checkbutton check:checked { background: #174f94; border-color: #174f94; color: #ffffff; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-parameters scale highlight { background: #94bfff; }
+.editor.theme-light:not(.high-contrast) .adjustment-parameters scale highlight { background: #174f94; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-parameters spinbutton:not(.error):focus-within { outline: 2px solid #94bfff; outline-offset: -2px; box-shadow: none; }
+.editor.theme-light:not(.high-contrast) .adjustment-parameters spinbutton:not(.error):focus-within { outline: 2px solid #174f94; outline-offset: -2px; box-shadow: none; }
+.editor:not(.theme-system):not(.theme-light):not(.high-contrast) .adjustment-parameters spinbutton text selection { background: #30445e; color: #f0f2f5; }
+.editor.theme-light:not(.high-contrast) .adjustment-parameters spinbutton text selection { background: #dce9fa; color: #20242a; }
