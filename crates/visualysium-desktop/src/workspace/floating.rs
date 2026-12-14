@@ -152,86 +152,177 @@ fn free_position(
 }
 
 fn keep_hud(pinned: bool, hover: bool, focus: bool, gesture: bool, idle: Duration) -> bool {
-    pinned || hover || focus || gesture || idle < Duration::from_millis(1800)
-}
-
-pub(super) fn zoom_range(percent: &gtk::SpinButton, name: &str) -> gtk::Scale {
-    let adjustment = percent.adjustment();
-    let range = gtk::Scale::with_range(
-        gtk::Orientation::Horizontal,
-        adjustment.lower().ln(),
-        adjustment.upper().ln(),
-        1.05_f64.ln(),
-    );
-    range.set_widget_name(name);
-    range.set_width_request(164);
-    range.set_margin_top(8);
-    range.set_margin_bottom(8);
-    range.set_margin_start(10);
-    range.set_margin_end(10);
-    range.set_draw_value(false);
-    range.update_property(&[
-        gtk::accessible::Property::Label("Zoom level"),
-        gtk::accessible::Property::ValueText(&format!("{:.0}%", percent.value())),
-    ]);
-    adjustment
-        .bind_property("value", &range.adjustment(), "value")
-        .bidirectional()
-        .sync_create()
-        .transform_to(|_, value: f64| Some(value.ln()))
-        .transform_from(|_, value: f64| Some(value.exp()))
-        .build();
-    range.connect_value_changed(|range| {
-        range.update_property(&[gtk::accessible::Property::ValueText(&format!(
-            "{:.0}%",
-            range.value().exp()
-        ))]);
-    });
-    range
+    pinned || hover || focus || gesture || idle < Duration::from_millis(1500)
 }
 
 impl Workspace {
+    pub(super) fn populate_image_action_bar(self: &Rc<Self>) {
+        let row = &self.image_actions;
+        let divider = || gtk::Separator::new(gtk::Orientation::Vertical);
+        for (id, label, icon) in [
+            ("undo", "Undo", "edit-undo-symbolic"),
+            ("redo", "Redo", "edit-redo-symbolic"),
+        ] {
+            let button = self.button(id, Some(icon));
+            button.set_widget_name(&format!("image-{id}"));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            row.append(&button);
+        }
+        let toggle = |button: &gtk::ToggleButton, name, action| {
+            button.set_widget_name(name);
+            button.set_action_name(Some(&format!("win.{action}")));
+            self.buttons
+                .borrow_mut()
+                .push((String::from(action), button.clone().upcast()));
+            row.append(button);
+        };
+        row.append(&divider());
+        toggle(
+            &gtk::ToggleButton::with_label("Histogram"),
+            "image-histogram",
+            "histogram",
+        );
+        toggle(
+            &gtk::ToggleButton::with_label("Properties"),
+            "image-properties-toggle",
+            "properties",
+        );
+        toggle(&self.image_curves, "image-curves", "curve-visibility");
+        row.append(&self.image_guides);
+        row.append(&divider());
+        toggle(
+            &gtk::ToggleButton::with_label("Pin Zoom"),
+            "image-pin-zoom",
+            "hud-pin",
+        );
+        let reset = self.button("reset-layout", None);
+        reset.set_widget_name("image-reset-layout");
+        reset.set_label("Reset Layout");
+        row.append(&reset);
+        self.edit_actions.prepend(&divider());
+        let inspector = self.button("inspector", Some("sidebar-show-symbolic"));
+        inspector.set_widget_name("image-inspector-toggle");
+        inspector.update_property(&[gtk::accessible::Property::Label("Inspector")]);
+        self.edit_actions.append(&inspector);
+        row.append(&self.edit_actions);
+
+        let popover = gtk::Popover::new();
+        self.image_guides.set_popover(Some(&popover));
+        let host = self
+            .tool_pages
+            .parent()
+            .and_downcast::<gtk::Box>()
+            .expect("tool page host")
+            .downgrade();
+        let previous = Rc::new(RefCell::new(None));
+        let weak = Rc::downgrade(self);
+        let original_host = host.clone();
+        let previous_page = previous.clone();
+        popover.connect_show(move |popover| {
+            let (Some(ui), Some(host)) = (weak.upgrade(), original_host.upgrade()) else {
+                return;
+            };
+            if ui.active_tool.get() != "navigate" || ui.tool_pages.child_by_name("guides").is_none()
+            {
+                ui.select_tool("navigate");
+            }
+            if ui.active_tool.get() != "navigate" {
+                popover.popdown();
+                return;
+            }
+            let Some(panel) = ui.tool_pages.child_by_name("guides") else {
+                return;
+            };
+            previous_page.replace(ui.tool_pages.visible_child_name());
+            if let Some(scopes) = panel.last_child() {
+                scopes.set_visible(false);
+            }
+            if let Some(guides) = panel.first_child().and_downcast::<gtk::Expander>() {
+                guides.set_expanded(true);
+            }
+            ui.tool_pages.set_visible_child_name("guides");
+            host.remove(&ui.tool_pages);
+            popover.set_child(Some(&ui.tool_pages));
+        });
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |popover| {
+            let (Some(ui), Some(host), Some(page)) =
+                (weak.upgrade(), host.upgrade(), previous.take())
+            else {
+                return;
+            };
+            popover.set_child(gtk::Widget::NONE);
+            host.append(&ui.tool_pages);
+            if let Some(scopes) = ui
+                .tool_pages
+                .child_by_name("guides")
+                .and_then(|panel| panel.last_child())
+            {
+                scopes.set_visible(true);
+            }
+            if ui.tool_pages.visible_child_name().as_deref() == Some("guides") {
+                ui.tool_pages.set_visible_child_name(&page);
+            }
+        });
+    }
     pub(super) fn build_floating_controls(self: &Rc<Self>) {
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        controls.add_css_class("zoom-hud");
-        for (id, icon) in [
-            ("previous-image", "go-previous-symbolic"),
-            ("next-image", "go-next-symbolic"),
+        for (id, name, icon) in [
+            ("previous-image", "viewer-previous", "go-previous-symbolic"),
+            ("next-image", "viewer-next", "go-next-symbolic"),
         ] {
-            controls.append(&self.button(id, Some(icon)));
+            let button = self.button(id, Some(icon));
+            button.set_widget_name(name);
+            button.update_property(&[gtk::accessible::Property::Label(actions::get(id).label)]);
+            controls.append(&button);
         }
         self.zoom.set_widget_name("zoom-percent");
         controls.append(&self.zoom);
         controls.append(&gtk::Label::new(Some("%")));
         // The native SpinButton already supplies the single −/+ pair, as
         // well as percentage entry, arrow keys and range accessibility.
-        controls.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let separator = gtk::Separator::new(gtk::Orientation::Vertical);
+        controls.append(&separator);
         let fit = self.button("fit", None);
+        fit.set_widget_name("viewer-fit");
         fit.set_label("Fit");
         controls.append(&fit);
         let actual = self.button("actual", None);
+        actual.set_widget_name("viewer-actual");
         actual.set_label("100%");
         controls.append(&actual);
-        controls.append(&self.button("fullscreen", Some("view-fullscreen-symbolic")));
-        let menu = gio::Menu::new();
-        let slider = gio::MenuItem::new(None, None);
-        slider.set_attribute_value("custom", Some(&"zoom-range".to_variant()));
-        menu.append_item(&slider);
-        for id in ["hud-pin", "zoom-200", "zoom-300", "zoom-400"] {
-            menu.append(Some(actions::get(id).label), Some(&format!("win.{id}")));
-        }
-        let popup = gtk::PopoverMenu::from_model(Some(&menu));
-        popup.add_child(&zoom_range(&self.zoom, "viewer-zoom-range"), "zoom-range");
-        controls.append(
-            &gtk::MenuButton::builder()
-                .icon_name("view-more-symbolic")
-                .direction(gtk::ArrowType::Up)
-                .popover(&popup)
-                .name("viewer-zoom-menu")
-                .tooltip_text("Zoom and HUD visibility")
-                .build(),
-        );
-        self.hud.set_child(Some(&controls));
+        let fullscreen = self.button("fullscreen", Some("view-fullscreen-symbolic"));
+        fullscreen.set_widget_name("viewer-fullscreen");
+        fullscreen.update_property(&[gtk::accessible::Property::Label("Fullscreen")]);
+        controls.append(&fullscreen);
+        let capsule = comparison::scrollable_row(&controls, "viewer-zoom-controls");
+        capsule.add_css_class("zoom-hud");
+        capsule.set_margin_start(8);
+        capsule.set_margin_end(8);
+        let style = adw::StyleManager::default();
+        let capsule_ref = capsule.downgrade();
+        let sync_polarity = move |style: &adw::StyleManager| {
+            if let Some(capsule) = capsule_ref.upgrade() {
+                let dark = match crate::app::legacy_high_contrast() {
+                    Some(crate::app::LegacyContrast::Dark) => true,
+                    Some(crate::app::LegacyContrast::Light) => false,
+                    None => style.is_dark(),
+                };
+                if dark {
+                    capsule.add_css_class("dark-polarity");
+                } else {
+                    capsule.remove_css_class("dark-polarity");
+                }
+            }
+        };
+        sync_polarity(&style);
+        let polarity_handler = Cell::new(Some(style.connect_dark_notify(sync_polarity)));
+        capsule.connect_destroy(move |_| {
+            if let Some(handler) = polarity_handler.take() {
+                style.disconnect(handler);
+            }
+        });
+        self.hud.set_child(Some(&capsule));
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         motion.connect_enter(move |_, _, _| {
@@ -247,39 +338,27 @@ impl Workspace {
                 ui.reveal_hud();
             }
         });
-        controls.add_controller(motion);
-        let header_motion = gtk::EventControllerMotion::new();
+        capsule.add_controller(motion);
+        let exit_motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        header_motion.connect_enter(move |_, _, _| {
+        exit_motion.connect_leave(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.header_hover.set(true);
-                ui.reveal_hud();
+                if !ui.fullscreen_exit.has_focus() {
+                    ui.fullscreen_exit.set_visible(false);
+                }
             }
         });
-        let weak = Rc::downgrade(self);
-        header_motion.connect_leave(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.header_hover.set(false);
-                ui.reveal_hud();
-            }
-        });
-        self.header.add_controller(header_motion);
-        let activation = gtk::EventControllerMotion::new();
-        let weak = Rc::downgrade(self);
-        activation.connect_enter(move |_, _, _| {
-            if let Some(ui) = weak.upgrade() {
-                ui.reveal_hud();
-            }
-        });
-        self.header_slot.add_controller(activation);
+        self.fullscreen_exit.add_controller(exit_motion);
         let canvas_motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         canvas_motion.connect_motion(move |_, _, y| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.viewer.get()
-                    || ui.window.is_fullscreen()
-                    || y >= f64::from(ui.canvas_overlay.height() - 88)
-                {
+                if ui.window.is_fullscreen() && y <= 12. {
+                    ui.fullscreen_exit.set_visible(true);
+                } else if y > 40. && !ui.fullscreen_exit.has_focus() {
+                    ui.fullscreen_exit.set_visible(false);
+                }
+                if !ui.viewer.get() || y >= f64::from(ui.canvas_overlay.height() - 64) {
                     ui.reveal_hud();
                 }
             }
@@ -294,7 +373,66 @@ impl Workspace {
     pub(super) fn reveal_hud(&self) {
         self.hud_activity.set(Instant::now());
         self.hud.set_reveal_child(true);
-        self.header.set_visible(true);
+    }
+
+    pub(super) fn sync_fullscreen_chrome(&self) {
+        let fullscreen = self.window.is_fullscreen();
+        let editor = self.pages.visible_child_name().as_deref() == Some("editor");
+        if fullscreen && editor {
+            self.fullscreen_focus.replace(
+                gtk::prelude::GtkWindowExt::focus(&self.window).map(|focus| focus.downgrade()),
+            );
+            self.fullscreen_rail.set(self.rail.is_visible());
+        }
+        self.header.set_visible(!fullscreen);
+        self.header_slot.set_visible(!fullscreen);
+        self.status_row.set_visible(!fullscreen);
+        self.fullscreen_exit.set_visible(false);
+        if fullscreen && editor {
+            self.rail.set_visible(false);
+            self.canvas.grab_focus();
+        } else if !fullscreen && editor {
+            self.rail
+                .set_visible(self.fullscreen_rail.get() && !self.viewer.get());
+        }
+        self.update_status();
+        self.reveal_hud();
+        if !fullscreen {
+            if let Some(focus) = self
+                .fullscreen_focus
+                .take()
+                .and_then(|focus| focus.upgrade())
+            {
+                if editor && focus.is_mapped() {
+                    focus.grab_focus();
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_zoom_presets(&self) {
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.active() else { return };
+        for (id, button) in self.buttons.borrow().iter() {
+            let selected = match id.as_str() {
+                "fit" => tab.view().fit,
+                "actual" => !tab.view().fit && self.actual_tabs.borrow().contains(&tab.id),
+                _ => continue,
+            };
+            if button.has_css_class("checked-preset") == selected {
+                continue;
+            }
+            if selected {
+                button.add_css_class("checked-preset");
+            } else {
+                button.remove_css_class("checked-preset");
+            }
+            button.update_state(&[gtk::accessible::State::Pressed(if selected {
+                gtk::AccessibleTristate::True
+            } else {
+                gtk::AccessibleTristate::False
+            })]);
+        }
     }
 
     pub(super) fn pulse_hud(&self) {
@@ -315,6 +453,14 @@ impl Workspace {
         let popover = chrome
             .iter()
             .any(|w| w.is::<gtk::Popover>() && w.is_visible());
+        if self.hud_hover.get()
+            || focus
+            || popover
+            || self.drag_active.get()
+            || self.local_drag.get().is_some()
+        {
+            self.hud_activity.set(Instant::now());
+        }
         let visible = !automatic
             || keep_hud(
                 self.hud_pinned.get()[usize::from(self.viewer.get())],
@@ -324,18 +470,28 @@ impl Workspace {
                 self.hud_activity.get().elapsed(),
             );
         self.hud.set_reveal_child(visible);
-        self.header
-            .set_visible(!self.window.is_fullscreen() || visible || self.header_hover.get());
+        self.sync_zoom_presets();
     }
 
     pub(super) fn set_viewer(self: &Rc<Self>, viewer: bool) {
         if self.viewer.get() == viewer {
             return;
         }
+        let header_focused = self.edit_image.has_focus();
         if !self.finish_input() {
             return;
         }
         if !viewer && self.prepare_view(PrepareAction::Tool("navigate")) {
+            return;
+        }
+        self.apply_viewer(viewer);
+        if header_focused {
+            self.edit_image.grab_focus();
+        }
+    }
+
+    pub(super) fn apply_viewer(self: &Rc<Self>, viewer: bool) {
+        if self.viewer.get() == viewer {
             return;
         }
         if viewer {
@@ -348,7 +504,8 @@ impl Workspace {
             self.build_tools();
             self.tool_pages.set_visible_child_name("navigate");
             self.selected_action_pages.set_visible_child_name("tool");
-            self.inspector_pages.set_visible_child_name("selected-action");
+            self.inspector_pages
+                .set_visible_child_name("selected-action");
         }
         let old = usize::from(self.viewer.get());
         for instrument in &self.instruments {
@@ -358,6 +515,26 @@ impl Workspace {
             instrument.restore(sessions[usize::from(viewer)]);
         }
         self.viewer.set(viewer);
+        if viewer {
+            self.holding_before.set(false);
+            if self.drag_wipe.replace(false) {
+                self.drag_active.set(false);
+                self.canvas.set_cursor_from_name(None);
+            }
+            self.wipe_horizontal.set(false);
+            if let Some(tab) = self.tabs.borrow_mut().active_mut() {
+                tab.comparison = 0;
+                tab.wipe = 0.50;
+            }
+            self.canvas.set_comparison(0, 0.50);
+            self.canvas.set_wipe_horizontal(false);
+            self.sync_canvas();
+            if self.comparison_grip.has_focus() {
+                self.canvas.grab_focus();
+            }
+            self.update_comparison_overlay();
+        }
+        self.update_image_toggle();
         self.held_viewer_arrow.set(None);
         self.stack.set_margin_bottom(if viewer { 0 } else { 64 });
         if viewer {
@@ -366,7 +543,8 @@ impl Workspace {
             self.hud.remove_css_class("viewer-zoom");
         }
         self.panels_hidden.set(false);
-        self.rail.set_visible(!viewer);
+        self.rail
+            .set_visible(!viewer && !self.window.is_fullscreen());
         self.show_inspector(false);
         for (id, button) in self.buttons.borrow().iter() {
             if id == "viewer" || id == "inspector" {
@@ -376,8 +554,6 @@ impl Workspace {
                 button.set_label(if viewer { "Viewer" } else { "Editing" });
             }
         }
-        self.edit_image.set_visible(viewer);
-        self.tabs_row.set_visible(!viewer);
         self.browser
             .filmstrip
             .set_visible(!viewer && self.browser.filmstrip_requested.get());
@@ -387,6 +563,7 @@ impl Workspace {
         }
         self.update_instrument_actions();
         self.update_tool_presentation();
+        self.update_actions();
         self.update_status();
         self.reveal_hud();
     }
@@ -452,6 +629,8 @@ impl Workspace {
             }
         }
         self.place_instruments();
+        self.refresh_histogram();
+        self.update_properties();
         self.update_instrument_actions();
     }
 
@@ -461,12 +640,15 @@ impl Workspace {
             .borrow()
             .as_ref()
             .and_then(glib::WeakRef::upgrade)
-            .filter(|w| w.is_mapped())
         {
-            opener.grab_focus();
-        } else {
-            self.canvas.grab_focus();
+            if opener.is_ancestor(&self.hud) {
+                self.reveal_hud();
+            }
+            if opener.is_mapped() && opener.grab_focus() {
+                return;
+            }
         }
+        self.canvas.grab_focus();
     }
 
     pub(super) fn update_instrument_actions(&self) {
@@ -531,67 +713,50 @@ impl Workspace {
                 }
             }
         });
-        let menu = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .build();
-        menu.set_tooltip_text(Some("Instrument options"));
-        let popover = gtk::Popover::new();
-        let commands = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        for command in ["Collapse", "Move", "Reset", "Close"] {
-            let button =
-                gtk::Button::with_label(if command == "Collapse" && !instrument.is_expanded() {
-                    "Expand"
-                } else {
-                    command
-                });
-            let weak = Rc::downgrade(self);
-            let title_weak = title.downgrade();
-            let popover_weak = popover.downgrade();
-            button.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    if !ui.finish_input() {
-                        return;
-                    }
-                    if let Some(popover) = popover_weak.upgrade() {
-                        popover.popdown();
-                    }
-                    let shell = &ui.instruments[index];
-                    match command {
-                        "Move" => {
-                            if !shell.docked.get() {
-                                shell.move_origin.set(Some(shell.position.get()));
-                                if let Some(title) = title_weak.upgrade() {
-                                    title.grab_focus();
-                                }
-                            }
-                        }
-                        "Reset" => {
-                            shell.position.set(None);
-                            ui.place_instruments();
-                        }
-                        "Close" => {
-                            shell.visible.set(false);
-                            shell.host.set_visible(false);
-                            ui.return_instrument_focus(index);
-                            ui.update_instrument_actions();
-                        }
-                        _ => {
-                            let expanded = !shell.is_expanded();
-                            shell.crowded.set(false);
-                            shell.expanded.set(expanded);
-                            if expanded {
-                                ui.last_instrument.set(index);
-                            }
-                            ui.rebuild_instrument(index);
-                        }
-                    }
+        let expanded = instrument.is_expanded();
+        let collapse = gtk::Button::from_icon_name(if expanded {
+            "pan-up-symbolic"
+        } else {
+            "pan-down-symbolic"
+        });
+        collapse.set_widget_name("instrument-expand");
+        let label = if expanded { "Collapse" } else { "Expand" };
+        collapse.set_tooltip_text(Some(label));
+        collapse.update_property(&[gtk::accessible::Property::Label(label)]);
+        collapse.update_state(&[gtk::accessible::State::Expanded(Some(expanded))]);
+        let weak = Rc::downgrade(self);
+        collapse.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.finish_input()) {
+                let shell = &ui.instruments[index];
+                shell.crowded.set(false);
+                shell.expanded.set(!expanded);
+                if !expanded {
+                    ui.last_instrument.set(index);
                 }
-            });
-            commands.append(&button);
-        }
-        popover.set_child(Some(&commands));
-        menu.set_popover(Some(&popover));
-        title.append(&menu);
+                ui.rebuild_instrument(index);
+                if let Some(control) = widgets(shell.host.upcast_ref())
+                    .into_iter()
+                    .find(|widget| widget.widget_name() == "instrument-expand")
+                {
+                    control.grab_focus();
+                }
+            }
+        });
+        title.append(&collapse);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close instrument"));
+        close.update_property(&[gtk::accessible::Property::Label("Close instrument")]);
+        let weak = Rc::downgrade(self);
+        close.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.finish_input()) {
+                let shell = &ui.instruments[index];
+                shell.visible.set(false);
+                shell.host.set_visible(false);
+                ui.return_instrument_focus(index);
+                ui.update_instrument_actions();
+            }
+        });
+        title.append(&close);
         self.connect_instrument_move(index, &title);
         title
     }
@@ -603,6 +768,8 @@ impl Workspace {
             self.rebuild_information_instrument(index);
         }
         self.place_instruments();
+        self.refresh_histogram();
+        self.update_properties();
     }
 
     fn rebuild_information_instrument(self: &Rc<Self>, index: usize) {
@@ -613,19 +780,40 @@ impl Workspace {
             let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
             body.add_css_class("instrument-body");
             if index == 1 {
-                body.append(&super::inspector::body("Current image · Whole image"));
-                body.append(&super::inspector::heading("Unavailable"));
-                body.append(&super::inspector::body(
-                    "Whole-image histogram data is unavailable.",
-                ));
+                self.mount_histogram(&body);
             } else {
-                let facts = gtk::Label::new(None);
+                let facts = gtk::Grid::builder()
+                    .row_spacing(4)
+                    .column_spacing(12)
+                    .build();
                 facts.set_widget_name("image-properties");
-                facts.set_xalign(0.);
-                facts.set_yalign(0.);
-                facts.set_selectable(true);
-                facts.set_wrap(true);
-                facts.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                for (row, field) in [
+                    "File",
+                    "Dimensions",
+                    "Format",
+                    "Color Space",
+                    "Bit Depth",
+                    "Size",
+                    "Modified",
+                    "Zoom",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let label = gtk::Label::new(Some(field));
+                    label.set_xalign(0.);
+                    let value = gtk::Label::new(Some("—"));
+                    value.set_xalign(if [1, 4, 5, 7].contains(&row) { 1. } else { 0. });
+                    value.set_hexpand(true);
+                    value.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    value.set_selectable(true);
+                    value.add_css_class("numeric");
+                    value.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+                        label.upcast_ref()
+                    ])]);
+                    facts.attach(&label, 0, row as i32, 1, 1);
+                    facts.attach(&value, 1, row as i32, 1, 1);
+                }
                 body.append(&facts);
             }
             let scroll = gtk::ScrolledWindow::builder()
@@ -675,34 +863,101 @@ impl Workspace {
         }
     }
 
-    pub(super) fn update_properties(&self) {
+    pub(super) fn update_properties(self: &Rc<Self>) {
         if !self.instruments[2].visible.get() || !self.instruments[2].is_expanded() {
             return;
         }
-        let text = {
-            let tabs = self.tabs.borrow();
-            if let Some(tab) = tabs.active() {
-                let dimensions = tab.dimensions().map_or_else(
-                    || "Unknown".into(),
-                    |d| format!("{} × {} pixels", d[0], d[1]),
-                );
-                let source = tab
-                    .source
-                    .as_ref()
-                    .map_or_else(|| "Unsourced document".into(), |p| p.display().to_string());
-                format!("{}\n\nDimensions\n{}\n\nSource\n{}\n\nWorking space\n{}\n\nView\n{}\n\nCamera / lens / capture time\nUnknown",
-                    tab.title, dimensions, source,
-                    if tab.readonly.is_some() { "sRGB convenience preview" } else { "f32 linear Rec.2020" },
-                    if tab.view().fit { "Fit" } else { "Manual zoom" })
-            } else {
-                "No image\n\nOpen a photograph to inspect its properties.".into()
+        let tabs = self.tabs.borrow();
+        let source = tabs
+            .active()
+            .and_then(|tab| Some((tab.id, tab.source.clone()?)));
+        if *self.properties_source.borrow() != source {
+            self.properties_source.replace(source.clone());
+            self.properties_info.take();
+            if let Some(source) = source {
+                let file = gio::File::for_path(&source.1);
+                let weak = Rc::downgrade(self);
+                glib::MainContext::default().spawn_local(async move {
+                    let info = file
+                        .query_info_future(
+                            "standard::content-type,standard::size,time::modified",
+                            gio::FileQueryInfoFlags::NONE,
+                            glib::Priority::DEFAULT,
+                        )
+                        .await
+                        .ok();
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.properties_source.borrow().as_ref() == Some(&source) {
+                            ui.properties_info.replace(info);
+                            ui.update_properties();
+                        }
+                    }
+                });
             }
-        };
+        }
+        let mut facts = [(); 8].map(|()| "—".to_owned());
+        if let Some(tab) = tabs.active() {
+            facts[0] = tab
+                .source
+                .as_ref()
+                .map_or_else(|| tab.title.clone(), |path| path.display().to_string());
+            if let Some(dimensions) = tab.dimensions() {
+                facts[1] = format!("{} × {} px", dimensions[0], dimensions[1]);
+                let scale = self.canvas.scale_factor();
+                facts[7] = format!(
+                    "{:.0}%",
+                    tab.view().factor(
+                        dimensions,
+                        [
+                            f64::from(self.canvas.width()),
+                            f64::from(self.canvas.height())
+                        ],
+                        scale
+                    ) * f64::from(scale)
+                        * 100.
+                );
+            }
+            if tab.source.is_none() {
+                facts[3] = "Linear Rec.2020".into();
+                facts[4] = "32-bit float".into();
+            }
+            if let Some(metadata) = self.properties_info.borrow().as_ref() {
+                if let Some(kind) = metadata.content_type() {
+                    if kind != "application/octet-stream" {
+                        facts[2] = gio::content_type_get_description(&kind).into();
+                    }
+                }
+                if metadata.has_attribute("standard::size") {
+                    facts[5] = glib::format_size_full(
+                        metadata.size().max(0) as u64,
+                        glib::FormatSizeFlags::IEC_UNITS,
+                    )
+                    .into();
+                }
+                if let Some(date) = metadata
+                    .modification_date_time()
+                    .and_then(|date| date.to_local().ok())
+                {
+                    if let Ok(formatted) = date.format("%x %X") {
+                        facts[6] = formatted.into();
+                    }
+                }
+            }
+        } else {
+            facts[0] = "No image open".into();
+        }
         for widget in widgets(self.instruments[2].host.upcast_ref()) {
-            if widget.widget_name() == "image-properties" {
-                if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-                    if label.text() != text {
-                        label.set_text(&text);
+            if let Some(grid) = widget.downcast_ref::<gtk::Grid>() {
+                for (row, fact) in facts.iter().enumerate() {
+                    if let Some(value) = grid.child_at(1, row as i32).and_downcast::<gtk::Label>() {
+                        if value.text() != fact.as_str() {
+                            let description = if fact == "—" { "Not available" } else { fact };
+                            value.set_text(fact);
+                            value.set_tooltip_text(Some(description));
+                            value.update_property(&[gtk::accessible::Property::Description(
+                                description,
+                            )]);
+                        }
                     }
                 }
             }
@@ -724,7 +979,7 @@ impl Workspace {
                     420.
                 }
             } else {
-                280.
+                288.
             })
             .min((canvas[0] - 32.).max(1.)),
             (if !instrument.is_expanded() {
@@ -1038,7 +1293,14 @@ mod tests {
             false,
             false,
             false,
-            Duration::from_millis(1799)
+            Duration::from_millis(1499)
+        ));
+        assert!(!keep_hud(
+            false,
+            false,
+            false,
+            false,
+            Duration::from_millis(1500)
         ));
         for state in [
             [true, false, false, false],

@@ -1,4 +1,7 @@
-use crate::{metadata::MetadataPolicy, raster::ViewingPixels, raw::RawSettings, status, FormatError, NativeLibrary};
+use crate::{
+    metadata::MetadataPolicy, raster::ViewingPixels, raw::RawSettings, status, FormatError,
+    NativeLibrary,
+};
 use exr::prelude::*;
 use std::result::Result;
 use std::{
@@ -139,9 +142,15 @@ impl ViewingRaster {
         let reservation = limits.resources().ui.reserve(size)?;
         let rgba = match &self.pixels {
             ViewingPixels::Srgb8(raster) => raster.pack_fit(dimensions, size, cancel)?,
-            ViewingPixels::Integer(raster) => crate::raster::pack_srgb8_fit(raster, dimensions, size, cancel)?,
+            ViewingPixels::Integer(raster) => {
+                crate::raster::pack_srgb8_fit(raster, dimensions, size, cancel)?
+            }
         };
-        Ok(Some(Srgb8Fit { dimensions, rgba, reservation }))
+        Ok(Some(Srgb8Fit {
+            dimensions,
+            rgba,
+            reservation,
+        }))
     }
 
     pub fn fit(
@@ -154,10 +163,7 @@ impl ViewingRaster {
             ViewingPixels::Srgb8(raster) => return raster.fit(edge, limits, cancel),
             ViewingPixels::Integer(raster) => raster,
         };
-        if is_srgb8(raster)
-            && raster.orientation == 1
-            && raster.width.max(raster.height) > edge
-        {
+        if is_srgb8(raster) && raster.orientation == 1 && raster.width.max(raster.height) > edge {
             return crate::raster::preview_srgb8(raster, edge, limits, cancel);
         }
         let frame = normalize_viewing(raster, limits, cancel)?;
@@ -171,11 +177,15 @@ impl ViewingRaster {
         cancel: &CancelToken,
     ) -> Result<LinearFrame, FormatError> {
         if !self.is_full_resolution() {
-            return Err(FormatError::Unsupported("reduced preview does not contain full-detail pixels"));
+            return Err(FormatError::Unsupported(
+                "reduced preview does not contain full-detail pixels",
+            ));
         }
         let raster = match &self.pixels {
             ViewingPixels::Srgb8(raster) => return raster.region(roi, limits, cancel),
-            ViewingPixels::Integer(raster) => crate::raster::crop_oriented(raster, roi, limits, cancel)?,
+            ViewingPixels::Integer(raster) => {
+                crate::raster::crop_oriented(raster, roi, limits, cancel)?
+            }
         };
         normalize_viewing(&raster, limits, cancel)
     }
@@ -183,7 +193,8 @@ impl ViewingRaster {
     pub fn is_full_resolution(&self) -> bool {
         match &self.pixels {
             ViewingPixels::Integer(raster) => {
-                self.dimensions == oriented_dimensions([raster.width, raster.height], raster.orientation)
+                self.dimensions
+                    == oriented_dimensions([raster.width, raster.height], raster.orientation)
             }
             ViewingPixels::Srgb8(raster) => self.dimensions == raster.dimensions,
         }
@@ -191,7 +202,9 @@ impl ViewingRaster {
 
     pub fn retained_bytes(&self) -> usize {
         match &self.pixels {
-            ViewingPixels::Integer(raster) => std::mem::size_of_val(&*raster.samples) + raster.profile.len(),
+            ViewingPixels::Integer(raster) => {
+                std::mem::size_of_val(&*raster.samples) + raster.profile.len()
+            }
             ViewingPixels::Srgb8(raster) => raster.samples.len(),
         }
     }
@@ -234,8 +247,14 @@ fn normalize_viewing(
     limits: &ResourceLimits,
     cancel: &CancelToken,
 ) -> Result<LinearFrame, FormatError> {
-    crate::raster::normalize(raster, &ProfilePolicy::ExplicitDefaultSRgb, limits, cancel, &mut Vec::new())
-        .map(|(frame, _, _)| frame)
+    crate::raster::normalize(
+        raster,
+        &ProfilePolicy::ExplicitDefaultSRgb,
+        limits,
+        cancel,
+        &mut Vec::new(),
+    )
+    .map(|(frame, _, _)| frame)
 }
 
 fn oriented_dimensions(dimensions: [u32; 2], orientation: u32) -> [u32; 2] {
@@ -268,17 +287,22 @@ pub fn decode_for_viewing(
             };
             (ViewingPixels::Integer(raster), Some(dimensions))
         }
-        FormatId::Png => (crate::raster::decode_png_viewing(&bytes, limits, cancel)?, None),
+        FormatId::Png => (
+            crate::raster::decode_png_viewing(&bytes, limits, cancel)?,
+            None,
+        ),
         FormatId::Tiff16 => {
-            let (pixels, dimensions) = crate::raster::decode_tiff_viewing(&bytes, fit_edge, limits, cancel)?;
+            let (pixels, dimensions) =
+                crate::raster::decode_tiff_viewing(&bytes, fit_edge, limits, cancel)?;
             (pixels, Some(dimensions))
         }
         _ => return Ok(None),
     };
     let dimensions = match &pixels {
-        ViewingPixels::Integer(raster) => {
-            oriented_dimensions(full_dimensions.unwrap_or([raster.width, raster.height]), raster.orientation)
-        }
+        ViewingPixels::Integer(raster) => oriented_dimensions(
+            full_dimensions.unwrap_or([raster.width, raster.height]),
+            raster.orientation,
+        ),
         ViewingPixels::Srgb8(raster) => full_dimensions.unwrap_or(raster.dimensions),
     };
     Ok(Some(ViewingRaster { dimensions, pixels }))

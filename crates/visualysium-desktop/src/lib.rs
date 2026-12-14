@@ -9,6 +9,7 @@ pub mod actions;
 pub mod canvas;
 pub mod clipboard;
 pub mod editor;
+mod icons;
 pub mod selection;
 pub mod tabs;
 pub mod view;

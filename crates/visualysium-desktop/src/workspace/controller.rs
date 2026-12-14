@@ -48,6 +48,28 @@ impl Workspace {
         if mode.as_deref() == Some("compare") && comparison::view_action(id) {
             return self.comparison_view_reason();
         }
+        if self.viewer.get() && ["before", "wipe", "hold-before"].contains(&id) {
+            return Some("Open Edit Image to compare before and after.".into());
+        }
+        if self.viewer.get() && ["undo", "redo", "curve-visibility"].contains(&id) {
+            return Some("Open Edit Image to use this action.".into());
+        }
+        if self.replacement_busy()
+            && [
+                "open",
+                "new",
+                "open-selected",
+                "previous-image",
+                "next-image",
+                "close",
+            ]
+            .contains(&id)
+        {
+            return Some("Wait for the current image replacement.".into());
+        }
+        if id == "cancel-work" && self.replacement_load.get().is_some() {
+            return None;
+        }
         if mode.as_deref() != Some("editor")
             && [
                 "View",
@@ -77,10 +99,14 @@ impl Workspace {
                 .then(|| "Open the image workspace first.".into());
         }
         if id == "guides" {
-            return self
-                .viewer
-                .get()
-                .then(|| "Open Edit Image to use guides.".into());
+            return if mode.as_deref() != Some("editor") || self.viewer.get() {
+                Some("Open Edit Image to use guides.".into())
+            } else {
+                (!self.tabs.borrow().active().is_some_and(|tab| {
+                    tab.dimensions().is_some() && tab.error.is_none() && !tab.opening
+                }))
+                .then(|| "Open an image to use guides.".into())
+            };
         }
         if a.context == "Tools" {
             return (mode.as_deref() != Some("editor"))
@@ -120,6 +146,8 @@ impl Workspace {
             "open-selected",
             "compare-selected",
             "location",
+            "folder-back",
+            "folder-forward",
             "folder-up",
             "folder-refresh",
         ]
@@ -130,11 +158,13 @@ impl Workspace {
                     .then(|| "Select 2–4 files in Browser to compare.".into()),
                 "open-selected" => self
                     .browser
-                    .selected_images()
-                    .is_empty()
-                    .then(|| "Select files in Browser first.".into()),
+                    .primary_photo()
+                    .is_none()
+                    .then(|| "Select a photo to open.".into()),
                 "location" => (self.pages.visible_child_name().as_deref() != Some("browser"))
                     .then(|| "Switch to Browser to edit its location.".into()),
+                "folder-back" => self.browser.history_reason(-1),
+                "folder-forward" => self.browser.history_reason(1),
                 _ => self.browser.folder_reason(id == "folder-up"),
             };
         }
@@ -147,10 +177,10 @@ impl Workspace {
                 .saving
                 .then(|| "Wait for the current native save receipt.".into());
         }
-        if id == "next" {
-            return (tabs.items.len() < 2).then(|| "Open a second document to switch tabs.".into());
-        }
         if id == "previous-image" || id == "next-image" {
+            if self.pages.visible_child_name().as_deref() == Some("browser") {
+                return Some("Switch to Viewer or Edit to navigate images.".into());
+            }
             return t
                 .source
                 .as_ref()
@@ -192,14 +222,14 @@ impl Workspace {
             return None;
         }
         if t.readonly.is_some() {
-            return Some(
-                "Read-only convenience preview; editable document semantics are unavailable."
-                    .into(),
-            );
+            return Some("This photograph is read only.".into());
         }
         if ["save", "save-as"].contains(&id) && t.session.is_none() {
             if let Some(viewing) = &t.viewing {
-                return viewing.preparing.is_some().then(|| "The photograph is being prepared.".into());
+                return viewing
+                    .preparing
+                    .is_some()
+                    .then(|| "The photograph is being prepared.".into());
             }
         }
         let Some(s) = t.session.as_ref() else {
@@ -342,6 +372,14 @@ impl Workspace {
                 "shortcuts",
                 "recovery",
                 "text",
+                "open",
+                "new",
+                "open-selected",
+                "previous-image",
+                "next-image",
+                "browser",
+                "editor",
+                "open-folder",
                 "histogram",
                 "properties",
                 "curve-visibility",
@@ -400,10 +438,9 @@ impl Workspace {
             }
             "comparison" => self.set_mode("compare"),
             "open-folder" => self.folder_dialog(),
-            "location" => {
-                self.browser.location.grab_focus();
-                self.browser.location.select_region(0, -1);
-            }
+            "location" => self.browser.edit_location(),
+            "folder-back" => self.folder_history(-1),
+            "folder-forward" => self.folder_history(1),
             "folder-up" => self.folder_up(),
             "folder-refresh" => self.folder_refresh(),
             "browser-nav" => self.toggle_browser_nav(),
@@ -436,25 +473,6 @@ impl Workspace {
                     self.set_mode("browser");
                 }
                 self.window.close();
-            }
-            "next" => {
-                if !self.finish_input() {
-                    return;
-                }
-                self.cancel_selection();
-                self.holding_before.set(false);
-                self.tabs.borrow_mut().next();
-                self.hydrate_text();
-                self.set_mode("editor");
-                self.refresh(true);
-                if self
-                    .tabs
-                    .borrow()
-                    .active()
-                    .is_some_and(|t| t.session.is_some() && t.current.is_none())
-                {
-                    self.schedule_active();
-                }
             }
             "select-all" => self.request_selection(crate::selection::Request::All, false),
             "deselect" => self.request_selection(crate::selection::Request::Clear, false),
@@ -550,7 +568,7 @@ impl Workspace {
             "pan-down" => self.change_view(|v, _, _, _| v.pan_by([0., -32.])),
             "before" | "wipe" => {
                 if let Some(t) = self.tabs.borrow_mut().active_mut() {
-                    let mode = 2;
+                    let mode = if id == "before" { 1 } else { 2 };
                     t.comparison = if t.comparison == mode { 0 } else { mode };
                 }
                 self.refresh(false);
@@ -578,6 +596,7 @@ impl Workspace {
                 true,
             ),
             "add-adjustment" => {
+                self.apply_viewer(false);
                 let kind = editor::default_operation(self.adjust_kind.get());
                 self.edit(move |s| s.add_operation(kind), true);
             }
@@ -696,20 +715,7 @@ impl Workspace {
         }
     }
     pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
-        self.open_path_from(path, false);
-    }
-
-    pub(super) fn open_path_from(self: &Rc<Self>, path: PathBuf, navigation: bool) {
         self.browser.close_menus();
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.open_path_from(path.clone(), navigation);
-                }
-            });
-            return;
-        }
         if self
             .browser
             .directory_at(&path)
@@ -718,91 +724,256 @@ impl Workspace {
             self.open_folder(path);
             return;
         }
-        let existing = self
-            .tabs
-            .borrow()
-            .items
-            .iter()
-            .find(|t| t.source.as_ref() == Some(&path))
-            .map(|t| t.id);
-        if let Some(id) = existing {
-            if !self.finish_input() {
-                return;
-            }
-            self.set_viewer(true);
-            self.replace_navigation_tab(Some(id));
-            self.tabs.borrow_mut().active = Some(id);
-            if !navigation {
-                self.tabs.borrow_mut().get_mut(id).expect("existing tab").navigation_open = false;
-            }
-            self.index_image_folder(&path);
-            self.remember_location(path);
-            self.begin_photo_open(id);
-            self.refresh(true);
-            if self
-                .tabs
-                .borrow()
-                .active()
-                .is_some_and(|t| t.session.is_some() && t.current.is_none())
-            {
-                self.schedule_active();
-            }
+        if self.replacement_busy() {
             return;
         }
-        if !self.finish_input() {
-            return;
-        }
-        self.cancel_selection();
-        self.pause_thumbnails();
-        self.holding_before.set(false);
-        self.replace_navigation_tab(None);
-        self.set_viewer(true);
-        let title = path
-            .file_name()
-            .map_or_else(|| "Document".into(), |s| s.to_string_lossy().into_owned());
-        let id = self.tabs.borrow_mut().add(title, Some(path.clone()));
-        self.begin_photo_open(id);
-        self.tabs.borrow_mut().get_mut(id).expect("new tab").navigation_open = navigation;
-        let cancel = self
+        if self
             .tabs
             .borrow()
             .active()
-            .expect("new tab")
-            .job_cancel
-            .clone();
+            .is_some_and(|tab| tab.source.as_ref() == Some(&path) && tab.dimensions().is_some())
+        {
+            self.set_mode("editor");
+            return;
+        }
+        self.request_replacement(Replacement::Photo(path));
+    }
+
+    pub(super) fn replacement_busy(&self) -> bool {
+        self.replacement_pending.get() || self.replacement_load.get().is_some()
+    }
+
+    pub(super) fn replacement_has_draft(&self) -> bool {
+        self.replacement_drafts().into_iter().any(|draft| draft)
+    }
+
+    fn replacement_drafts(&self) -> [bool; 5] {
+        [
+            self.text_dirty.get(),
+            self.tabs
+                .borrow()
+                .active()
+                .and_then(|tab| tab.session.as_ref())
+                .is_some_and(|session| session.has_draft()),
+            self.has_invalid_photo_input(),
+            self.has_geometry_draft(),
+            self.local_before.borrow().is_some(),
+        ]
+    }
+
+    fn replacement_source(&self) -> Option<ReplacementSource> {
+        let drafts = self.replacement_drafts();
+        let tabs = self.tabs.borrow();
+        let tab = tabs.active()?;
+        let session = tab.session.as_ref();
+        Some(ReplacementSource {
+            tab: tab.id,
+            document: session.map(|session| {
+                let snapshot = session.snapshot();
+                (
+                    snapshot.document,
+                    session.document.revision(),
+                    session.document.generation(),
+                    snapshot.state_id,
+                )
+            }),
+            saved_path: session.and_then(|session| session.path().map(PathBuf::from)),
+            dirty: tab.dirty(),
+            saving: tab.saving,
+            drafts,
+        })
+    }
+
+    pub(super) fn replacement_needs_confirmation(&self) -> bool {
+        self.tabs.borrow().active().is_some_and(Tab::dirty) || self.replacement_has_draft()
+    }
+
+    pub(super) fn start_replacement(self: &Rc<Self>, target: Replacement) {
+        self.replacement_source.replace(self.replacement_source());
+        let (title, path, task) = match target {
+            Replacement::Photo(path) => (
+                path.file_name().map_or_else(
+                    || "Document".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                Some(path.clone()),
+                self.view_open_task(path, true),
+            ),
+            Replacement::Canvas(width, height) => {
+                ("Untitled".into(), None, Task::New(width, height))
+            }
+        };
+        let (id, cancel, initial) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let previous = tabs.active;
+            let id = tabs.stage(title, path);
+            let cancel = tabs.get_mut(id).expect("staged image").job_cancel.clone();
+            if previous.is_none() {
+                tabs.active = Some(id);
+            }
+            (id, cancel, previous.is_none())
+        };
+        self.replacement_load.set(Some(id));
+        self.begin_photo_open(id);
+        if initial {
+            self.apply_viewer(true);
+        }
         let result = self.worker.borrow_mut().enqueue(Job {
             tab: id,
             ticket: 0,
             cancel,
-            task: self.view_open_task(path, true),
+            task,
         });
-        if let Err(e) = result {
-            self.fail_tab(id, &e);
+        if let Err(error) = result {
+            self.reject_replacement(id, &error);
+        } else {
+            self.update_status();
+        }
+    }
+
+    fn reject_replacement(self: &Rc<Self>, id: TabId, error: &str) {
+        self.replacement_load.set(None);
+        self.replacement_source.take();
+        self.opening_photo.set(None);
+        if self.tabs.borrow().active == Some(id) {
+            self.fail_tab(id, error);
+            self.refresh(false);
+        } else {
+            self.tabs.borrow_mut().remove(id);
+            self.update_status();
+            self.update_actions();
+        }
+        self.message(error);
+    }
+
+    fn finish_replacement(
+        self: &Rc<Self>,
+        id: TabId,
+        histogram: Option<(u64, crate::canvas::DisplayFrame)>,
+        draft_confirmed: bool,
+    ) {
+        let active = self.tabs.borrow().active;
+        let current = self.replacement_source();
+        let authorized = self.replacement_source.borrow();
+        let matches = if authorized.is_none() {
+            active == Some(id)
+        } else {
+            *authorized == current
+        };
+        drop(authorized);
+        if !matches {
+            self.reject_replacement(
+                id,
+                "The current image changed while opening. Your work is retained; try opening again.",
+            );
+        } else if !draft_confirmed && active != Some(id) && self.replacement_has_draft() {
+            self.confirm_ready_draft_replacement(id, histogram);
+        } else {
+            self.histogram.borrow_mut().frame = histogram.map(|(stamp, frame)| (id, stamp, frame));
+            self.accept_replacement(id);
+        }
+    }
+
+    fn confirm_ready_draft_replacement(
+        self: &Rc<Self>,
+        id: TabId,
+        histogram: Option<(u64, crate::canvas::DisplayFrame)>,
+    ) {
+        let dialog = adw::MessageDialog::new(
+            Some(&self.window),
+            Some("Discard the current draft?"),
+            Some("The next image is ready. Confirm that you want to discard the current draft and switch."),
+        );
+        dialog.set_modal(true);
+        dialog.add_responses(&[
+            ("cancel", "Keep working"),
+            ("discard", "Discard and switch"),
+        ]);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.replacement_load.get() != Some(id) {
+                return;
+            }
+            if response == "discard" {
+                ui.finish_replacement(id, histogram.clone(), true);
+            } else {
+                ui.reject_replacement(id, "Opening cancelled. The current image is retained.");
+            }
+        });
+        dialog.present();
+    }
+
+    fn accept_replacement(self: &Rc<Self>, id: TabId) {
+        let mut tabs = self.tabs.borrow_mut();
+        if let Some(previous) = tabs.active.filter(|previous| *previous != id) {
+            self.worker.borrow_mut().cancel_tab(previous);
+            tabs.remove(previous);
+            self.text_drafts
+                .borrow_mut()
+                .retain(|(tab, _), _| *tab != previous);
+            self.actual_tabs.borrow_mut().remove(&previous);
+        }
+        tabs.active = Some(id);
+        let viewer = tabs.active().is_some_and(|tab| tab.source.is_some());
+        drop(tabs);
+        self.replacement_load.set(None);
+        self.replacement_source.take();
+        let reveal = self.opening_photo.get().is_some();
+        self.opening_photo.set(None);
+        self.cancel_local();
+        self.active_tool.set("navigate");
+        self.start_local_tool("navigate");
+        if self.tool_pages.child_by_name("navigate").is_some() {
+            self.tool_pages.set_visible_child_name("navigate");
+        }
+        self.holding_before.set(false);
+        self.drag_wipe.set(false);
+        self.drag_active.set(false);
+        self.wipe_horizontal.set(false);
+        self.canvas.set_wipe_horizontal(false);
+        self.apply_viewer(viewer);
+        if reveal {
+            self.set_mode("editor");
+        }
+        let path = self
+            .tabs
+            .borrow()
+            .active()
+            .and_then(|tab| tab.source.clone());
+        if let Some(path) = path {
+            if self.pages.visible_child_name().as_deref() == Some("editor") {
+                self.index_image_folder(&path);
+            }
+            self.remember_location(path);
         }
         self.refresh(true);
-    }
-
-    fn replace_navigation_tab(&self, target: Option<TabId>) {
-        let previous = self.tabs.borrow().active()
-            .filter(|tab| {
-                Some(tab.id) != target
-                    && tab.navigation_open
-                    && tab.session.is_none()
-                    && tab.readonly.is_none()
-                    && tab.viewing.as_ref().is_none_or(|view| view.preparing.is_none())
-            })
-            .map(|tab| tab.id);
-        if let Some(id) = previous {
-            self.worker.borrow_mut().cancel_tab(id);
-            self.tabs.borrow_mut().remove(id);
+        if self
+            .tabs
+            .borrow()
+            .active()
+            .is_some_and(|tab| tab.dimensions().is_some())
+            && self.pages.visible_child_name().as_deref() == Some("editor")
+        {
+            self.canvas.grab_focus();
+        }
+        if self.quit_pending.get() && !self.close_prompt.get() {
+            self.continue_quit();
         }
     }
 
-    pub(super) fn view_open_task(&self, path: PathBuf, use_warm_fit: bool) -> Task {
+    pub(super) fn view_open_task(&self, path: PathBuf, viewer_open: bool) -> Task {
         if !crate::worker::viewing::supports(&path) {
             return Task::Open(path);
         }
-        Task::ViewOpen { path, edge: self.view_fit_edge(), use_warm_fit }
+        Task::ViewOpen {
+            path,
+            edge: self.view_fit_edge(),
+            use_warm_fit: viewer_open,
+        }
     }
 
     pub(super) fn view_fit_edge(&self) -> u32 {
@@ -813,11 +984,15 @@ impl Workspace {
     pub(super) fn prepare_view(self: &Rc<Self>, action: PrepareAction) -> bool {
         let job = {
             let mut tabs = self.tabs.borrow_mut();
-            let Some(tab) = tabs.active_mut() else { return false };
+            let Some(tab) = tabs.active_mut() else {
+                return false;
+            };
             if tab.session.is_some() {
                 return false;
             }
-            let Some(view) = tab.viewing.as_mut() else { return false };
+            let Some(view) = tab.viewing.as_mut() else {
+                return false;
+            };
             if view.preparing.is_some() || tab.opening {
                 return true;
             }
@@ -838,7 +1013,12 @@ impl Workspace {
         let id = job.tab;
         let result = self.worker.borrow_mut().enqueue(job);
         if let Err(error) = result {
-            if let Some(view) = self.tabs.borrow_mut().get_mut(id).and_then(|tab| tab.viewing.as_mut()) {
+            if let Some(view) = self
+                .tabs
+                .borrow_mut()
+                .get_mut(id)
+                .and_then(|tab| tab.viewing.as_mut())
+            {
                 view.preparing = None;
             }
             self.fail_tab(id, &error);
@@ -860,9 +1040,11 @@ impl Workspace {
         if self.pages.visible_child_name().as_deref() != Some("editor") {
             return;
         }
-        let prepared = self.tabs.borrow_mut().active_mut().and_then(|tab| {
-            tab.prepared_action.take().map(|action| (tab.id, action))
-        });
+        let prepared = self
+            .tabs
+            .borrow_mut()
+            .active_mut()
+            .and_then(|tab| tab.prepared_action.take().map(|action| (tab.id, action)));
         if let Some((id, action)) = prepared {
             self.schedule_active();
             self.run_prepared_action(id, action);
@@ -879,7 +1061,9 @@ impl Workspace {
             let mut tabs = self.tabs.borrow_mut();
             let Some(tab) = tabs.active_mut() else { return };
             let current_view = tab.view();
-            let Some(view) = tab.viewing.as_mut() else { return };
+            let Some(view) = tab.viewing.as_mut() else {
+                return;
+            };
             if view.preparing.is_some() || tab.opening || tab.session.is_some() {
                 return;
             }
@@ -895,7 +1079,9 @@ impl Workspace {
                 return;
             }
             let region = current_view.render_region(dimensions, size, scale);
-            let covered = tab.current_region.is_some_and(|current| current.covers(region));
+            let covered = tab
+                .current_region
+                .is_some_and(|current| current.covers(region));
             if !covered && view.requested.is_some_and(|pending| pending.covers(region)) {
                 return;
             }
@@ -924,46 +1110,19 @@ impl Workspace {
         let id = job.tab;
         let result = self.worker.borrow_mut().enqueue(job);
         if let Err(error) = result {
-            if let Some(view) = self.tabs.borrow_mut().get_mut(id).and_then(|tab| tab.viewing.as_mut()) {
+            if let Some(view) = self
+                .tabs
+                .borrow_mut()
+                .get_mut(id)
+                .and_then(|tab| tab.viewing.as_mut())
+            {
                 view.requested = None;
             }
             self.fail_tab(id, &error);
         }
     }
-    pub(super) fn new_document(self: &Rc<Self>, w: u32, h: u32) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.new_document(w, h);
-                }
-            });
-            return;
-        }
-        if !self.finish_input() {
-            return;
-        }
-        self.cancel_selection();
-        self.holding_before.set(false);
-        self.set_mode("editor");
-        let id = self.tabs.borrow_mut().add("Untitled".into(), None);
-        let cancel = self
-            .tabs
-            .borrow()
-            .active()
-            .expect("new tab")
-            .job_cancel
-            .clone();
-        let result = self.worker.borrow_mut().enqueue(Job {
-            tab: id,
-            ticket: 0,
-            cancel,
-            task: Task::New(w, h),
-        });
-        if let Err(e) = result {
-            self.fail_tab(id, &e);
-        }
-        self.refresh(true);
+    pub(super) fn new_document(self: &Rc<Self>, width: u32, height: u32) {
+        self.request_replacement(Replacement::Canvas(width, height));
     }
     pub(super) fn fail_tab(&self, id: TabId, error: &str) {
         if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
@@ -983,6 +1142,11 @@ impl Workspace {
         let Some(id) = self.tabs.borrow().active else {
             return;
         };
+        self.request_document_render(id, reuse_region);
+        self.schedule_selection_display();
+    }
+
+    fn request_document_render(self: &Rc<Self>, id: TabId, reuse_region: bool) {
         let job = {
             let mut tabs = self.tabs.borrow_mut();
             let Some(t) = tabs.get_mut(id) else {
@@ -1001,19 +1165,13 @@ impl Workspace {
                 [self.canvas.width(), self.canvas.height()]
             } else {
                 [self.pages.width(), self.pages.height()]
-            }.map(|extent| f64::from(extent.max(1)));
+            }
+            .map(|extent| f64::from(extent.max(1)));
             let scale = self.window.scale_factor();
-            s.view.reconcile(
-                d,
-                viewport,
-                scale,
-            );
-            let region = s.view.render_region(
-                d,
-                viewport,
-                scale,
-            );
-            let mut identity = FrameIdentity::new(id, t.serial + 1, &current, preview, s.view.epoch);
+            s.view.reconcile(d, viewport, scale);
+            let region = s.view.render_region(d, viewport, scale);
+            let mut identity =
+                FrameIdentity::new(id, t.serial + 1, &current, preview, s.view.epoch);
             identity.region = region;
             // A view transform inside the same rendered region changes where
             // GTK draws its texture. It does not change the pixels in it.
@@ -1046,7 +1204,6 @@ impl Workspace {
                     t.pending_since = None;
                     drop(cached);
                     drop(tabs);
-                    self.schedule_selection_display();
                     return;
                 }
             }
@@ -1069,11 +1226,18 @@ impl Workspace {
         };
         let result = self.worker.borrow_mut().enqueue(job);
         if let Err(e) = result {
-            self.fail_tab(id, &e);
+            if self.replacement_load.get() == Some(id) {
+                self.reject_replacement(id, &e);
+            } else {
+                self.fail_tab(id, &e);
+            }
         }
-        self.schedule_selection_display();
     }
     pub(super) fn completed(self: &Rc<Self>, done: Finished) {
+        if done.tab == instruments::HISTOGRAM_RENDER_TAB {
+            self.histogram_frame_ready(done);
+            return;
+        }
         if matches!(done.completion, Completion::WarmFit) {
             return;
         }
@@ -1088,9 +1252,19 @@ impl Workspace {
             match result {
                 Ok(prepared) => self.confirm_export(*prepared),
                 Err(error) => {
-                    self.export_cancel.borrow_mut().take();
-                    *self.export_result.borrow_mut() =
-                        format!("Replacement review failed before publication: {error}");
+                    let cancelled = self
+                        .export_cancel
+                        .borrow_mut()
+                        .take()
+                        .is_some_and(|cancel| cancel.check().is_err());
+                    *self.export_result.borrow_mut() = if cancelled {
+                        "Export cancelled. No file written.".into()
+                    } else {
+                        format!(
+                            "Export failed: {}",
+                            error.replace("Ask / Fail", "Do not replace")
+                        )
+                    };
                     self.message(&self.export_result.borrow());
                     self.quit_pending.set(false);
                 }
@@ -1100,15 +1274,24 @@ impl Workspace {
         if let Completion::Export(result) = done.completion {
             self.export_cancel.borrow_mut().take();
             let message = match result {
-                Ok(receipt) => export::receipt_text(&receipt, false),
-                Err(visualysium_formats::export::FileExportError::PublishedDurabilityUnknown { receipt, cause }) =>
-                    format!("{}\nDirectory durability could not be confirmed: {cause}. Inspect the destination before retrying.", export::receipt_text(&receipt, true)),
-                Err(error @ visualysium_formats::export::FileExportError::Conflict { .. }) =>
-                    format!("Export failed before publication: {error}"),
-                Err(error) => error.to_string(),
+                Ok(receipt) => export::receipt_text(&receipt),
+                Err(visualysium_formats::export::FileExportError::PublishedDurabilityUnknown { receipt, .. }) =>
+                    format!("File written. We couldn’t confirm it was saved to disk. Check the file before retrying.\n{}", receipt.destination.display()),
+                Err(visualysium_formats::export::FileExportError::Conflict { destination }) => {
+                    let name = destination.file_name().unwrap_or_default().to_string_lossy();
+                    format!("Export failed: ‘{name}’ already exists or changed. Choose a new name or try again.")
+                }
+                Err(visualysium_formats::export::FileExportError::Cancelled) => "Export cancelled. No file written.".into(),
+                Err(visualysium_formats::export::FileExportError::BeforePublication(error)) => format!("Export failed: {error}"),
             };
             *self.export_result.borrow_mut() = message.clone();
-            self.message(if message.starts_with("Export complete:") { "Export complete. The destination and detailed receipt are available in Export." } else if message.starts_with("Published") { "Export published; durability could not be confirmed. Review the receipt in Export before retrying." } else { "Export failed. Review the details in Export." });
+            self.message(if message.starts_with("Export complete:") {
+                "Export complete."
+            } else if message.starts_with("Export failed:") {
+                "Export failed. Review the receipt in Export."
+            } else {
+                &message
+            });
             self.quit_pending.set(false);
             return;
         }
@@ -1121,8 +1304,12 @@ impl Workspace {
             return;
         }
         let active = self.tabs.borrow().active == Some(done.tab);
+        let staged = self.replacement_load.get() == Some(done.tab);
+        let mut staged_histogram = None;
+        let mut replacement_save = None;
         let mut render = false;
         let mut opened = false;
+        let mut first_render = false;
         let mut closed = false;
         let mut prepared_action = None;
         {
@@ -1147,15 +1334,30 @@ impl Workspace {
                         }
                         Ok(Opened::Viewing(photo)) => {
                             let viewing::ViewedPhoto { source, fit, .. } = *photo;
+                            if staged {
+                                staged_histogram = Some((done.ticket + 1, fit.clone()));
+                            } else {
+                                self.histogram.borrow_mut().frame =
+                                    Some((t.id, done.ticket + 1, fit.clone()));
+                            }
                             let fit: gdk::Texture = fit.texture().upcast();
                             t.current = Some(fit.clone());
                             t.current_stamp = done.ticket + 1;
                             t.current_region = None;
                             t.readonly = None;
-                            t.viewing = Some(ViewingTab { source, fit, requested: None, preparing: None });
+                            t.viewing = Some(ViewingTab {
+                                source,
+                                fit,
+                                requested: None,
+                                preparing: None,
+                            });
                             t.error = None;
                             if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
-                                eprintln!("open_probe viewer_fit tab={} dimensions={:?}", t.id, t.dimensions());
+                                eprintln!(
+                                    "open_probe viewer_fit tab={} dimensions={:?}",
+                                    t.id,
+                                    t.dimensions()
+                                );
                             }
                         }
                         Ok(Opened::ReadOnly {
@@ -1163,6 +1365,12 @@ impl Workspace {
                             dimensions,
                             reason,
                         }) => {
+                            if staged {
+                                staged_histogram = Some((done.ticket + 1, frame.clone()));
+                            } else {
+                                self.histogram.borrow_mut().frame =
+                                    Some((t.id, done.ticket + 1, frame.clone()));
+                            }
                             t.viewing = None;
                             t.readonly = Some((dimensions, reason));
                             t.current = Some(frame.texture().upcast());
@@ -1173,8 +1381,13 @@ impl Workspace {
                     }
                 }
                 Completion::ViewDetail { region, result } => {
-                    let Some(view) = t.viewing.as_mut() else { return };
-                    if t.serial != done.ticket || t.render_cancel.check().is_err() || view.requested != Some(region) {
+                    let Some(view) = t.viewing.as_mut() else {
+                        return;
+                    };
+                    if t.serial != done.ticket
+                        || t.render_cancel.check().is_err()
+                        || view.requested != Some(region)
+                    {
                         return;
                     }
                     view.requested = None;
@@ -1185,7 +1398,10 @@ impl Workspace {
                             t.current_stamp = done.ticket + 1;
                             t.current_region = Some(region);
                             if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
-                                eprintln!("open_probe viewer_detail tab={} region={region:?}", t.id);
+                                eprintln!(
+                                    "open_probe viewer_detail tab={} region={region:?}",
+                                    t.id
+                                );
                             }
                         }
                         Err(error) => t.error = Some(error),
@@ -1195,14 +1411,19 @@ impl Workspace {
                     if t.serial != done.ticket || t.job_cancel.check().is_err() {
                         return;
                     }
-                    let Some(action) = t.viewing.as_mut().and_then(|view| view.preparing.take()) else { return };
+                    let Some(action) = t.viewing.as_mut().and_then(|view| view.preparing.take())
+                    else {
+                        return;
+                    };
                     t.pending_since = None;
                     match result {
                         Ok(mut session) => {
                             session.view = t.view;
                             t.session = Some(session);
                             t.error = None;
-                            if active && self.pages.visible_child_name().as_deref() == Some("editor") {
+                            if active
+                                && self.pages.visible_child_name().as_deref() == Some("editor")
+                            {
                                 prepared_action = Some(action);
                                 render = true;
                             } else {
@@ -1216,6 +1437,7 @@ impl Workspace {
                     if !t.accepts(&identity) {
                         return;
                     }
+                    first_render = self.replacement_load.get() == Some(done.tab);
                     if frames.is_ok() {
                         if let Some(session) = t.session.as_ref() {
                             let snapshot = session.snapshot();
@@ -1230,6 +1452,19 @@ impl Workspace {
                     t.pending_since = None;
                     match frames {
                         Ok((current, before)) => {
+                            if t.dimensions().is_some_and(|dimensions| {
+                                identity.region.roi
+                                    == crate::view::RenderRegion::full(dimensions).roi
+                            }) {
+                                if staged {
+                                    staged_histogram = Some((identity.serial, current.clone()));
+                                } else {
+                                    self.histogram.borrow_mut().frame =
+                                        Some((t.id, identity.serial, current.clone()));
+                                }
+                            } else if !staged && identity.preview.is_some() {
+                                self.histogram.borrow_mut().frame = None;
+                            }
                             t.viewing = None;
                             t.current = Some(current.texture().upcast());
                             t.current_stamp = identity.serial;
@@ -1288,6 +1523,16 @@ impl Workspace {
                         }
                     }
                     t.close_after_save = false;
+                    if let Some((_, target)) = self
+                        .replacement_save
+                        .borrow_mut()
+                        .take_if(|(source, _)| *source == done.tab)
+                    {
+                        self.replacement_pending.set(false);
+                        if t.error.is_none() && !t.dirty() {
+                            replacement_save = Some(target);
+                        }
+                    }
                 }
                 Completion::WarmFit
                 | Completion::Selection { .. }
@@ -1297,6 +1542,23 @@ impl Workspace {
                 | Completion::Export(_)
                 | Completion::ExportPrepared(_) => return,
             }
+        }
+        if (opened || first_render) && self.replacement_load.get() == Some(done.tab) {
+            let failure = self.tabs.borrow_mut().get_mut(done.tab).and_then(|tab| {
+                tab.error
+                    .as_ref()
+                    .map(|error| format!("“{}” could not be opened: {error}", tab.title))
+            });
+            if let Some(message) = failure {
+                self.reject_replacement(done.tab, &message);
+                return;
+            }
+            if opened && render {
+                self.request_document_render(done.tab, false);
+                return;
+            }
+            self.finish_replacement(done.tab, staged_histogram, false);
+            return;
         }
         if opened {
             let path = self
@@ -1333,14 +1595,17 @@ impl Workspace {
             if let Some(e) = error {
                 self.message(&e);
             }
-        } else {
-            self.update_tabs();
         }
         if render && active {
             self.schedule_active();
         }
         if let Some(action) = prepared_action {
             self.run_prepared_action(done.tab, action);
+        }
+        if let Some(target) = replacement_save {
+            if active && !self.replacement_has_draft() {
+                self.start_replacement(target);
+            }
         }
         if self.quit_pending.get() && !self.close_prompt.get() {
             self.continue_quit();
@@ -1384,6 +1649,11 @@ impl Workspace {
         }
     }
     pub(super) fn cancel_work(self: &Rc<Self>) {
+        if let Some(id) = self.replacement_load.get() {
+            self.worker.borrow_mut().cancel_tab(id);
+            self.reject_replacement(id, "Opening cancelled. The current image is retained.");
+            return;
+        }
         if let Some(t) = self.tabs.borrow_mut().active_mut() {
             t.selection_cancel.cancel();
             t.selection_preview = None;

@@ -1,5 +1,105 @@
 use super::*;
 impl Workspace {
+    pub(super) fn request_replacement(self: &Rc<Self>, target: Replacement) {
+        if self.replacement_busy() || self.close_prompt.get() {
+            return;
+        }
+        let previous = self
+            .tabs
+            .borrow()
+            .active()
+            .map(|tab| (tab.id, tab.title.clone(), tab.dirty(), tab.saving));
+        let Some((id, title, dirty, saving)) = previous else {
+            self.start_replacement(target);
+            return;
+        };
+        if saving {
+            self.message("Wait for the current save before switching images.");
+            return;
+        }
+        if !dirty && !self.replacement_has_draft() {
+            self.start_replacement(target);
+            return;
+        }
+        self.replacement_pending.set(true);
+        let focus =
+            gtk::prelude::GtkWindowExt::focus(&self.window).map(|widget| widget.downgrade());
+        let dialog = adw::MessageDialog::new(
+            Some(&self.window),
+            Some("Save changes before switching?"),
+            Some(&format!(
+                "{title}\nSave the current project, discard your changes, or keep working."
+            )),
+        );
+        dialog.set_widget_name("replacement-prompt");
+        dialog.set_modal(true);
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("discard", "Discard"),
+            ("save", "Save"),
+        ]);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.replacement_pending.set(false);
+            if let Some(widget) = focus.as_ref().and_then(glib::WeakRef::upgrade) {
+                widget.grab_focus();
+            }
+            if ui.tabs.borrow().active != Some(id) {
+                return;
+            }
+            match response {
+                "discard" => ui.start_replacement(target.clone()),
+                "save" => {
+                    if ui.text_dirty.get()
+                        || ui.has_invalid_photo_input()
+                        || ui.local_before.borrow().is_some()
+                    {
+                        ui.message(
+                            "Apply or correct the active draft before saving and switching images.",
+                        );
+                        return;
+                    }
+                    ui.replacement_pending.set(true);
+                    if ui.has_geometry_draft() {
+                        if ui.apply_geometry_for_replacement() {
+                            let weak = Rc::downgrade(&ui);
+                            let target = target.clone();
+                            glib::idle_add_local_once(move || {
+                                if let Some(ui) = weak.upgrade() {
+                                    if ui.tabs.borrow().active == Some(id)
+                                        && !ui.has_geometry_draft()
+                                    {
+                                        ui.save_before_replacement(id, target);
+                                    } else {
+                                        ui.replacement_pending.set(false);
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.replacement_pending.set(false);
+                            ui.message(
+                                "Correct the invalid geometry draft before switching images.",
+                            );
+                        }
+                    } else {
+                        ui.save_before_replacement(id, target.clone());
+                    }
+                }
+                _ => {}
+            }
+        });
+        dialog.present();
+    }
+
+    fn save_before_replacement(self: &Rc<Self>, id: TabId, target: Replacement) {
+        self.replacement_save.replace(Some((id, target)));
+        self.save_tab(id, false);
+    }
     pub(super) fn open_dialog(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder()
             .title("Open local photograph or native project")
@@ -52,7 +152,7 @@ impl Workspace {
         let dialog = adw::MessageDialog::new(
             Some(&self.window),
             Some("New document"),
-            Some("Create a transparent float canvas in linear Rec.2020."),
+            Some("Create a blank transparent canvas."),
         );
         dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create")]);
         dialog.set_default_response(Some("create"));
@@ -157,7 +257,7 @@ impl Workspace {
             return;
         };
         if saving {
-            self.message("Waiting for the current native save receipt. The document remains open.");
+            self.message("Saving your project… Keep this window open.");
             return;
         }
         if !dirty {
@@ -267,6 +367,8 @@ impl Workspace {
                 self.message(&format!(
                     "The active adjustment could not be committed: {e}."
                 ));
+                self.replacement_save.borrow_mut().take();
+                self.replacement_pending.set(false);
                 return;
             }
             (s.path().map(PathBuf::from), t.title.clone())
@@ -320,6 +422,14 @@ impl Workspace {
         );
     }
     pub(super) fn save_cancelled(&self, id: TabId) {
+        if self
+            .replacement_save
+            .borrow_mut()
+            .take_if(|(source, _)| *source == id)
+            .is_some()
+        {
+            self.replacement_pending.set(false);
+        }
         self.quit_pending.set(false);
         if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
             t.close_after_save = false;
@@ -353,6 +463,8 @@ impl Workspace {
                     ));
                     t.close_after_save = false;
                     self.quit_pending.set(false);
+                    self.replacement_save.borrow_mut().take();
+                    self.replacement_pending.set(false);
                     return;
                 }
             };
@@ -380,6 +492,7 @@ impl Workspace {
                     s.saves = coordinator;
                 }
             }
+            self.save_cancelled(id);
             self.quit_pending.set(false);
             self.message(&error);
         }
@@ -553,8 +666,7 @@ impl Workspace {
         entry.grab_focus();
     }
     pub(super) fn help_dialog(self: &Rc<Self>) {
-        let (dialog, content, _) =
-            self.workflow_window("Editor keyboard and capabilities", 760, 640);
+        let (dialog, content, _) = self.workflow_window("Keyboard shortcuts and help", 760, 640);
         let text=gtk::Label::new(Some("Native text and spin editing keeps its own undo and navigation. Enter commits a numeric value; Escape restores its pre-edit value. Canvas drag / Space pans; wheel zooms at the pointer. The opening snapshot is pinned for this session. Native saves retain source float data and undo history."));
         text.set_wrap(true);
         text.set_xalign(0.);

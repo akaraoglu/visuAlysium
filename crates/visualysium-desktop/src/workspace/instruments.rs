@@ -2,6 +2,338 @@
 use super::inspector::body;
 use super::*;
 
+type Bins = [[u64; 256]; 4];
+pub(super) const HISTOGRAM_RENDER_TAB: TabId = u64::MAX - 7;
+
+#[derive(Default)]
+pub(super) struct HistogramState {
+    pub frame: Option<(TabId, u64, crate::canvas::DisplayFrame)>,
+    result: Option<(TabId, u64, Box<Bins>)>,
+    running: bool,
+    channel: u32,
+    full_render: Option<(TabId, u64, CancelToken)>,
+    render_failed: Option<(TabId, u64)>,
+}
+
+fn histogram_bins(frame: &crate::canvas::DisplayFrame) -> Box<Bins> {
+    let mut bins = Box::new([[0; 256]; 4]);
+    for pixel in frame.rgba_rows().flat_map(|row| row.chunks_exact(4)) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            continue;
+        }
+        let [red, green, blue] = [pixel[0], pixel[1], pixel[2]]
+            .map(|value| (u32::from(value) * 255 + alpha / 2) / alpha);
+        let luma = (2126 * red + 7152 * green + 722 * blue + 5000) / 10_000;
+        for (channel, value) in [red, green, blue, luma].into_iter().enumerate() {
+            bins[channel][value as usize] += 1;
+        }
+    }
+    bins
+}
+
+impl Workspace {
+    fn request_histogram_frame(&self) {
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.active() else { return };
+        let Some(session) = tab.session.as_ref() else {
+            return;
+        };
+        let Some(expected) = tab
+            .expected
+            .as_ref()
+            .filter(|frame| frame.serial == tab.current_stamp && tab.pending_since.is_none())
+        else {
+            return;
+        };
+        let key = (tab.id, tab.current_stamp);
+        let mut state = self.histogram.borrow_mut();
+        if state
+            .frame
+            .as_ref()
+            .is_some_and(|(id, stamp, _)| (*id, *stamp) == key)
+            || state
+                .full_render
+                .as_ref()
+                .is_some_and(|(id, stamp, _)| (*id, *stamp) == key)
+            || state.render_failed == Some(key)
+        {
+            return;
+        }
+        let Some(dimensions) = tab.dimensions() else {
+            return;
+        };
+        let current = session.snapshot();
+        if current.revision != expected.revision || current.state_id != expected.state {
+            return;
+        }
+        let viewport =
+            [self.canvas.width(), self.canvas.height()].map(|extent| f64::from(extent.max(1)));
+        let region = crate::view::View::default().render_region(
+            dimensions,
+            viewport,
+            self.canvas.scale_factor(),
+        );
+        let mut identity = expected.clone();
+        identity.region = region;
+        let cancel = CancelToken::default();
+        if let Some((_, _, previous)) = state.full_render.take() {
+            previous.cancel();
+        }
+        let result = self.worker.borrow_mut().enqueue(Job {
+            tab: HISTOGRAM_RENDER_TAB,
+            ticket: key.1,
+            cancel: cancel.clone(),
+            task: Task::Render {
+                identity,
+                current,
+                opening: None,
+            },
+        });
+        if result.is_ok() {
+            state.full_render = Some((key.0, key.1, cancel));
+        } else {
+            state.render_failed = Some(key);
+        }
+    }
+
+    pub(super) fn histogram_frame_ready(self: &Rc<Self>, done: Finished) {
+        if let Completion::Render { identity, frames } = done.completion {
+            let key = (identity.tab, identity.serial);
+            let mut state = self.histogram.borrow_mut();
+            if state
+                .full_render
+                .as_ref()
+                .is_none_or(|(id, stamp, _)| (*id, *stamp) != key)
+            {
+                return;
+            }
+            state.full_render = None;
+            if self.tabs.borrow().active().is_some_and(|tab| {
+                (tab.id, tab.current_stamp) == key && tab.pending_since.is_none()
+            }) {
+                match frames {
+                    Ok((frame, _)) => state.frame = Some((key.0, key.1, frame)),
+                    Err(_) => state.render_failed = Some(key),
+                }
+            }
+            drop(state);
+            self.refresh_histogram();
+        }
+    }
+
+    pub(super) fn refresh_histogram(self: &Rc<Self>) {
+        if !self.instruments[1].visible.get() || !self.instruments[1].is_expanded() {
+            return;
+        }
+        self.request_histogram_frame();
+        let active = self.tabs.borrow().active;
+        let job = {
+            let mut state = self.histogram.borrow_mut();
+            let job = state
+                .frame
+                .as_ref()
+                .filter(|(tab, stamp, _)| {
+                    Some(*tab) == active
+                        && !state.running
+                        && !state
+                            .result
+                            .as_ref()
+                            .is_some_and(|(found, revision, _)| found == tab && revision == stamp)
+                })
+                .cloned();
+            state.running |= job.is_some();
+            job
+        };
+        self.paint_histogram();
+        if let Some((tab, stamp, frame)) = job {
+            let weak = Rc::downgrade(self);
+            glib::MainContext::default().spawn_local(async move {
+                let result = gio::spawn_blocking(move || histogram_bins(&frame)).await;
+                if let Some(ui) = weak.upgrade() {
+                    {
+                        let mut state = ui.histogram.borrow_mut();
+                        state.running = false;
+                        if state.frame.as_ref().is_some_and(|(current, revision, _)| {
+                            *current == tab && *revision == stamp
+                        }) {
+                            match result {
+                                Ok(bins) => state.result = Some((tab, stamp, bins)),
+                                Err(_) => state.frame = None,
+                            }
+                        }
+                    }
+                    ui.refresh_histogram();
+                }
+            });
+        }
+    }
+
+    fn paint_histogram(&self) {
+        let state = self.histogram.borrow();
+        let tabs = self.tabs.borrow();
+        let bins = tabs
+            .active()
+            .filter(|tab| tab.pending_since.is_none())
+            .and_then(|tab| state.bins(tab.id, tab.current_stamp, tab.session.is_some()));
+        let summary = match bins {
+            Some(bins) if bins[3].iter().any(|count| *count > 0) => {
+                let channel = if state.channel == 0 {
+                    3
+                } else {
+                    state.channel as usize - 1
+                };
+                format!(
+                    "Shadows {} · Highlights {}",
+                    bins[channel][0], bins[channel][255]
+                )
+            }
+            Some(_) => "No visible pixels".into(),
+            None if tabs.active().is_some_and(|tab| {
+                tab.pending_since.is_some() || state.running || state.full_render.is_some()
+            }) =>
+            {
+                "Updating histogram…".into()
+            }
+            None if tabs.active().is_some_and(|tab| tab.current.is_some()) => {
+                "Histogram unavailable".into()
+            }
+            None => "Waiting for image".into(),
+        };
+        for widget in widgets(self.instruments[1].host.upcast_ref()) {
+            match widget.widget_name().as_str() {
+                "histogram-summary" => {
+                    if let Ok(label) = widget.downcast::<gtk::Label>() {
+                        label.set_text(&summary);
+                    }
+                }
+                "image-histogram" => {
+                    widget.update_property(&[
+                        gtk::accessible::Property::Label("Current image · Whole image histogram"),
+                        gtk::accessible::Property::Description(&summary),
+                    ]);
+                    widget.queue_draw();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn mount_histogram(self: &Rc<Self>, body: &gtk::Box) {
+        body.append(&super::inspector::body("Current image · Whole image"));
+        let selector = gtk::DropDown::from_strings(&["RGB + Luma", "R", "G", "B", "Luma"]);
+        selector.set_selected(self.histogram.borrow().channel);
+        selector.set_height_request(32);
+        selector.update_property(&[gtk::accessible::Property::Label("Histogram channel")]);
+        let weak = Rc::downgrade(self);
+        selector.connect_selected_notify(move |selector| {
+            if let Some(ui) = weak.upgrade() {
+                ui.histogram.borrow_mut().channel = selector.selected();
+                ui.paint_histogram();
+            }
+        });
+        body.append(&selector);
+        let plot = gtk::DrawingArea::new();
+        plot.set_widget_name("image-histogram");
+        plot.set_content_height(104);
+        let weak = Rc::downgrade(self);
+        plot.set_draw_func(move |plot, cr, width, height| {
+            let Some(ui) = weak.upgrade() else { return };
+            let ink = plot.color();
+            let line = gdk::RGBA::new(ink.red(), ink.green(), ink.blue(), 0.55);
+            let (width, height) = (f64::from(width) - 2., f64::from(height) - 4.);
+            cr.set_source_rgba(
+                line.red().into(),
+                line.green().into(),
+                line.blue().into(),
+                line.alpha().into(),
+            );
+            cr.set_line_width(1.);
+            for division in 0..=4 {
+                let x = 1. + width * f64::from(division) / 4.;
+                cr.move_to(x, 1.);
+                cr.line_to(x, height + 2.);
+            }
+            let _ = cr.stroke();
+            let tabs = ui.tabs.borrow();
+            let state = ui.histogram.borrow();
+            let Some(bins) = tabs
+                .active()
+                .filter(|tab| tab.pending_since.is_none())
+                .and_then(|tab| state.bins(tab.id, tab.current_stamp, tab.session.is_some()))
+            else {
+                return;
+            };
+            let max = bins.iter().flatten().copied().max().unwrap_or(0);
+            if max == 0 {
+                return;
+            }
+            let colors = if ui.theme.get() == 2 {
+                ["#A12A39", "#23663D", "#245DA5"]
+            } else {
+                ["#FFA3A3", "#A8E0AB", "#A8CAFF"]
+            };
+            for (channel, counts) in bins.iter().enumerate() {
+                if state.channel != 0 && state.channel as usize != channel + 1 {
+                    continue;
+                }
+                let color =
+                    if channel < 3 && ui.theme.get() != 3 && !crate::app::effective_high_contrast()
+                    {
+                        gdk::RGBA::parse(colors[channel]).unwrap_or(ink)
+                    } else {
+                        ink
+                    };
+                cr.set_source_rgba(
+                    color.red().into(),
+                    color.green().into(),
+                    color.blue().into(),
+                    color.alpha().into(),
+                );
+                cr.set_dash(
+                    match channel {
+                        1 => &[5., 2.],
+                        2 => &[1., 2.],
+                        _ => &[],
+                    },
+                    0.,
+                );
+                cr.set_line_width(if channel == 3 && state.channel == 0 {
+                    2.
+                } else {
+                    1.5
+                });
+                for (bin, count) in counts.iter().enumerate() {
+                    let x = 1. + width * bin as f64 / 255.;
+                    let y = 1. + height * (1. - *count as f64 / max as f64);
+                    if bin == 0 {
+                        cr.move_to(x, y);
+                    } else {
+                        cr.line_to(x, y);
+                    }
+                }
+                let _ = cr.stroke();
+            }
+        });
+        body.append(&plot);
+        let summary = super::inspector::body("Waiting for image");
+        summary.set_widget_name("histogram-summary");
+        body.append(&summary);
+    }
+}
+
+impl HistogramState {
+    fn bins(&self, active: TabId, current_stamp: u64, editable: bool) -> Option<&Bins> {
+        let (tab, stamp, _) = self.frame.as_ref()?;
+        let (result_tab, result_stamp, bins) = self.result.as_ref()?;
+        (*tab == active
+            && (!editable || *stamp == current_stamp)
+            && tab == result_tab
+            && stamp == result_stamp)
+            .then_some(bins.as_ref())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LocalDraft {
     tab: Option<TabId>,
@@ -125,11 +457,15 @@ impl Workspace {
             dual_stroke(cr);
         });
         grip.set_child(Some(&diamond));
-        self.canvas_overlay.add_overlay(grip);
         for (chip, align) in [
             (&self.before_chip, gtk::Align::Start),
             (&self.after_chip, gtk::Align::End),
         ] {
+            chip.set_widget_name(if align == gtk::Align::Start {
+                "comparison-before-chip"
+            } else {
+                "comparison-after-chip"
+            });
             chip.add_css_class("osd");
             chip.set_halign(align);
             chip.set_valign(gtk::Align::Start);
@@ -138,7 +474,6 @@ impl Workspace {
             chip.set_margin_top(24);
             chip.set_height_request(24);
             chip.set_can_target(false);
-            self.canvas_overlay.add_overlay(chip);
         }
         let drag = gtk::GestureDrag::new();
         let grip_origin = Rc::new(Cell::new([0., 0.]));
@@ -233,7 +568,12 @@ impl Workspace {
     }
     pub(super) fn update_comparison_overlay(&self) {
         let tabs = self.tabs.borrow();
-        let Some(tab) = tabs.active() else { return };
+        let Some(tab) = tabs.active().filter(|_| !self.viewer.get()) else {
+            self.comparison_grip.set_visible(false);
+            self.before_chip.set_visible(false);
+            self.after_chip.set_visible(false);
+            return;
+        };
         let shown = tab.comparison == 2 && tab.before.is_some();
         self.comparison_grip.set_visible(shown);
         self.comparison_grip.set_tooltip_text(Some(&format!(
@@ -1593,7 +1933,8 @@ impl Workspace {
     pub(super) fn show_guide_controls(&self) {
         self.tool_pages.set_visible_child_name("guides");
         self.selected_action_pages.set_visible_child_name("tool");
-        self.inspector_pages.set_visible_child_name("selected-action");
+        self.inspector_pages
+            .set_visible_child_name("selected-action");
         self.show_inspector(true);
     }
 
@@ -1857,6 +2198,30 @@ fn crosshair(cr: &gtk::cairo::Context, p: [f64; 2], radius: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn histogram_bins_count_straight_colors_and_skip_transparent_pixels() {
+        let frame = crate::canvas::DisplayFrame::new(
+            5,
+            1,
+            24,
+            vec![
+                255, 0, 0, 255, 0, 128, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
+                0, 0, 0,
+            ],
+        )
+        .unwrap();
+        let bins = super::histogram_bins(&frame);
+        for channel in &*bins {
+            assert_eq!(channel.iter().sum::<u64>(), 4);
+            assert_eq!(channel[255], if channel[0] == 0 { 1 } else { 2 });
+        }
+        assert_eq!(
+            [bins[3][54], bins[3][182], bins[3][18], bins[3][255]],
+            [1; 4]
+        );
+        assert_eq!(bins[3][0], 0);
+    }
+
     use super::*;
     #[test]
     fn numeric_path_add_crosses_first_page_and_stops_at_tool_limit() {

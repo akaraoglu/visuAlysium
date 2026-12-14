@@ -32,3 +32,6 @@ visualysium-core = { path = "../../crates/visualysium-core" }
 visualysium-formats = { path = "../../crates/visualysium-formats" }
 serde_json = "=1.0.140"
 sha2 = "=0.10.8"
+
+[profile.dev.package.sha2]
+opt-level = 2

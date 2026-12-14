@@ -1735,7 +1735,6 @@ fn execute_stage(ctx: &RenderContext, task: &TileTask) -> Result<Arc<LinearTile>
     for d in &task.dependencies {
         ctx.input(d)?;
     }
-    let output = ctx.pool.reserve(task.output_bytes)?;
     if matches!(task.stage, TileStage::Source | TileStage::MaskSource) {
         let tile = ctx.load_source(&task.inputs[0])?;
         if tile.channels() != task.output_channels
@@ -1744,28 +1743,10 @@ fn execute_stage(ctx: &RenderContext, task: &TileTask) -> Result<Arc<LinearTile>
         {
             return Err(CoreError::InvalidParameter("source format/bounds"));
         }
-        return Ok(Arc::new(if task.output_channels == 1 {
-            LinearTile::mask_rows(
-                tile.width(),
-                tile.height(),
-                |x, y| {
-                    ctx.cancel.check()?;
-                    Ok(tile.sample(x, y)[0])
-                },
-                output,
-            )?
-        } else {
-            LinearTile::from_rows(
-                tile.width(),
-                tile.height(),
-                |x, y| {
-                    ctx.cancel.check()?;
-                    Ok(tile.sample(x, y).try_into().expect("RGBA"))
-                },
-                output,
-            )?
-        }));
+        ctx.cancel.check()?;
+        return Ok(tile);
     }
+    let output = ctx.pool.reserve(task.output_bytes)?;
     if let TileStage::MaskSample { forward } = task.stage {
         let sampler =
             crate::ops::spatial::Reconstruction::new(forward, crate::ops::Sampling::Bilinear)?;
@@ -1877,6 +1858,13 @@ fn execute_stage(ctx: &RenderContext, task: &TileTask) -> Result<Arc<LinearTile>
         };
         return Ok(Arc::new(tile));
     }
+    let mut mip_children = [None; 4];
+    if matches!(task.stage, TileStage::Mip) {
+        for dep in &task.dependencies {
+            let quadrant = (dep.coord.y % 2 * 2 + dep.coord.x % 2) as usize;
+            mip_children[quadrant] = Some(ctx.input(dep)?);
+        }
+    }
     let kernel = kind.map(crate::ops::Prepared::new).transpose()?;
     let tile = LinearTile::from_rows(
         task.bounds.width,
@@ -1936,31 +1924,27 @@ fn execute_stage(ctx: &RenderContext, task: &TileTask) -> Result<Arc<LinearTile>
                     let scale = 1u64 << (task.coord.mip - 1);
                     let mut sum = [crate::ops::spatial::Sum::default(); 4];
                     let mut area = 0.;
+                    let quadrant = (y / 128 * 2 + x / 128) as usize;
+                    let child = mip_children[quadrant]
+                        .ok_or(CoreError::InvalidParameter("mip child coverage"))?;
+                    let base_x = x * 2 % 256;
+                    let base_y = y * 2 % 256;
                     for dy in 0..2 {
                         for dx in 0..2 {
+                            if base_x + dx >= child.width() || base_y + dy >= child.height() {
+                                continue;
+                            }
                             let px = (task.coord.x * 256 + x) * 2 + dx;
                             let py = (task.coord.y * 256 + y) * 2 + dy;
-                            if let Some((i, _)) = task
-                                .dependencies
-                                .iter()
-                                .enumerate()
-                                .find(|(_, d)| d.coord.x == px / 256 && d.coord.y == py / 256)
-                            {
-                                let t = ctx.input(&task.dependencies[i])?;
-                                if px % 256 >= t.width() || py % 256 >= t.height() {
-                                    continue;
-                                }
-                                let p = t.sample(px % 256, py % 256);
-                                let weight = ((u64::from(c.width) - u64::from(px) * scale)
-                                    .min(scale)
-                                    * (u64::from(c.height) - u64::from(py) * scale).min(scale))
-                                    as f64;
-                                for k in 0..3 {
-                                    sum[k].add(p[k] as f64 * p[3] as f64 * weight);
-                                }
-                                sum[3].add(p[3] as f64 * weight);
-                                area += weight;
+                            let p = child.sample(base_x + dx, base_y + dy);
+                            let weight = ((u64::from(c.width) - u64::from(px) * scale).min(scale)
+                                * (u64::from(c.height) - u64::from(py) * scale).min(scale))
+                                as f64;
+                            for k in 0..3 {
+                                sum[k].add(p[k] as f64 * p[3] as f64 * weight);
                             }
+                            sum[3].add(p[3] as f64 * weight);
+                            area += weight;
                         }
                     }
                     if area == 0. {

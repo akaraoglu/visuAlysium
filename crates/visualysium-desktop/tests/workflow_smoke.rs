@@ -72,6 +72,125 @@ fn emit_key(window: &impl IsA<gtk::Widget>, key: gdk::Key, mods: gdk::ModifierTy
         .expect("native key controller");
     let _: bool = keys.emit_by_name("key-pressed", &[&key, &0u32, &mods]);
 }
+
+#[test]
+#[ignore = "run separately on the owned private GTK display"]
+fn native_replacement_retains_new_edits_and_honors_save_decisions() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1")
+    );
+    adw::init().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff");
+    let cancel = visualysium_core::CancelToken::default();
+    let worker::Opened::Editable(source) = worker::open(&fixture, &cancel).unwrap() else {
+        panic!("editable fixture");
+    };
+    let path = std::env::temp_dir().join(format!("vlys-t105-source-{}.vlys", std::process::id()));
+    visualysium_formats::save_native(
+        &source.document.capture_project().unwrap(),
+        &path,
+        &visualysium_formats::SaveOptions::default(),
+        &cancel,
+    )
+    .unwrap();
+    let app = visualysium_desktop::application();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = visualysium_desktop::create_window(&app);
+    window.present();
+    let open = |path: &std::path::Path| {
+        gtk::prelude::WidgetExt::activate_action(
+            &window,
+            "win.open-file",
+            Some(&gio::File::for_path(path).uri().to_variant()),
+        )
+        .unwrap();
+    };
+    let respond = |response: &str| {
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.is_visible() && dialog.widget_name() == "replacement-prompt")
+            .expect("dirty source must prompt");
+        dialog.response(response);
+    };
+    let status = named(&window, "document-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let canvas = named(&window, "editor-canvas")
+        .downcast::<Canvas>()
+        .unwrap();
+    let image_settled =
+        || canvas.texture().is_some() && !status.text().contains("Opening photograph");
+    let undo_enabled = || window.lookup_action("undo").unwrap().is_enabled();
+    open(&path);
+    until("clean source", || {
+        image_settled() && status.text().ends_with("Saved")
+    });
+    activate(&window, "edit-image");
+    assert!(!undo_enabled());
+
+    open(&fixture);
+    activate(&window, "add-adjustment");
+    until("stale authorization rejected", || {
+        image_settled() && text(&window).contains("The current image changed while opening")
+    });
+    assert!(status.text().contains("Unsaved"));
+    assert!(undo_enabled());
+
+    open(&fixture);
+    respond("save");
+    until("Save receipt permits replacement", || {
+        image_settled()
+            && status.text().ends_with("Unedited")
+            && text(&window).contains("ramp16.tiff")
+    });
+    let worker::Opened::Editable(saved) = worker::open(&path, &cancel).unwrap() else {
+        panic!("saved source readback");
+    };
+    assert!(saved
+        .document
+        .capture_project()
+        .unwrap()
+        .history()
+        .next()
+        .is_some());
+
+    activate(&window, "edit-image");
+    until("import prepared for editing", || {
+        image_settled() && window.lookup_action("add-adjustment").unwrap().is_enabled()
+    });
+    activate(&window, "add-adjustment");
+    until("modified import", || {
+        image_settled() && status.text().ends_with("Unsaved") && undo_enabled()
+    });
+    open(&path);
+    respond("save");
+    let chooser = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|widget| {
+                widget.is_visible()
+                    && widget.title().as_deref() == Some("Save native Visualysium project")
+            })
+    };
+    until("Save As opened for import", || chooser().is_some());
+    chooser().unwrap().close();
+    until("Save As cancelled", || chooser().is_none());
+    assert!(text(&window).contains("ramp16.tiff") && status.text().contains("Unsaved"));
+    assert!(undo_enabled());
+    open(&path);
+    respond("discard");
+    until("replacement can be retried after Save As cancel", || {
+        image_settled() && status.text().ends_with("Saved")
+    });
+    window.close();
+    app.quit();
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     assert_eq!(
@@ -113,31 +232,42 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         .downcast::<Canvas>()
         .unwrap();
     until("clean native preview", || {
-        canvas.texture().is_some()
-            && status.text().contains("Current preview")
-            && status.text().ends_with("Saved")
+        canvas.texture().is_some() && status.text().ends_with("Saved")
     });
     let state = status.tooltip_text().unwrap();
-    assert!(state.contains("Committed revision") && state.contains("native baseline saved"));
+    assert_eq!(state, "Project saved");
     for (id, title, expected) in [
         ("history", "History / Named Snapshots", "no named snapshots"),
         ("presets", "Presets", "No preset store"),
         ("batch", "Batch queue", "No inputs selected"),
-        ("export", "Export photograph", "revision"),
-        ("preferences", "Preferences", "Theme and layout changes"),
-        ("shortcuts", "Shortcuts", "Persistence"),
-        ("recovery", "Recovery", "not scanned"),
+        ("export", "Export photograph", "Editor preview"),
+        ("preferences", "Preferences", "Applies until you quit."),
+        ("shortcuts", "Shortcuts", "Changes apply until you quit."),
+        ("recovery", "Recovery", "Recovery hasn’t been checked yet."),
         (
             "about",
-            "About / Build and capabilities",
-            "Runtime registrations",
+            "About Visualysium",
+            "A desktop editor for photographs",
         ),
-        ("help", "Editor keyboard and capabilities", "Native text"),
+        ("help", "Keyboard shortcuts and help", "Native text"),
     ] {
         activate(&window, id);
         let d = utility(title);
         until(title, || d.is_mapped());
         assert!(text(&d).contains(expected), "{title}: {}", text(&d));
+        if id == "about" {
+            let diagnostics = descendants(d.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Expander>().ok())
+                .find(|expander| expander.label().as_deref() == Some("Diagnostics"))
+                .unwrap();
+            assert!(!diagnostics.is_expanded());
+            let details = diagnostics.child().unwrap();
+            assert!(!details.is_mapped());
+            diagnostics.set_expanded(true);
+            until("diagnostics disclosure", || details.is_mapped());
+            assert!(text(&details).contains("Runtime registrations"));
+        }
         assert!(descendants(d.upcast_ref())
             .iter()
             .any(|w| w.is::<gtk::ScrolledWindow>()));
@@ -150,13 +280,30 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     }
     activate(&window, "preferences");
     let prefs = utility("Preferences");
-    named(&prefs, "preferences-category")
+    let category = named(&prefs, "preferences-category")
         .downcast::<gtk::DropDown>()
-        .unwrap()
-        .set_selected(1);
+        .unwrap();
     let theme = named(&prefs, "preferences-theme")
         .downcast::<gtk::DropDown>()
         .unwrap();
+    prefs.set_default_size(640, 540);
+    until("compact appearance by default", || {
+        category.is_mapped() && theme.is_mapped()
+    });
+    assert_eq!(category.selected(), 0);
+    let categories = category.model().and_downcast::<gtk::StringList>().unwrap();
+    assert_eq!(categories.n_items(), 3);
+    for (index, name) in ["Appearance", "Shortcuts", "Recovery"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(categories.string(index as u32).as_deref(), Some(name));
+    }
+    category.set_selected(1);
+    assert!(button(&prefs, "Open shortcut editor…").is_mapped());
+    category.set_selected(2);
+    assert!(button(&prefs, "Inspect recovery…").is_mapped());
+    category.set_selected(0);
     for (at, scheme, class) in [
         (2, adw::ColorScheme::ForceLight, "theme-light"),
         (1, adw::ColorScheme::ForceDark, "theme-gray"),
@@ -199,6 +346,10 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     shortcuts.close();
     activate(&window, "export");
     let export = utility("Export photograph");
+    let folder = named(&export, "export-folder")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    folder.set_text("");
     for spin in descendants(export.upcast_ref())
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::SpinButton>())
@@ -208,7 +359,9 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         }
     }
     assert_eq!(status.tooltip_text().as_ref(), Some(&state));
-    assert!(!button(&export, "Export").is_sensitive());
+    until("empty destination blocks export", || {
+        !button(&export, "Export").is_sensitive()
+    });
     export.close();
     // Exercise actual Browser selections and local remove/clear without a job.
     let folder = gio::File::for_path(fixture.parent().unwrap());
@@ -223,6 +376,7 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         .unwrap();
     until("folder inputs", || {
         grid.model().is_some_and(|m| m.n_items() > 0)
+            && named(&window, "browser-breadcrumbs").is_mapped()
     });
     grid.model().unwrap().select_item(0, true);
     activate(&window, "batch");
@@ -239,10 +393,20 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     activate(&window, "editor");
     assert_eq!(status.tooltip_text().as_ref(), Some(&state));
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    activate(&window, "edit-image");
     // Real edits and history navigation prove Cancel retains the redo branch.
+    activate(&window, "editor");
+    let mode_toggle = named(&window, "edit-image")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    assert_eq!(mode_toggle.action_name().as_deref(), Some("win.edit-image"));
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "add-adjustment");
-    activate(&window, "undo");
+    assert_eq!(mode_toggle.action_name().as_deref(), Some("win.viewer"));
+    assert!(window.lookup_action("undo").unwrap().is_enabled());
+    named(&window, "image-undo")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     assert!(window.lookup_action("redo").unwrap().is_enabled());
     activate(&window, "add-adjustment");
     let branch = gtk::Window::list_toplevels()
@@ -254,7 +418,10 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     assert!(window.lookup_action("redo").unwrap().is_enabled());
     assert_eq!(std::fs::read(&path).unwrap(), original);
     // Cancel retained the real branch: redo restores its Exposure adjustment.
-    activate(&window, "redo");
+    named(&window, "image-redo")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     activate(&window, "save");
     until("save retained redo content", || {
         status.text().ends_with("Saved")

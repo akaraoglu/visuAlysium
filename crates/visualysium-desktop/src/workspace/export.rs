@@ -6,10 +6,8 @@ use visualysium_formats::export::{
     DestinationPolicy, ExportFormat, ExportSettings, FileExportReceipt, RasterDepth,
 };
 
-pub(super) fn receipt_text(receipt: &FileExportReceipt, uncertain: bool) -> String {
-    format!("{}: {}\n{} bytes · {}\nDocument {:?} · captured revision {:?} · state {:?}\nNative save baseline and history unchanged.",
-        if uncertain { "Published · durability unknown" } else { "Export complete" },
-        receipt.destination.display(), receipt.bytes, receipt.detail, receipt.document, receipt.revision, receipt.state)
+pub(super) fn receipt_text(receipt: &FileExportReceipt) -> String {
+    format!("Export complete: {}", receipt.destination.display())
 }
 
 #[derive(Clone)]
@@ -31,7 +29,7 @@ impl Controls {
             return Err("Choose JPEG, PNG or TIFF.".into());
         }
         if self.policy.selected() == 2 && !self.replace.is_active() {
-            return Err("Confirm replacement, then review the destination fingerprint.".into());
+            return Err("Enable Ask before replacing to review the destination.".into());
         }
         let name = self.filename.text();
         if name.trim().is_empty()
@@ -100,7 +98,7 @@ impl Workspace {
     fn queue_export(self: &Rc<Self>, task: Task) {
         let cancel = CancelToken::default();
         *self.export_cancel.borrow_mut() = Some(cancel.clone());
-        *self.export_result.borrow_mut() = "Export queued · full-resolution committed snapshot. Waiting for a publication receipt.".into();
+        *self.export_result.borrow_mut() = "Exporting…".into();
         // Export has workspace lifetime; tab cancellation/removal cannot drop its result.
         if let Err(error) = self.worker.borrow_mut().enqueue(Job {
             tab: u64::MAX - 3,
@@ -109,7 +107,7 @@ impl Workspace {
             task,
         }) {
             self.export_cancel.borrow_mut().take();
-            *self.export_result.borrow_mut() = format!("Export was not queued: {error}");
+            *self.export_result.borrow_mut() = format!("Export failed: {error}");
         }
     }
     pub(super) fn confirm_export(self: &Rc<Self>, prepared: PreparedExport) {
@@ -120,19 +118,45 @@ impl Workspace {
             .is_none_or(|c| c.check().is_err());
         if cancelled {
             self.export_cancel.borrow_mut().take();
-            *self.export_result.borrow_mut() =
-                "Export cancelled before publication; nothing written.".into();
+            *self.export_result.borrow_mut() = "Export cancelled. No file written.".into();
             self.quit_pending.set(false);
             return;
         }
+        let name = prepared
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let folder = prepared
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .display();
+        let parent = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| {
+                let window = widget.downcast::<adw::Window>().ok()?;
+                (window.title().as_deref() == Some("Export photograph")
+                    && window.transient_for().as_ref() == Some(self.window.upcast_ref()))
+                .then_some(window)
+            });
         let dialog = adw::MessageDialog::new(
-            Some(&self.window), Some("Replace this exact destination?"),
-            Some(&format!("{}\nCaptured destination: {} bytes · checksum {:?}\nChanges to this file after confirmation will refuse replacement.",
-                prepared.path.display(), prepared.expected.length, prepared.expected.checksum)),
+            Some(
+                parent
+                    .as_ref()
+                    .map_or(self.window.upcast_ref::<gtk::Window>(), |window| {
+                        window.upcast_ref()
+                    }),
+            ),
+            Some(&format!("Replace ‘{name}’?")),
+            Some(&format!(
+                "A file with this name is already in {folder}. Replacing it can’t be undone."
+            )),
         );
         dialog.set_widget_name("export-replace-prompt");
         dialog.add_responses(&[("cancel", "Cancel"), ("replace", "Replace")]);
         dialog.set_close_response("cancel");
+        dialog.set_default_response(Some("cancel"));
         dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
@@ -155,12 +179,11 @@ impl Workspace {
                         task,
                     }) {
                         ui.export_cancel.borrow_mut().take();
-                        *ui.export_result.borrow_mut() = format!("Export was not queued: {error}");
+                        *ui.export_result.borrow_mut() = format!("Export failed: {error}");
                     }
                 } else {
                     ui.export_cancel.borrow_mut().take();
-                    *ui.export_result.borrow_mut() =
-                        "Export cancelled before publication; nothing written.".into();
+                    *ui.export_result.borrow_mut() = "Export cancelled. No file written.".into();
                     ui.quit_pending.set(false);
                 }
             }
@@ -176,10 +199,10 @@ impl Workspace {
         while let Some(child) = footer.first_child() {
             footer.remove(&child);
         }
-        footer.set_margin_top(12);
-        footer.set_margin_bottom(12);
-        footer.set_margin_start(24);
-        footer.set_margin_end(24);
+        footer.set_halign(gtk::Align::Fill);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        footer.append(&spacer);
         let capture = Rc::new(RefCell::new(None::<(TabId, DocumentSnapshot)>));
         let reference = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let picture = gtk::Picture::new();
@@ -187,14 +210,16 @@ impl Workspace {
         picture.set_can_shrink(true);
         picture.set_size_request(120, 80);
         picture.set_hexpand(false);
-        picture.set_tooltip_text(Some("Editor reference"));
+        picture.set_halign(gtk::Align::Start);
+        picture.set_tooltip_text(Some("Editor preview"));
         reference.append(&picture);
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 4);
         facts.set_hexpand(true);
+        facts.append(&body("Editor preview"));
         let attribution = body("No committed document captured");
         attribution.set_widget_name("export-capture");
         facts.append(&attribution);
-        let refresh = gtk::Button::with_label("Refresh Snapshot");
+        let refresh = gtk::Button::with_label("Refresh preview");
         refresh.set_halign(gtk::Align::Start);
         facts.append(&refresh);
         reference.append(&facts);
@@ -202,9 +227,24 @@ impl Workspace {
         let stale = body("");
         stale.set_widget_name("export-stale");
         content.append(&stale);
+        let refresh_source = body("");
+        refresh_source.set_visible(false);
+        facts.append(&refresh_source);
+        let reference = reference.downgrade();
+        dialog.add_tick_callback(move |window, _| {
+            if let Some(reference) = reference.upgrade() {
+                reference.set_orientation(if window.width() < 480 {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+            }
+            glib::ControlFlow::Continue
+        });
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
         fields.set_widget_name("export-columns");
         content.append(&fields);
+        fields.append(&super::inspector::heading("Destination"));
         let folder_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let folder = gtk::Entry::new();
         folder.set_widget_name("export-folder");
@@ -238,14 +278,10 @@ impl Workspace {
         let policy = choice(
             &fields,
             "Existing file",
-            &["Ask / Fail", "Unique name", "Replace"],
+            &["Do not replace", "Use a unique name", "Replace…"],
         );
         policy.set_widget_name("export-policy");
-        let replace = check(
-            &fields,
-            "Allow replacement after fingerprint confirmation",
-            false,
-        );
+        let replace = check(&fields, "Ask before replacing", false);
         replace.set_widget_name("export-replace");
         replace.set_visible(false);
         let checkbox = replace.downgrade();
@@ -279,13 +315,15 @@ impl Workspace {
             &["Preserve alpha", "RGB · opaque source only"],
         );
         alpha.set_widget_name("export-alpha");
-        let matte = colour(&fields, "JPEG matte");
+        let matte = colour(&fields, "Background colour");
         if let Some(chooser) = matte.dialog() {
             chooser.set_with_alpha(false);
         }
         matte.set_rgba(&gdk::RGBA::WHITE);
         matte.set_tooltip_text(Some("Opaque sRGB matte for JPEG"));
-        let matte_confirm = check(&fields, "Confirm opaque JPEG matte", false);
+        let matte_note = body("Transparent areas use this colour.");
+        fields.append(&matte_note);
+        let matte_confirm = check(&fields, "Use this background", false);
         matte_confirm.set_widget_name("export-matte-confirm");
         let summary = body("Full resolution · embedded sRGB · 16-bit PNG");
         summary.set_widget_name("export-summary");
@@ -293,18 +331,38 @@ impl Workspace {
         let reason = body("");
         reason.set_widget_name("export-validation");
         fields.append(&reason);
-        let details = gtk::Expander::builder().label("Details").build();
+        let details = gtk::Expander::builder().label("Diagnostics").build();
         details.set_widget_name("export-details");
         let diagnostics = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        diagnostics.append(&body("Editor reference · not an output proof. Full-resolution committed capture; fixed sRGB SDR, Clip at 0 EV, StripAll descriptive metadata, embedded output ICC, format-default compression. JPEG: 8-bit RGB, 4:4:4. Export does not mark the document saved."));
+        diagnostics.append(&body("Export doesn’t save the project."));
+        diagnostics.append(&body("Full-resolution committed capture; fixed sRGB SDR, Clip at 0 EV, StripAll descriptive metadata, embedded output ICC, format-default compression. JPEG: 8-bit RGB, 4:4:4."));
         let identity = body("");
         identity.set_widget_name("export-identity");
         diagnostics.append(&identity);
         let result = body("");
         result.set_widget_name("export-receipt");
-        diagnostics.append(&result);
-        details.set_child(Some(&diagnostics));
-        content.append(&details);
+        result.set_selectable(true);
+        content.append(&result);
+        let disclosure = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        disclosure.append(&details);
+        diagnostics.set_visible(false);
+        disclosure.append(&diagnostics);
+        let disclosure_weak = disclosure.downgrade();
+        details.connect_expanded_notify(move |details| {
+            let Some(disclosure) = disclosure_weak.upgrade() else {
+                return;
+            };
+            if details.is_expanded() {
+                disclosure.remove(&diagnostics);
+                details.set_child(Some(&diagnostics));
+                diagnostics.set_visible(true);
+            } else {
+                diagnostics.set_visible(false);
+                details.set_child(gtk::Widget::NONE);
+                disclosure.append(&diagnostics);
+            }
+        });
+        content.append(&disclosure);
         let cancel = gtk::Button::with_label("Cancel");
         cancel.set_widget_name("export-cancel");
         footer.append(&cancel);
@@ -349,13 +407,13 @@ impl Workspace {
                     label.set_visible(jpeg);
                 }
                 confirm.set_visible(jpeg);
+                matte_note.set_visible(jpeg);
             }
         };
         update_format(&format);
         format.connect_selected_notify(update_format);
         let weak = Rc::downgrade(self);
         let visible = dialog.downgrade();
-        let last_result = RefCell::new(String::new());
         cancel.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
                 if let Some(c) = ui.export_cancel.borrow().as_ref() {
@@ -419,6 +477,14 @@ impl Workspace {
             }
             glib::Propagation::Proceed
         });
+        let has_edited = |entry: &gtk::Entry| {
+            let edited = Rc::new(Cell::new(false));
+            let changed = edited.clone();
+            entry.connect_changed(move |_| changed.set(true));
+            edited
+        };
+        let filename_edited = has_edited(&filename);
+        let folder_edited = has_edited(&folder);
         let capture_now = {
             let weak = Rc::downgrade(self);
             let captured = capture.clone();
@@ -428,9 +494,8 @@ impl Workspace {
                         if let Some(s) = &t.session {
                             let snap = s.document.snapshot();
                             attribution.set_text(&format!(
-                                "{} · revision {}\n{} × {}",
+                                "{}\n{} × {}",
                                 t.title,
-                                snap.revision.0,
                                 snap.state.canvas().width,
                                 snap.state.canvas().height
                             ));
@@ -443,12 +508,25 @@ impl Workspace {
                                     .as_ref()
                                     .filter(|_| !s.has_draft() && t.pending_since.is_none()),
                             );
-                            filename.set_text(
-                                std::path::Path::new(&t.title)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&t.title),
-                            );
+                            let default_name = std::path::Path::new(&t.title)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&t.title);
+                            let default_folder = t
+                                .source
+                                .as_deref()
+                                .and_then(std::path::Path::parent)
+                                .filter(|folder| folder.is_dir())
+                                .map(|folder| folder.to_string_lossy())
+                                .unwrap_or_default();
+                            if !filename_edited.get() {
+                                filename.set_text(default_name);
+                                filename_edited.set(false);
+                            }
+                            if !folder_edited.get() {
+                                folder.set_text(&default_folder);
+                                folder_edited.set(false);
+                            }
                             *captured.borrow_mut() = Some((t.id, snap));
                         }
                     }
@@ -469,8 +547,21 @@ impl Workspace {
             let busy = ui.export_cancel.borrow().is_some();
             let validation = controls.selected();
             submit.set_sensitive(!busy && capture.borrow().is_some() && validation.is_ok());
-            cancel.set_label(if busy { "Cancel job" } else { "Cancel" });
-            refresh.set_sensitive(!busy);
+            cancel.set_label(if busy { "Cancel export" } else { "Cancel" });
+            let tabs = ui.tabs.borrow();
+            let active = tabs.active();
+            let refreshable = active.is_some_and(|tab| tab.session.is_some());
+            refresh.set_sensitive(!busy && refreshable);
+            let active_differs = active
+                .zip(capture.borrow().as_ref())
+                .is_some_and(|(tab, (captured, _))| tab.id != *captured);
+            refresh_source.set_visible(active_differs || !refreshable);
+            if !refreshable {
+                refresh_source.set_text("Open an editable photograph to refresh the preview.");
+            } else if active_differs {
+                refresh_source
+                    .set_text(&format!("Refresh will capture {}.", active.unwrap().title));
+            }
             fields.set_sensitive(!busy);
             reason.set_text(if busy {
                 "Exporting…"
@@ -487,10 +578,19 @@ impl Workspace {
                 } else {
                     ""
                 };
+                let format = match controls.format.selected() {
+                    0 => "JPEG",
+                    1 => "PNG",
+                    _ => "TIFF",
+                };
+                let bits = if controls.depth.selected() == 0 {
+                    8
+                } else {
+                    16
+                };
                 summary.set_text(&format!(
-                    "{}\nFull resolution · embedded sRGB{}",
-                    path.display(),
-                    collision
+                    "{}\n{format} · {bits}-bit · Full resolution · embedded sRGB{collision}",
+                    path.display()
                 ));
             }
             let older = capture.borrow().as_ref().is_some_and(|(id, snap)| {
@@ -503,16 +603,14 @@ impl Workspace {
                     .is_none_or(|s| s.document.revision() != snap.revision)
             });
             stale.set_text(if older {
-                "Older snapshot · Refresh to capture current edits."
+                "Changes since this export was prepared."
             } else {
                 ""
             });
             stale.set_visible(older);
             let text = ui.export_result.borrow();
-            result.set_text(&text);
-            if !text.is_empty() && !busy && *last_result.borrow() != *text {
-                details.set_expanded(true);
-                last_result.replace(text.to_string());
+            if result.text() != text.as_str() {
+                result.set_text(&text);
             }
             glib::ControlFlow::Continue
         });

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use visualysium_core::*;
-use visualysium_desktop::worker;
+use visualysium_desktop::{canvas::Canvas, worker};
 use visualysium_formats::{self as formats, *};
 
 fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -55,8 +55,8 @@ fn dialog() -> adw::Window {
 }
 fn receipt(dialog: &adw::Window) -> gtk::Label {
     let details: gtk::Expander = named(dialog, "export-details");
-    details.set_expanded(true);
-    until("export Details mapped", || {
+    assert!(!details.is_expanded());
+    until("export receipt mapped", || {
         descendants(dialog.upcast_ref())
             .iter()
             .any(|w| w.widget_name() == "export-receipt" && w.is_mapped())
@@ -157,6 +157,7 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     let window = visualysium_desktop::create_window(&app);
     window.present();
     let status: gtk::Label = named(&window, "document-status");
+    let canvas: Canvas = named(&window, "editor-canvas");
     let original = fs::read(&fixture).unwrap();
     let photo = gio::File::for_path(&fixture);
     gtk::prelude::WidgetExt::activate_action(
@@ -165,7 +166,9 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
         Some(&photo.uri().to_variant()),
     )
     .unwrap();
-    until("clean TIFF viewer", || status.text().contains("Current preview"));
+    until("clean TIFF viewer", || {
+        canvas.texture().is_some() && status.text().ends_with("Unedited")
+    });
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "export");
     until("viewer-originated export dialog", || {
@@ -181,7 +184,9 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     until("authoritative export from viewer", || submit.is_sensitive());
     submit.emit_clicked();
     let viewer_receipt = receipt(&viewer_export);
-    until("viewer export receipt", || viewer_receipt.text().starts_with("Export complete:"));
+    until("viewer export receipt", || {
+        viewer_receipt.text().starts_with("Export complete:")
+    });
     assert!(!pixels(&directory.join("viewer.png")).is_empty());
     assert_eq!(fs::read(&fixture).unwrap(), original);
     viewer_export.close();
@@ -194,9 +199,10 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     )
     .unwrap();
     until("saved native document", || {
-        status.text().contains("Current preview") && status.text().ends_with("Saved")
+        canvas.texture().is_some() && status.text().ends_with("Saved")
     });
     let saved_state = status.tooltip_text().unwrap();
+    assert_eq!(saved_state, "Project saved");
     // All nine supported codec/depth/alpha cells activate real screen controls.
     for (format, depth, alpha, name, ext) in [
         (0, 0, 2, "jpeg", "jpg"),
@@ -260,10 +266,12 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
             !text.contains("captured revision"),
             "detailed receipt belongs in Export"
         );
-        assert!(receipt
-            .text()
-            .contains("Native save baseline and history unchanged"));
-        assert!(receipt.text().contains("embedded ICC"));
+        let details: gtk::Expander = named(&d, "export-details");
+        assert!(!details.is_expanded(), "receipts do not open Diagnostics");
+        details.set_expanded(true);
+        assert!(descendants(details.upcast_ref()).iter().any(|widget| widget
+            .downcast_ref::<gtk::Label>()
+            .is_some_and(|label| label.text() == "Export doesn’t save the project.")));
         assert!(!pixels(&output).is_empty());
         let bytes = fs::read(output).unwrap();
         assert!(match format {
@@ -311,10 +319,10 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     until("existing destination refuses publication", || {
         validation_receipt.text().contains("failed")
     });
-    assert!(validation_receipt
-        .text()
-        .starts_with("Export failed before publication: Destination exists or changed:"));
-    assert!(validation_receipt.text().contains("png16a.png"));
+    assert_eq!(
+        validation_receipt.text(),
+        "Export failed: ‘png16a.png’ already exists or changed. Choose a new name or try again."
+    );
     assert_eq!(
         fs::read(directory.join("png16a.png")).unwrap(),
         collision_bytes
@@ -336,12 +344,20 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     for w in gtk::Window::list_toplevels() {
         if let Some(prompt) = w.downcast_ref::<adw::MessageDialog>() {
             if prompt.widget_name() == "export-replace-prompt" {
+                assert_eq!(prompt.heading().as_deref(), Some("Replace ‘png16a.png’?"));
+                assert_eq!(
+                    prompt.body(),
+                    format!(
+                        "A file with this name is already in {}. Replacing it can’t be undone.",
+                        directory.display()
+                    )
+                );
                 prompt.response("cancel");
             }
         }
     }
     until("replacement cancellation receipt", || {
-        validation_receipt.text().contains("cancelled")
+        validation_receipt.text() == "Export cancelled. No file written."
     });
     assert_eq!(
         fs::read(directory.join("png16a.png")).unwrap(),
@@ -362,7 +378,7 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     until("edited after capture", || status.text().contains("Unsaved"));
     let stale: gtk::Label = named(&d, "export-stale");
     until("stale capture is explicit", || {
-        stale.text().contains("Older snapshot")
+        stale.text() == "Changes since this export was prepared."
     });
     // Refresh a second utility while the first retains its older sealed capture.
     activate(&window, "export");
@@ -376,12 +392,12 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     activate(&window, "add-adjustment");
     let refresh_stale: gtk::Label = named(&refreshed, "export-stale");
     until("second capture becomes stale", || {
-        refresh_stale.text().contains("Older snapshot")
+        refresh_stale.text() == "Changes since this export was prepared."
     });
     descendants(refreshed.upcast_ref())
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| b.label().as_deref() == Some("Refresh Snapshot"))
+        .find(|b| b.label().as_deref() == Some("Refresh preview"))
         .unwrap()
         .emit_clicked();
     until("Refresh captures the current revision", || {
@@ -405,15 +421,11 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
         receipt.text().starts_with("Export complete:")
             && receipt.text().contains("captured-old.png")
     });
-    let state = attribution
-        .split(" · state ")
-        .nth(1)
-        .unwrap()
-        .split(" · ")
-        .next()
-        .unwrap();
-    let state = state.lines().next().unwrap();
-    assert!(receipt.text().contains(state));
+    assert_eq!(
+        named::<gtk::Label>(&d, "export-identity").text(),
+        attribution
+    );
+    assert!(!named::<gtk::Expander>(&d, "export-details").is_expanded());
     assert_eq!(pixels(&output), pixels(&directory.join("png16a.png")));
     assert_eq!(fs::read(&native).unwrap(), baseline);
     d.close();

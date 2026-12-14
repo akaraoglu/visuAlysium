@@ -24,6 +24,7 @@ pub(crate) struct Snapshot {
     pub visible: Arc<Vec<Arc<Entry>>>,
     pub positions: HashMap<PathBuf, u32>,
     pub image_positions: HashMap<PathBuf, u32>,
+    #[cfg(test)]
     pub kinds: Vec<String>,
 }
 pub(crate) enum Task {
@@ -70,17 +71,21 @@ impl BrowserWorker {
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => break,
                     };
-                    let result = if request.path.is_absolute() {
-                        execute(&request, &mut listing)
-                    } else {
-                        match std::env::current_dir() {
-                            Ok(base) => {
-                                request.path = base.join(&request.path);
-                                execute(&request, &mut listing)
-                            }
-                            Err(error) => Err(error.to_string()),
+                    let result = (|| {
+                        if !request.path.is_absolute() {
+                            let base =
+                                std::env::current_dir().map_err(|error| error.to_string())?;
+                            request.path = base.join(&request.path);
                         }
-                    };
+                        if matches!(request.task, Task::View { .. }) {
+                            request.cancel.check().map_err(|error| error.to_string())?;
+                            request.path = request
+                                .path
+                                .canonicalize()
+                                .map_err(|error| format!("{}: {error}", request.path.display()))?;
+                        }
+                        execute(&request, &mut listing)
+                    })();
                     if let Ok(Output::View(snapshot) | Output::Tree(snapshot)) = &result {
                         owned.push(snapshot.clone());
                     }
@@ -200,6 +205,7 @@ fn execute(request: &Request, listing: &mut Listing) -> Result<Output, String> {
                 visible: Arc::new(Vec::new()),
                 positions,
                 image_positions: HashMap::new(),
+                #[cfg(test)]
                 kinds: Vec::new(),
             })))
         }
@@ -210,10 +216,11 @@ fn execute(request: &Request, listing: &mut Listing) -> Result<Output, String> {
                     path != &request.path || *epoch != request.folder
                 })
             {
-                let entries = browser::list(&request.path, &request.cancel)?
+                let mut entries: Vec<_> = browser::list(&request.path, &request.cancel)?
                     .into_iter()
                     .map(Arc::new)
                     .collect();
+                entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
                 *listing = Some((
                     request.path.clone(),
                     request.folder,
@@ -263,8 +270,6 @@ fn execute(request: &Request, listing: &mut Listing) -> Result<Output, String> {
                     image_positions.insert(e.path.clone(), image_positions.len() as u32);
                 }
             }
-            let mut choices = vec!["All types".into()];
-            choices.extend(kinds);
             Ok(Output::View(Arc::new(Snapshot {
                 failures: listing.as_ref().expect("listing").3.clone(),
                 view,
@@ -272,7 +277,8 @@ fn execute(request: &Request, listing: &mut Listing) -> Result<Output, String> {
                 visible: Arc::new(visible),
                 positions,
                 image_positions,
-                kinds: choices,
+                #[cfg(test)]
+                kinds: std::iter::once("All types".into()).chain(kinds).collect(),
             })))
         }
     }

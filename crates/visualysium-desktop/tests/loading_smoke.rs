@@ -157,19 +157,83 @@ fn real_folder_thumbnails_open_first_frame_and_respond_to_input() {
     until("return to retained folder", || {
         grid.is_mapped() && grid.model().is_some_and(|m| m.n_items() == 8)
     });
-    until("real thumbnail texture", || {
-        descendants(grid.upcast_ref()).iter().any(|w| {
-            w.downcast_ref::<gtk::Picture>()
-                .is_some_and(|p| p.paintable().is_some())
-        })
-    });
+    let thumbnails = || {
+        descendants(grid.upcast_ref())
+            .iter()
+            .filter(|widget| {
+                widget.is_mapped()
+                    && widget
+                        .downcast_ref::<gtk::Picture>()
+                        .is_some_and(|picture| picture.paintable().is_some())
+            })
+            .count()
+    };
+    until("all eight real thumbnail textures", || thumbnails() == 8);
+    for (width, height) in [(1024, 700), (1280, 800), (1100, 740)] {
+        let previous = window.surface().unwrap().width();
+        window.set_default_size(width, height);
+        until("layout changes while retaining thumbnails", || {
+            window.surface().unwrap().width() != previous && thumbnails() == 8
+        });
+    }
     activate(&window, "folder-refresh");
-    until("refresh retains real previews", || {
-        descendants(grid.upcast_ref()).iter().any(|w| {
-            w.downcast_ref::<gtk::Picture>()
-                .is_some_and(|p| p.paintable().is_some())
-        })
+    until("refresh retains all real previews", || thumbnails() == 8);
+    let profiled = folder.join("08-profiled.png");
+    let oriented = folder.join("09-oriented.tiff");
+    std::fs::copy(fixtures.join("tagged16.png"), &profiled).unwrap();
+    std::fs::copy(fixtures.join("oriented.tiff"), &oriented).unwrap();
+    activate(&window, "folder-refresh");
+    until("16-bit fixtures listed", || {
+        grid.model().unwrap().n_items() == 10
     });
+
+    let expect_pixels = |label, width, height, rgba: Vec<u8>| {
+        let expected =
+            visualysium_desktop::canvas::DisplayFrame::new(width, height, width as usize * 4, rgba)
+                .unwrap()
+                .texture();
+        let stride = width as usize * 4;
+        let mut reference = vec![0; stride * height as usize];
+        expected.download(&mut reference, stride);
+        until(label, || {
+            canvas.is_mapped()
+                && canvas.texture().is_some_and(|texture| {
+                    if texture.width() != width as i32 || texture.height() != height as i32 {
+                        return false;
+                    }
+                    let mut pixels = vec![0; reference.len()];
+                    texture.download(&mut pixels, stride);
+                    pixels == reference
+                })
+        });
+    };
+    let profiled_pixels = [60, 81, 109, 128, 0, 13, 255, 255];
+    let oriented_pixels = [24, 46, 89, 128, 0, 1, 255, 255];
+    grid.model().unwrap().select_item(8, true);
+    activate(&window, "open-selected");
+    expect_pixels("Browser profiled PNG", 2, 1, profiled_pixels.to_vec());
+    activate(&window, "next-image");
+    expect_pixels("Next oriented 16-bit TIFF", 1, 2, oriented_pixels.to_vec());
+    activate(&window, "previous-image");
+    expect_pixels("Previous profiled PNG", 2, 1, profiled_pixels.to_vec());
+    let uri = gio::File::for_path(&oriented).uri();
+    window
+        .lookup_action("open-file")
+        .unwrap()
+        .activate(Some(&uri.to_variant()));
+    expect_pixels(
+        "Direct win.open-file dispatch: oriented TIFF",
+        1,
+        2,
+        oriented_pixels.to_vec(),
+    );
+    app.open(&[gio::File::for_path(&profiled)], "");
+    expect_pixels(
+        "Application file-open profiled PNG",
+        2,
+        1,
+        profiled_pixels.to_vec(),
+    );
     window.close();
     std::fs::remove_dir_all(folder).unwrap();
 }

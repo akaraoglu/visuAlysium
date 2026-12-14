@@ -83,7 +83,27 @@ fn fit_inspector_controls(widget: &gtk::Widget) {
     }
 }
 
+#[derive(Clone)]
+enum Replacement {
+    Photo(PathBuf),
+    Canvas(u32, u32),
+}
+
+#[derive(PartialEq, Eq)]
+struct ReplacementSource {
+    tab: TabId,
+    document: Option<(DocumentId, Revision, u64, StateId)>,
+    saved_path: Option<PathBuf>,
+    dirty: bool,
+    saving: bool,
+    drafts: [bool; 5],
+}
+
 struct Workspace {
+    replacement_pending: Cell<bool>,
+    replacement_save: RefCell<Option<(TabId, Replacement)>>,
+    replacement_load: Cell<Option<TabId>>,
+    replacement_source: RefCell<Option<ReplacementSource>>,
     window: adw::ApplicationWindow,
     tabs: RefCell<Tabs>,
     fit_frame: RefCell<Option<controller::FitFrame>>,
@@ -112,6 +132,10 @@ struct Workspace {
     hud_pinned: Cell<[bool; 2]>,
     hud_activity: Cell<Instant>,
     hud_hover: Cell<bool>,
+    fullscreen_exit: gtk::Button,
+    fullscreen_focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    fullscreen_rail: Cell<bool>,
+    actual_tabs: RefCell<std::collections::HashSet<TabId>>,
     edit_image: gtk::Button,
     window_title: adw::WindowTitle,
     local: RefCell<instruments::LocalDraft>,
@@ -125,10 +149,13 @@ struct Workspace {
     browser: browser::Browser,
     comparison: comparison::Comparison,
     welcome: adw::StatusPage,
-    tab_bar: gtk::Box,
-    tabs_row: gtk::Box,
     inspector: gtk::Box,
     rebuilding_inspector: Cell<bool>,
+    histogram: RefCell<instruments::HistogramState>,
+    properties_source: RefCell<Option<(TabId, PathBuf)>>,
+    properties_info: RefCell<Option<gio::FileInfo>>,
+    image_curves: gtk::ToggleButton,
+    image_guides: gtk::MenuButton,
     history_revision: Cell<Option<(TabId, Revision)>>,
     layers: gtk::Box,
     inspector_pages: gtk::Stack,
@@ -154,9 +181,15 @@ struct Workspace {
     rail: gtk::Box,
     header: adw::HeaderBar,
     header_slot: gtk::Box,
-    header_hover: Cell<bool>,
     options: gtk::Box,
+    options_slot: gtk::Box,
+    image_actions: gtk::Box,
+    edit_actions: gtk::Box,
+    options_panel: gtk::Box,
+    options_overflow: gtk::MenuButton,
+    options_popover: gtk::Popover,
     status: gtk::Label,
+    status_row: gtk::Box,
     notice: gtk::Label,
     notice_bar: gtk::Box,
     numeric_error: Cell<Option<inspector::NumericTarget>>,
@@ -173,6 +206,7 @@ struct Workspace {
     quit_pending: Cell<bool>,
     export_cancel: RefCell<Option<CancelToken>>,
     export_result: RefCell<String>,
+    main_menu: gio::Menu,
     close_prompt: Cell<bool>,
     panels_hidden: Cell<bool>,
     zoom_sync: Cell<bool>,
@@ -212,24 +246,11 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("editor");
-    let style = adw::StyleManager::default();
-    if style.is_high_contrast() {
-        root.add_css_class("high-contrast");
-    }
-    let root_weak = root.downgrade();
-    style.connect_high_contrast_notify(move |style| {
-        if let Some(root) = root_weak.upgrade() {
-            if style.is_high_contrast() {
-                root.add_css_class("high-contrast");
-            } else {
-                root.remove_css_class("high-contrast");
-            }
-        }
-    });
     let header = adw::HeaderBar::new();
     header.add_css_class("workspace-header");
     header.set_show_title(true);
     let window_title = adw::WindowTitle::new("Visualysium", "");
+    window_title.add_css_class("workspace-document-title");
     header.set_title_widget(Some(&window_title));
     let header_overlay = gtk::Overlay::new();
     let header_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -240,44 +261,44 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     header_overlay.add_overlay(&header);
     header_overlay.set_measure_overlay(&header, false);
     root.append(&header_overlay);
-    let tabs_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    tabs_row.add_css_class("document-tabs");
-    let tab_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .hexpand(true)
-        .child(&tab_bar)
-        .build();
-    tabs_row.append(&scroll);
-    let new = gtk::Button::from_icon_name("list-add-symbolic");
-    new.set_action_name(Some("win.new"));
-    new.set_tooltip_text(Some("New document · Ctrl+N"));
-    tabs_row.append(&new);
-    root.append(&tabs_row);
-    let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    options.add_css_class("tool-options");
-    let tool = gtk::Label::new(Some("Choose a tool on the left to edit this image."));
+    let comparison = comparison::Comparison::new();
+    root.append(&comparison.topbar);
+    let options = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let tool = gtk::Label::new(Some("Choose a tool"));
     tool.set_widget_name("active-tool");
     tool.add_css_class("muted");
     tool.set_max_width_chars(52);
     tool.set_ellipsize(gtk::pango::EllipsizeMode::End);
     tool.set_visible(false);
     options.append(&tool);
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    options.append(&spacer);
     let reference = gtk::Label::new(Some("Opening reference"));
     reference.add_css_class("muted");
     reference.set_ellipsize(gtk::pango::EllipsizeMode::End);
     reference.set_max_width_chars(18);
     reference.set_visible(false);
-    let options_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .child(&options)
+    let options_popover = gtk::Popover::new();
+    let options_overflow = gtk::MenuButton::builder()
+        .label("Tool options")
+        .popover(&options_popover)
+        .visible(false)
         .build();
-    root.append(&options_scroll);
+    let image_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let options_slot = comparison::scrollable_row(&image_actions, "image-action-bar");
+    options_slot.add_css_class("secondary-action-bar");
+    options_slot.add_css_class("tool-options");
+    options_slot.set_visible(false);
+    let edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    edit_actions.set_visible(false);
+    let options_panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    options_panel.append(&options);
+    edit_actions.append(&options_panel);
+    edit_actions.append(&options_overflow);
+    let image_curves = gtk::ToggleButton::with_label("Curves");
+    let image_guides = gtk::MenuButton::builder()
+        .name("image-guides")
+        .label("Guides")
+        .build();
+    root.append(&options_slot);
     let bench = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bench.set_vexpand(true);
     let rail = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -290,28 +311,59 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
     canvas.set_focusable(true);
-    canvas.set_tooltip_text(Some(
-        "Photograph · wheel zooms at pointer; drag pans; Tab toggles panels",
-    ));
     canvas.update_property(&[gtk::accessible::Property::Label("Photograph canvas")]);
-    let welcome=adw::StatusPage::builder().title("Your photograph, your darkroom")
-        .description("Open an image, browse a folder, or create a float document.\nJPEG, PNG, TIFF, OpenEXR, RAW, HEIF and native projects use the existing importer.")
-        .icon_name("image-x-generic-symbolic").hexpand(true).vexpand(true).build();
+    let welcome = adw::StatusPage::builder()
+        .title("Open a photo…")
+        .description("Choose a photo or browse a folder.")
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    welcome.add_css_class("workspace-welcome");
     let welcome_actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     welcome_actions.set_halign(gtk::Align::Center);
-    let open = gtk::Button::with_label(actions::get("open").label);
+    let open = gtk::Button::with_label("Open Photo…");
     open.add_css_class("suggested-action");
     open.set_action_name(Some("win.open"));
-    let create = gtk::Button::with_label(actions::get("new").label);
+    let create = gtk::Button::with_label("New Canvas");
     create.set_action_name(Some("win.new"));
-    welcome_actions.append(&open);
+    let pictures = gtk::Button::with_label("Browse Pictures");
+    welcome_actions.append(&pictures);
     let open_folder = gtk::Button::with_label("Open Folder…");
     open_folder.set_action_name(Some("win.open-folder"));
     welcome_actions.append(&open_folder);
     welcome_actions.append(&create);
     let browser = browser::Browser::new();
-    let comparison = comparison::Comparison::new();
     let welcome_content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let mat = gtk::DrawingArea::new();
+    mat.set_widget_name("welcome-registration-mat");
+    mat.set_halign(gtk::Align::Center);
+    mat.set_content_width(192);
+    mat.set_content_height(96);
+    mat.set_draw_func(|area, context, width, height| {
+        let ink = area.color();
+        let (width, height) = (f64::from(width), f64::from(height));
+        context.set_source_rgba(
+            ink.red().into(),
+            ink.green().into(),
+            ink.blue().into(),
+            0.55,
+        );
+        context.set_line_width(1.);
+        for inset in [4.5, 8.5] {
+            context.rectangle(inset, inset, width - 2. * inset, height - 2. * inset);
+        }
+        for (x, direction_x) in [(14., 1.), (width - 14., -1.)] {
+            for (y, direction_y) in [(14., 1.), (height - 14., -1.)] {
+                context.move_to(x + 10. * direction_x, y);
+                context.line_to(x, y);
+                context.line_to(x, y + 10. * direction_y);
+            }
+        }
+        let _ = context.stroke();
+    });
+    welcome_content.append(&mat);
+    open.set_halign(gtk::Align::Center);
+    welcome_content.append(&open);
     welcome_content.append(&welcome_actions);
     let recent_scroll = gtk::ScrolledWindow::builder()
         .child(&browser.welcome_recents)
@@ -329,6 +381,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let canvas_overlay = gtk::Overlay::new();
     stack.set_margin_bottom(64);
     canvas_overlay.set_child(Some(&stack));
+    let comparison_grip = gtk::Button::new();
+    let before_chip = gtk::Label::new(Some("Before: Opening"));
+    let after_chip = gtk::Label::new(Some("After: Current"));
+    canvas_overlay.add_overlay(&comparison_grip);
+    canvas_overlay.add_overlay(&before_chip);
+    canvas_overlay.add_overlay(&after_chip);
     let instruments = [
         floating::Instrument::new("curve-instrument", false),
         floating::Instrument::new("histogram-instrument", false),
@@ -348,11 +406,20 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     hud.set_reveal_child(true);
     canvas_overlay.add_overlay(&hud);
     canvas_overlay.set_measure_overlay(&hud, false);
-    let edit_image = gtk::Button::with_label(actions::get("edit-image").label);
+    let fullscreen_exit = gtk::Button::from_icon_name("view-restore-symbolic");
+    fullscreen_exit.set_action_name(Some("win.fullscreen"));
+    fullscreen_exit.set_tooltip_text(Some("Exit fullscreen (F11 or Escape)"));
+    fullscreen_exit.set_halign(gtk::Align::Center);
+    fullscreen_exit.set_valign(gtk::Align::Start);
+    fullscreen_exit.set_visible(false);
+    canvas_overlay.add_overlay(&fullscreen_exit);
+    let edit_image = gtk::Button::new();
     edit_image.set_widget_name("edit-image");
+    edit_image.add_css_class("header-control");
+    edit_image.set_width_request(132);
     edit_image.set_action_name(Some("win.edit-image"));
     edit_image.set_visible(false);
-    options.prepend(&edit_image);
+    header.pack_end(&edit_image);
     let inspector = gtk::Box::new(gtk::Orientation::Vertical, 12);
     inspector.add_css_class("inspector");
     let layers = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -366,7 +433,9 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     selected_action_pages.set_hhomogeneous(false);
     selected_action_pages.set_vhomogeneous(false);
     selected_action_pages.add_named(&inspector, Some("photo"));
-    selected_action_pages.add_named(&tool_pages, Some("tool"));
+    let tool_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tool_host.append(&tool_pages);
+    selected_action_pages.add_named(&tool_host, Some("tool"));
     let inspector_pages = gtk::Stack::new();
     inspector_pages.set_hhomogeneous(false);
     inspector_pages.set_vhomogeneous(false);
@@ -464,15 +533,15 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     status.set_hexpand(true);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status_row.append(&status);
-    let coordinates = gtk::Label::new(Some("Document x — y —"));
+    let coordinates = gtk::Label::new(None);
     coordinates.set_widget_name("canvas-coordinates");
-    coordinates.set_tooltip_text(Some(
-        "Document coordinates · local drafts do not alter image pixels",
-    ));
+    coordinates.add_css_class("numeric");
+    coordinates.set_visible(false);
     status_row.append(&coordinates);
+    status.add_css_class("numeric");
     let zoom = gtk::SpinButton::with_range(1., 6400., 1.);
     zoom.set_digits(0);
-    zoom.set_width_chars(5);
+    zoom.set_width_chars(4);
     zoom.set_tooltip_text(Some(
         "Zoom percentage · 100% maps source pixels to physical display pixels",
     ));
@@ -508,19 +577,27 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         canvas,
         canvas_overlay,
         draft_overlay: gtk::DrawingArea::new(),
-        comparison_grip: gtk::Button::new(),
-        before_chip: gtk::Label::new(Some("Before: Opening")),
-        after_chip: gtk::Label::new(Some("After: Current")),
+        comparison_grip,
+        before_chip,
+        after_chip,
         curve_host,
         instruments,
         placing_instruments: Cell::new(false),
         last_instrument: Cell::new(0),
         instrument_dock,
         viewer: Cell::new(false),
+        replacement_pending: Cell::new(false),
+        replacement_save: RefCell::new(None),
+        replacement_load: Cell::new(None),
+        replacement_source: RefCell::new(None),
         hud,
         hud_pinned: Cell::new([false, false]),
         hud_activity: Cell::new(Instant::now()),
         hud_hover: Cell::new(false),
+        fullscreen_exit,
+        fullscreen_focus: RefCell::new(None),
+        fullscreen_rail: Cell::new(false),
+        actual_tabs: RefCell::new(Default::default()),
         edit_image,
         window_title,
         local: RefCell::new(Default::default()),
@@ -534,8 +611,11 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         browser,
         comparison,
         welcome,
-        tab_bar,
-        tabs_row,
+        histogram: RefCell::new(instruments::HistogramState::default()),
+        properties_source: RefCell::new(None),
+        properties_info: RefCell::new(None),
+        image_curves,
+        image_guides,
         inspector,
         layers,
         inspector_pages,
@@ -561,9 +641,15 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         rail,
         header,
         header_slot,
-        header_hover: Cell::new(false),
         options,
+        options_slot,
+        image_actions,
+        edit_actions,
+        options_panel,
+        options_overflow,
+        options_popover,
         status,
+        status_row,
         notice,
         notice_bar,
         numeric_error: Cell::new(None),
@@ -582,6 +668,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         quit_pending: Cell::new(false),
         export_cancel: RefCell::new(None),
         export_result: RefCell::new(String::new()),
+        main_menu: gio::Menu::new(),
         close_prompt: Cell::new(false),
         panels_hidden: Cell::new(false),
         zoom_sync: Cell::new(false),
@@ -613,14 +700,37 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         selection_phase: Cell::new(false),
     });
     ui.install_actions();
+    let align = gio::SimpleAction::new("compare-align-centers", None);
+    align.set_enabled(false);
+    let weak = Rc::downgrade(&ui);
+    align.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            ui.comparison_align_centers();
+        }
+    });
+    ui.window.add_action(&align);
     ui.populate_chrome();
     ui.connect_input();
     ui.connect_instruments();
     ui.build_floating_controls();
     ui.connect_browser();
+    ui.refresh_recents();
+    let weak = Rc::downgrade(&ui);
+    pictures.connect_clicked(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.browse_pictures();
+        }
+    });
     ui.connect_comparison();
     ui.set_mode("editor");
     ui.set_viewer(true);
+    ui.refresh_theme();
+    let weak = Rc::downgrade(&ui);
+    adw::StyleManager::default().connect_high_contrast_notify(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.refresh_theme();
+        }
+    });
     let weak = Rc::downgrade(&ui);
     ui.paned.connect_position_notify(move |pane| {
         if let Some(ui) = weak.upgrade() {
@@ -638,6 +748,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     dismiss.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
             ui.notice_bar.set_visible(false);
+        }
+    });
+    let focus_weak = Rc::downgrade(&ui);
+    window.connect_fullscreened_notify(move |_| {
+        if let Some(ui) = focus_weak.upgrade() {
+            ui.sync_fullscreen_chrome();
         }
     });
     let focus_weak = Rc::downgrade(&ui);
@@ -736,80 +852,117 @@ impl Workspace {
             gtk::Button::with_label(a.label)
         };
         b.set_action_name(Some(&format!("win.{id}")));
-        b.set_tooltip_text(Some(&format!("{} · {}", a.label, a.shortcut)));
+        b.set_tooltip_text(Some(&self.action_hint(a)));
         self.buttons.borrow_mut().push((id.into(), b.clone()));
         b
+    }
+    fn action_hint(&self, action: &actions::Action) -> String {
+        let binding = if matches!(action.id, "undo" | "redo") {
+            self.binding_label(action).into()
+        } else {
+            std::borrow::Cow::Borrowed(action.shortcut)
+        };
+        if binding.is_empty() {
+            action.label.into()
+        } else {
+            format!("{} · {binding}", action.label)
+        }
     }
     fn populate_chrome(self: &Rc<Self>) {
         let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         modes.add_css_class("workspace-modes");
         modes.append(&self.button("browser", None));
         modes.append(&self.button("editor", None));
+        for item in instruments::widgets(modes.upcast_ref()) {
+            if item.is::<gtk::Button>() {
+                item.add_css_class("header-control");
+            }
+        }
         self.header.pack_start(&modes);
-        self.header
-            .pack_end(&self.button("undo", Some("edit-undo-symbolic")));
-        self.header
-            .pack_end(&self.button("redo", Some("edit-redo-symbolic")));
-        let action_section = |context: &str| {
+        self.refresh_main_menu();
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&self.main_menu)
+            .tooltip_text("Main menu")
+            .build();
+        menu.set_widget_name("main-menu");
+        self.header.pack_end(&menu);
+        self.populate_tool_chrome();
+    }
+
+    fn refresh_main_menu(&self) {
+        for (id, button) in self.buttons.borrow().iter() {
+            if matches!(id.as_str(), "undo" | "redo") {
+                self.update_action_hint(id, button);
+            }
+        }
+        let action_section = |ids: &str| {
             let section = gio::Menu::new();
-            for a in INVENTORY.iter().filter(|a| a.context == context) {
-                section.append(Some(a.label), Some(&format!("win.{}", a.id)));
+            for id in ids.split_whitespace() {
+                let action = actions::get(id);
+                let item = gio::MenuItem::new(Some(action.label), Some(&format!("win.{id}")));
+                if let Some(accel) = self.action_keys(action).first() {
+                    item.set_attribute_value("accel", Some(&accel.to_variant()));
+                }
+                section.append_item(&item);
             }
             section
         };
-        let menu = gio::Menu::new();
-        menu.append_section(Some("Document"), &action_section("Document"));
+        let menu = &self.main_menu;
+        menu.remove_all();
+        menu.append_section(None, &action_section("new open open-folder"));
+        menu.append_section(None, &action_section("save save-as export close"));
         let navigation = gio::Menu::new();
         for (label, groups) in [
-            ("Browser", &["Browser"][..]),
-            ("View", &["View", "Canvas", "Compare", "Comparison"]),
-            ("Edit", &["Tools", "Selection", "Adjustments", "History"]),
-            ("Workspace", &["Workspace", "Background work", "Workflow"]),
+            ("Browser", &[("Navigate", "browser editor location folder-up folder-refresh browser-nav browser-metadata"), ("Photographs", "open-selected compare-selected comparison filmstrip previous-image next-image")][..]),
+            ("View", &[("Canvas", "viewer edit-image fit actual toggle-actual zoom-in zoom-out zoom-200 zoom-300 zoom-400 pan pan-left pan-right pan-up pan-down"), ("Compare", "before wipe hold-before compare-pane-1 compare-pane-2 compare-pane-3 compare-pane-4"), ("Display", "guides histogram properties curve-visibility hud-pin reset-layout fullscreen")]),
+            ("Edit", &[("Tools", "undo redo navigate photography curves crop rotate resize transform masks marquee freehand contiguous brush eraser gradient clone heal sampler text"), ("Selection", "select-all deselect selection-invert selection-apply selection-cancel selection-copy"), ("Layers and adjustments", "rename duplicate delete-layer layer-up layer-down add-adjustment reset-adjustment remove-adjustment duplicate-adjustment adjustment-up adjustment-down")]),
+            ("Workspace", &[("Navigation", "search inspector panels focus-next focus-prev"), ("Workflow", "retry cancel-work history presets batch recovery")]),
         ] {
             let submenu = gio::Menu::new();
-            for &group in groups {
-                let actions = action_section(group);
-                if label == group {
-                    submenu.append_section(None, &actions);
-                } else {
-                    submenu.append_submenu(Some(group), &actions);
+            for &(heading, ids) in groups {
+                let section = action_section(ids);
+                if label == "View" && heading == "Compare" {
+                    let align = gio::MenuItem::new(Some("Align centers"), Some("win.compare-align-centers"));
+                    align.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+                    section.append_item(&align);
                 }
+                submenu.append_section(Some(heading), &section);
             }
             navigation.append_submenu(Some(label), &submenu);
         }
         menu.append_section(None, &navigation);
-        let menu = gtk::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .menu_model(&menu)
-            .tooltip_text("Main menu")
-            .build();
-        self.header.pack_end(&menu);
-        self.header
-            .pack_end(&self.button("search", Some("system-search-symbolic")));
-        self.comparison_controls();
-        let instruments_menu = gio::Menu::new();
-        for id in [
-            "histogram",
-            "properties",
-            "guides",
-            "curve-visibility",
-            "hud-pin",
-            "reset-layout",
-        ] {
-            instruments_menu.append(Some(actions::get(id).label), Some(&format!("win.{id}")));
-        }
-        self.options.append(
-            &gtk::MenuButton::builder()
-                .label("Instruments")
-                .menu_model(&instruments_menu)
-                .build(),
+        menu.append_section(
+            None,
+            &action_section("preferences shortcuts help about quit"),
         );
-        self.options
-            .append(&self.button("inspector", Some("sidebar-show-symbolic")));
-        let view_image = self.button("viewer", None);
-        view_image.set_widget_name("view-image");
-        self.options.prepend(&view_image);
-        let tool_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    }
+
+    fn populate_tool_chrome(self: &Rc<Self>) {
+        let search = self.button("search", Some("system-search-symbolic"));
+        search.add_css_class("header-control");
+        self.header.pack_end(&search);
+        let close_inspector = gtk::Button::from_icon_name("sidebar-hide-symbolic");
+        close_inspector.set_widget_name("close-inspector-overlay");
+        close_inspector.add_css_class("header-control");
+        close_inspector.set_tooltip_text(Some("Close inspector"));
+        close_inspector.update_property(&[gtk::accessible::Property::Label("Close inspector")]);
+        close_inspector.set_action_name(Some("win.inspector"));
+        close_inspector.set_visible(false);
+        self.header.pack_end(&close_inspector);
+        let close = close_inspector.downgrade();
+        self.split.connect_show_sidebar_notify(move |split| {
+            if let Some(close) = close.upgrade() {
+                close.set_visible(split.is_collapsed() && split.shows_sidebar());
+            }
+        });
+        self.comparison_controls();
+        self.populate_image_action_bar();
+        let tool_list = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        tool_list.set_margin_start(8);
+        tool_list.set_margin_end(8);
+        let mut group = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        tool_list.append(&group);
         for &(id, _, icon) in tools::TOOLS
             .iter()
             .filter(|(id, _, _)| tools::RAIL.contains(id))
@@ -818,25 +971,25 @@ impl Workspace {
             button.set_widget_name(id);
             button.add_css_class("flat");
             let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            contents.append(&gtk::Image::from_icon_name(icon));
+            let image = gtk::Image::from_icon_name(icon);
+            image.set_pixel_size(16);
+            contents.append(&image);
             let labels = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             labels.set_hexpand(true);
             let name = gtk::Label::new(Some(tools::rail_label(id)));
             name.set_xalign(0.);
-            name.set_wrap(true);
-            name.set_wrap_mode(gtk::pango::WrapMode::Word);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name.set_width_chars(1);
             name.set_hexpand(true);
             labels.append(&name);
-            let hint = gtk::Label::new(Some(actions::get(id).shortcut));
-            hint.add_css_class("muted");
-            labels.append(&hint);
+            button.update_property(&[gtk::accessible::Property::Label(actions::get(id).label)]);
             contents.append(&labels);
             button.set_child(Some(&contents));
             if ["marquee", "brush"].contains(&id) {
-                tool_list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                group = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                tool_list.append(&group);
             }
-            tool_list.append(&button);
+            group.append(&button);
         }
         self.update_tool_presentation();
         let tool_scroll = gtk::ScrolledWindow::builder()
@@ -930,7 +1083,7 @@ impl Workspace {
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, _| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.dispatch(id);
+                    ui.dispatch_with_zoom_policy(id);
                 }
             });
             self.window.add_action(&action);
@@ -1024,10 +1177,10 @@ impl Workspace {
     }
     fn refresh(self: &Rc<Self>, rebuild: bool) {
         self.hydrate_text();
-        self.update_tabs();
         self.sync_canvas();
         self.reveal_open_photo();
         self.update_status();
+        self.refresh_histogram();
         self.sync_selection_display();
         self.update_actions();
         if rebuild {
@@ -1046,67 +1199,8 @@ impl Workspace {
             }
         }
         self.update_local_overlay();
+        self.update_pointer_coordinates();
         self.resume_prepared_action();
-    }
-    fn update_tabs(self: &Rc<Self>) {
-        clear_box(&self.tab_bar);
-        let tabs = self.tabs.borrow();
-        if tabs.items.is_empty() {
-            let l = gtk::Label::new(Some("No open documents"));
-            l.add_css_class("muted");
-            self.tab_bar.append(&l);
-        }
-        for tab in &tabs.items {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            row.add_css_class("document-tab");
-            if tabs.active == Some(tab.id) {
-                row.add_css_class("active");
-            }
-            let title = format!(
-                "{}{}{}{}",
-                tab.title,
-                if tab.dirty() { " •" } else { "" },
-                if tab.opening {
-                    " · Opening…"
-                } else if tab.saving {
-                    " · Saving…"
-                } else {
-                    ""
-                },
-                if self.browser.outside(&tab.source) {
-                    " · Outside filter"
-                } else {
-                    ""
-                }
-            );
-            let select = gtk::Button::with_label(&title);
-            select.add_css_class("flat");
-            select.set_tooltip_text(Some(
-                &tab.source
-                    .as_ref()
-                    .map_or_else(|| title.clone(), |p| p.display().to_string()),
-            ));
-            let close = gtk::Button::from_icon_name("window-close-symbolic");
-            close.add_css_class("flat");
-            close.set_tooltip_text(Some("Close document · Ctrl+W"));
-            close.set_sensitive(!tab.saving);
-            let id = tab.id;
-            let weak = Rc::downgrade(self);
-            select.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.switch_document(id);
-                }
-            });
-            let weak = Rc::downgrade(self);
-            close.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.request_close(id);
-                }
-            });
-            row.append(&select);
-            row.append(&close);
-            self.tab_bar.append(&row);
-        }
     }
     fn sync_canvas(&self) {
         self.sync_selection_display();
@@ -1147,11 +1241,18 @@ impl Workspace {
                 self.canvas.set_fit_fallback(fit.cloned());
                 self.canvas.install_editor(
                     tab.current_stamp,
-                    if show_fit { fit.cloned() } else { tab.current.clone() },
+                    if show_fit {
+                        fit.cloned()
+                    } else {
+                        tab.current.clone()
+                    },
                     tab.before.clone(),
                     d,
                     tab.view(),
-                    [if show_fit { None } else { tab.current_region }, tab.before_region],
+                    [
+                        if show_fit { None } else { tab.current_region },
+                        tab.before_region,
+                    ],
                 );
                 self.canvas.set_comparison(
                     if self.holding_before.get() {
@@ -1194,8 +1295,10 @@ impl Workspace {
             });
             self.welcome.set_description(Some(if tab.opening{"Decode and metadata run in the background. You can open another document while this one loads."}else{tab.error.as_deref().unwrap_or("Retry Open or choose another local file.")}));
         } else {
-            self.welcome.set_title("Your photograph, your darkroom");
-            self.welcome.set_description(Some("Open an image, browse a folder, or create a float document.\nJPEG, PNG, TIFF, OpenEXR, RAW, HEIF and native projects use the existing importer."));
+            self.canvas.clear_editor();
+            self.welcome.set_title("Open a photo…");
+            self.welcome
+                .set_description(Some("Choose a photo or browse a folder."));
         }
         self.stack.set_visible_child_name("welcome");
         self.wipe.set_visible(false);
@@ -1212,12 +1315,20 @@ impl Workspace {
     }
 
     fn begin_photo_open(&self, id: TabId) {
-        let started = self.opening_photo.get().map_or_else(Instant::now, |(_, start)| start);
+        let started = self
+            .opening_photo
+            .get()
+            .map_or_else(Instant::now, |(_, start)| start);
         self.opening_photo.set(Some((id, started)));
     }
 
     fn reveal_open_photo(self: &Rc<Self>) {
-        let Some((id, _)) = self.opening_photo.get() else { return };
+        if self.replacement_load.get().is_some() {
+            return;
+        }
+        let Some((id, _)) = self.opening_photo.get() else {
+            return;
+        };
         let path = {
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.active().filter(|tab| tab.id == id) else {
@@ -1239,18 +1350,22 @@ impl Workspace {
     }
 
     fn update_open_progress(&self, opening: bool) {
-        let show = opening && self.opening_photo.get().is_some_and(|(_, started)| {
-            started.elapsed() >= Duration::from_millis(240)
-        });
+        let show = opening
+            && self
+                .opening_photo
+                .get()
+                .is_some_and(|(_, started)| started.elapsed() >= Duration::from_millis(240));
         if !show {
             self.open_progress.set_visible(false);
             self.open_progress_pulse.set(None);
             return;
         }
         let animations = self.open_progress.settings().is_gtk_enable_animations();
-        if self.open_progress_pulse.get().is_none_or(|last| {
-            animations && last.elapsed() >= Duration::from_millis(90)
-        }) {
+        if self
+            .open_progress_pulse
+            .get()
+            .is_none_or(|last| animations && last.elapsed() >= Duration::from_millis(90))
+        {
             self.open_progress.pulse();
             self.open_progress_pulse.set(Some(Instant::now()));
         }
@@ -1259,34 +1374,51 @@ impl Workspace {
 
     fn update_status(&self) {
         self.status.set_widget_name("document-status");
-        self.status.set_tooltip_text(
-            self.tabs
-                .borrow()
-                .active()
-                .and_then(|t| t.session.as_ref())
-                .map(|s| {
-                    let snap = s.document.snapshot();
-                    format!(
-                        "Committed revision {:?} · state {:?} · native baseline {}",
-                        snap.revision,
-                        snap.state_id,
-                        if s.saves.needs_save(&s.document).unwrap_or(true) {
-                            "unsaved"
-                        } else {
-                            "saved"
-                        }
-                    )
-                })
-                .as_deref(),
-        );
+        self.update_pointer_coordinates();
+        self.status.set_tooltip_text(None);
         let tabs = self.tabs.borrow();
-        let opening = tabs.active().is_some_and(|tab| self.photo_is_opening(tab));
+        let page = self.pages.visible_child_name();
+        let on_photo = page.as_deref() == Some("editor");
+        let editing = on_photo && !self.viewer.get();
+        let comparing = page.as_deref() == Some("compare");
+        self.comparison
+            .topbar
+            .set_visible(comparing && !self.comparison.fullscreen.get());
+        if let Some(align) = self
+            .window
+            .lookup_action("compare-align-centers")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            align.set_enabled(comparing);
+        }
+        let show_image_actions = on_photo
+            && !self.window.is_fullscreen()
+            && self.stack.visible_child_name().as_deref() == Some("canvas");
+        if !editing || !show_image_actions {
+            self.options_overflow.popdown();
+        }
+        if !show_image_actions {
+            self.image_guides.popdown();
+        }
+        self.options_slot.set_visible(show_image_actions);
+        self.image_curves.set_visible(editing);
+        self.edit_actions.set_visible(editing);
+        self.update_options_placement();
+        self.edit_image
+            .set_visible(on_photo && tabs.active().is_some_and(|tab| tab.dimensions().is_some()));
+        if let Some(tab) = tabs.active() {
+            self.window_title.set_title(&tab.title);
+        } else {
+            self.window_title.set_title("Visualysium");
+        }
+        let opening = self.opening_photo.get().is_some() && self.replacement_load.get().is_some()
+            || tabs.active().is_some_and(|tab| self.photo_is_opening(tab));
         self.update_open_progress(opening);
-        if self.pages.visible_child_name().as_deref() == Some("browser") {
+        if page.as_deref() == Some("browser") {
             self.status.set_text(&self.browser.status());
             return;
         }
-        if self.pages.visible_child_name().as_deref() == Some("compare") {
+        if page.as_deref() == Some("compare") {
             self.status.set_text(&self.comparison_status());
             return;
         }
@@ -1296,23 +1428,16 @@ impl Workspace {
             } else if t.viewing.as_ref().is_some_and(|v| v.preparing.is_some()) {
                 "Preparing photograph…"
             } else if t.saving {
-                "Saving native project…"
+                "Saving your project…"
             } else if t.error.is_some() {
                 "Error · see notification"
-            } else if t.pending_since.is_some() {
-                if t.pending_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(150))
-                {
-                    "Preview updating…"
-                } else {
-                    "Current preview"
-                }
-            } else if t.readonly.is_some() {
-                "Read-only convenience preview"
-            } else if t.current.is_some() {
-                "Current preview"
+            } else if t
+                .pending_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(150))
+            {
+                "Preview updating…"
             } else {
-                "Opening"
+                ""
             };
             if let Some(d) = t.dimensions() {
                 let size = [
@@ -1322,38 +1447,43 @@ impl Workspace {
                 let percent = t.view().factor(d, size, self.canvas.scale_factor())
                     * f64::from(self.canvas.scale_factor())
                     * 100.;
-                if editable_focus(&self.window).is_none_or(|w| {
-                    w != self.zoom.clone().upcast::<gtk::Widget>() && !w.is_ancestor(&self.zoom)
-                }) {
+                if !self.zoom_has_draft() {
                     self.zoom_sync.set(true);
                     self.zoom.set_value(percent);
                     self.zoom_sync.set(false);
                 }
-                format!(
-                    "{} × {} · {} · {}",
-                    d[0],
-                    d[1],
-                    state,
-                    if t.readonly.is_some() {
-                        "Read only"
-                    } else if t.dirty() {
-                        "Unsaved"
-                    } else if t.session.as_ref().is_some_and(|s| s.path().is_none()) {
-                        "Unedited"
-                    } else {
-                        "Saved"
-                    }
-                )
+                let saved_state = if t.readonly.is_some() {
+                    "Read only"
+                } else if t.dirty() {
+                    "Unsaved"
+                } else if t.session.as_ref().is_none_or(|s| s.path().is_none()) {
+                    "Unedited"
+                } else {
+                    "Saved"
+                };
+                self.status.set_tooltip_text(Some(match saved_state {
+                    "Saved" => "Project saved",
+                    "Unsaved" => "Unsaved changes",
+                    "Read only" => "Read only",
+                    _ => "Unedited",
+                }));
+                let mut text = format!("{} × {}", d[0], d[1]);
+                if !state.is_empty() {
+                    text.push_str(" · ");
+                    text.push_str(state);
+                }
+                format!("{text} · {saved_state}")
             } else {
-                state.into()
+                if state.is_empty() {
+                    "Opening photograph…".into()
+                } else {
+                    state.into()
+                }
             }
         } else {
-            "Open a photograph to begin · CPU rendering · f32 linear Rec.2020".into()
+            "Open a photograph to begin".into()
         };
         self.status.set_text(&text);
-        if let Some(tab) = tabs.active() {
-            self.window_title.set_title(&tab.title);
-        }
         self.zoom
             .set_sensitive(tabs.active().is_some_and(|t| t.dimensions().is_some()));
     }
@@ -1386,16 +1516,10 @@ impl Workspace {
         for (id, a) in self.actions.borrow().iter() {
             a.set_enabled(self.reason(id).is_none());
         }
-        for (id, b) in self.buttons.borrow().iter() {
-            let a = actions::get(id);
-            let tip = if let Some(reason) = self.reason(id) {
-                format!("{} — {reason}", a.label)
-            } else if a.shortcut.is_empty() {
-                a.label.into()
-            } else {
-                format!("{} · {}", a.label, a.shortcut)
-            };
-            b.set_tooltip_text(Some(&tip));
+        self.image_guides
+            .set_sensitive(self.reason("guides").is_none());
+        for (id, button) in self.buttons.borrow().iter() {
+            self.update_action_hint(id, button);
         }
         let draft = self
             .tabs
@@ -1406,6 +1530,15 @@ impl Workspace {
         for (opacity, controls) in self.draft_controls.borrow().iter() {
             controls.set_visible(draft && *opacity == self.draft_opacity.get());
         }
+    }
+    fn update_action_hint(&self, id: &str, button: &gtk::Button) {
+        let action = actions::get(id);
+        let tip = if let Some(reason) = self.reason(id) {
+            format!("{} — {reason}", action.label)
+        } else {
+            self.action_hint(action)
+        };
+        button.set_tooltip_text(Some(&tip));
     }
     fn change_view(
         self: &Rc<Self>,
@@ -1424,8 +1557,12 @@ impl Workspace {
             let Some(d) = t.dimensions() else {
                 return;
             };
+            let before = (t.view().fit, t.view().zoom);
             change(t.view_mut(), d, size, scale);
             t.view_mut().reconcile(d, size, scale);
+            if before != (t.view().fit, t.view().zoom) {
+                self.actual_tabs.borrow_mut().remove(&t.id);
+            }
             t.session.is_some()
         };
         if editable {
@@ -1437,9 +1574,103 @@ impl Workspace {
         self.update_status();
     }
     fn zoom_to(self: &Rc<Self>, zoom: f64) {
+        if let Some(id) = self.tabs.borrow().active {
+            self.actual_tabs.borrow_mut().remove(&id);
+        }
         self.change_view(|v, d, size, scale| {
             v.zoom_at(zoom, [size[0] / 2., size[1] / 2.], d, size, scale)
         });
+    }
+    fn dispatch_with_zoom_policy(self: &Rc<Self>, id: &str) {
+        let actual = self.pages.visible_child_name().as_deref() == Some("editor")
+            && (id == "actual"
+                || (id == "toggle-actual"
+                    && self
+                        .tabs
+                        .borrow()
+                        .active()
+                        .is_some_and(|tab| tab.view().fit)));
+        self.dispatch(id);
+        if actual {
+            if let Some(id) = self.tabs.borrow().active {
+                self.actual_tabs.borrow_mut().insert(id);
+            }
+        }
+        self.sync_zoom_presets();
+    }
+
+    fn zoom_has_draft(&self) -> bool {
+        editable_focus(&self.window)
+            .is_some_and(|focus| focus == self.zoom || focus.is_ancestor(&self.zoom))
+            && self.zoom.text() != format!("{:.0}", self.zoom.value())
+    }
+    fn update_image_toggle(&self) {
+        let (action, icon, label) = if self.viewer.get() {
+            ("win.edit-image", "document-edit-symbolic", "Edit Image")
+        } else {
+            ("win.viewer", "image-x-generic-symbolic", "View Image")
+        };
+        let compact = (1..760).contains(&self.window.width());
+        self.edit_image
+            .set_width_request(if compact { 32 } else { 132 });
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        content.set_halign(gtk::Align::Center);
+        content.append(&gtk::Image::from_icon_name(icon));
+        if !compact {
+            content.append(&gtk::Label::new(Some(label)));
+        }
+        self.edit_image.set_child(Some(&content));
+        self.edit_image.set_action_name(Some(action));
+        self.edit_image.set_tooltip_text(Some(label));
+        self.edit_image
+            .update_property(&[gtk::accessible::Property::Label(label)]);
+    }
+
+    fn update_options_placement(&self) {
+        if !self.edit_actions.is_visible() || !self.options_slot.is_visible() {
+            return;
+        }
+        let natural = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).1;
+        let in_popover = self.options_popover.child().is_some();
+        let inline_width = natural(self.image_actions.upcast_ref())
+            + if in_popover {
+                natural(self.options_panel.upcast_ref())
+                    - natural(self.options_overflow.upcast_ref())
+            } else {
+                0
+            };
+        let compact = self.window.width() < 1100 || inline_width + 16 > self.options_slot.width();
+        if compact == in_popover {
+            return;
+        }
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|focus| {
+            focus.is_ancestor(&self.options_panel) || focus.is_ancestor(&self.options_overflow)
+        });
+        if compact {
+            self.edit_actions.remove(&self.options_panel);
+            self.options_popover.set_child(Some(&self.options_panel));
+            self.options_overflow.set_visible(true);
+            if focus.is_some() {
+                self.options_overflow.grab_focus();
+            }
+        } else {
+            self.options_overflow.popdown();
+            self.options_popover.set_child(gtk::Widget::NONE);
+            self.edit_actions.insert_child_after(
+                &self.options_panel,
+                self.edit_actions.first_child().as_ref(),
+            );
+            self.options_overflow.set_visible(false);
+            if let Some(focus) = focus {
+                if (!focus.is_mapped() || !focus.grab_focus())
+                    && !self
+                        .options_panel
+                        .child_focus(gtk::DirectionType::TabForward)
+                {
+                    self.canvas.grab_focus();
+                }
+            }
+        }
     }
     fn hold_before(&self, held: bool) {
         self.holding_before.set(held);
@@ -1461,6 +1692,8 @@ impl Workspace {
             return;
         }
         if size_changed {
+            self.update_image_toggle();
+            self.update_options_placement();
             self.browser_responsive();
             self.dock_width.set(if size.0 >= 1600 { 328 } else { 304 });
         }
@@ -1493,7 +1726,11 @@ impl Workspace {
         }
         self.sync_canvas();
         if canvas_changed {
-            let editable = self.tabs.borrow().active().is_some_and(|t| t.session.is_some());
+            let editable = self
+                .tabs
+                .borrow()
+                .active()
+                .is_some_and(|t| t.session.is_some());
             if editable {
                 if let Some(t) = self.tabs.borrow_mut().active_mut() {
                     t.view_mut().epoch += 1;
@@ -1513,8 +1750,12 @@ impl Workspace {
     }
     fn show_inspector(&self, shown: bool) {
         if self.split.is_collapsed() {
+            let was_shown = self.split.shows_sidebar();
             self.inspector_scroll.set_visible(true);
             self.split.set_show_sidebar(shown);
+            if was_shown && !shown {
+                self.canvas.grab_focus();
+            }
         } else {
             self.inspector_scroll.set_visible(shown);
             if shown {
@@ -1545,13 +1786,13 @@ impl Workspace {
                 regions.push(self.comparison.percent.clone().upcast());
                 regions
             } else {
-                vec![
-                    self.header.clone().upcast(),
-                    self.tab_bar.clone().upcast(),
+                let mut regions = vec![self.header.clone().upcast()];
+                regions.extend([
                     self.canvas.clone().upcast(),
                     self.inspector_scroll.clone().upcast(),
                     self.zoom.clone().upcast(),
-                ]
+                ]);
+                regions
             };
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
         let at = regions

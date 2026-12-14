@@ -46,6 +46,14 @@ impl RgbaLayout {
 /// The owned buffer remains pinned until the callback completes and its view is dropped.
 /// A mutable executor serializes this single staging slot (below the three-slot ceiling).
 pub fn mapped_bytes(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+    with_mapped_bytes(device, buffer, <[u8]>::to_vec)
+}
+
+pub(crate) fn with_mapped_bytes<T>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Result<T, String> {
     let (send, recv) = std::sync::mpsc::sync_channel(1);
     buffer
         .slice(..)
@@ -56,7 +64,7 @@ pub fn mapped_bytes(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<
     recv.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().to_vec();
+    let bytes = read(&buffer.slice(..).get_mapped_range());
     buffer.unmap();
     Ok(bytes)
 }

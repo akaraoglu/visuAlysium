@@ -59,10 +59,16 @@ fn labels(window: &adw::ApplicationWindow) -> Vec<String> {
         .collect()
 }
 fn tabs(window: &adw::ApplicationWindow) -> usize {
-    descendants(window.upcast_ref())
-        .iter()
-        .filter(|w| w.has_css_class("document-tab"))
-        .count()
+    assert!(!descendants(window.upcast_ref()).iter().any(|widget| {
+        widget.has_css_class("document-tab") || widget.has_css_class("document-tabs")
+    }));
+    usize::from(
+        named(window, "editor-canvas")
+            .downcast::<Canvas>()
+            .unwrap()
+            .texture()
+            .is_some(),
+    )
 }
 fn texture_content(texture: &gdk::Texture) -> (i32, i32, Vec<u8>) {
     let width = texture.width();
@@ -81,7 +87,9 @@ fn texture_content(texture: &gdk::Texture) -> (i32, i32, Vec<u8>) {
 fn native_individual_image_loading_probe() {
     use std::{cell::Cell, rc::Rc};
     use visualysium_core::CancelToken;
-    use visualysium_desktop::worker::{take_loading_publications, Completion, Job, Opened, Task, Worker};
+    use visualysium_desktop::worker::{
+        take_loading_publications, Completion, Job, Opened, Task, Worker,
+    };
     assert_eq!(
         std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
         Ok("1")
@@ -108,14 +116,19 @@ fn native_individual_image_loading_probe() {
     );
     let mut references = Vec::new();
     let mut oracle = Worker::new();
-    let edge = (editor.width().max(editor.height()) * editor.scale_factor()).clamp(1440, 2560) as u32;
+    let edge =
+        (editor.width().max(editor.height()) * editor.scale_factor()).clamp(1440, 2560) as u32;
     for name in ["photo.jpg", "photo.png", "photo.tiff"] {
         oracle
             .enqueue(Job {
                 tab: 100,
                 ticket: 0,
                 cancel: CancelToken::default(),
-                task: Task::ViewOpen { path: Path::new(&folder).join(name), edge, use_warm_fit: false },
+                task: Task::ViewOpen {
+                    path: Path::new(&folder).join(name),
+                    edge,
+                    use_warm_fit: false,
+                },
             })
             .unwrap();
         let mut opened = None;
@@ -213,13 +226,23 @@ fn native_individual_image_loading_probe() {
             callback.remove();
             assert_eq!(editor.texture(), Some(texture));
             assert_eq!(editor.published_stamp(), stamp);
-            assert!(take_loading_publications().is_empty(), "viewing prepares no editing document");
+            assert!(
+                take_loading_publications().is_empty(),
+                "viewing prepares no editing document"
+            );
             assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
-            println!("native_loading rep={repetition} name={name} ready_us={} settled_us={} heartbeat_ticks={} max_gap_us={} viewer_stamp={stamp} rss={:?}",
-                ready.as_micros(), started.elapsed().as_micros(), ticks.get(), max_gap.get().as_micros(),
-                std::fs::read_to_string("/proc/self/status").unwrap().lines()
+            println!(
+                "native_loading rep={repetition} name={name} ready_us={} settled_us={} heartbeat_ticks={} max_gap_us={} viewer_stamp={stamp} rss={:?}",
+                ready.as_micros(),
+                started.elapsed().as_micros(),
+                ticks.get(),
+                max_gap.get().as_micros(),
+                std::fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
                     .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:"))
-                    .collect::<Vec<_>>());
+                    .collect::<Vec<_>>()
+            );
             activate(&window, "close");
             until("untouched image closes without prompt", || {
                 tabs(&window) == 0
@@ -232,16 +255,242 @@ fn native_individual_image_loading_probe() {
 }
 fn key(window: &adw::ApplicationWindow, key: gdk::Key, modifiers: gdk::ModifierType) {
     let controllers = window.observe_controllers();
-    let controller = (0..controllers.n_items())
-        .find_map(|i| {
+    let handled = (0..controllers.n_items())
+        .filter_map(|i| {
             controllers
                 .item(i)
                 .and_downcast::<gtk::EventControllerKey>()
         })
-        .unwrap();
-    let handled: bool = controller.emit_by_name("key-pressed", &[&key, &0u32, &modifiers]);
+        .any(|controller| {
+            controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &modifiers])
+        });
     assert!(handled, "comparison key {key:?} handled");
 }
+
+#[test]
+#[ignore = "run separately on the owned private GTK display"]
+fn native_escape_cancels_pending_location_and_restores_filter() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1")
+    );
+    adw::init().unwrap();
+    let folder = std::env::temp_dir().join(format!("vlys-t105-filter-{}", std::process::id()));
+    let target = folder.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(folder.join("keep.txt"), "kept").unwrap();
+    std::fs::write(folder.join("hide.txt"), "hidden").unwrap();
+    std::fs::write(target.join("target.txt"), "not published").unwrap();
+
+    let app = visualysium_desktop::application();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    app.open(&[gio::File::for_path(&folder)], "");
+    let window = app.windows()[0]
+        .clone()
+        .downcast::<adw::ApplicationWindow>()
+        .unwrap();
+    let grid = named(&window, "browser-grid")
+        .downcast::<gtk::GridView>()
+        .unwrap();
+    let search = named(&window, "browser-search")
+        .downcast::<gtk::SearchEntry>()
+        .unwrap();
+    let location = named(&window, "browser-location")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    until("confirmed source folder", || {
+        grid.is_mapped()
+            && location.text().as_str() == folder.to_str().unwrap()
+            && grid.model().is_some_and(|model| model.n_items() == 3)
+    });
+    search.set_text("keep");
+    until("confirmed filename filter", || {
+        grid.model().unwrap().n_items() == 1
+    });
+    let selection = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let filtered = selection.model().unwrap();
+
+    key(&window, gdk::Key::l, gdk::ModifierType::CONTROL_MASK);
+    assert!(location.is_mapped());
+    location.set_text(target.to_str().unwrap());
+    location.emit_by_name::<()>("activate", &[]);
+    assert!(location.is_mapped());
+    let controllers = location.observe_controllers();
+    let handled = (0..controllers.n_items())
+        .filter_map(|index| {
+            controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()
+        })
+        .any(|controller| {
+            controller.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::Escape, &0u32, &gdk::ModifierType::empty()],
+            )
+        });
+    assert!(handled);
+    assert_eq!(search.text(), "keep");
+    assert_eq!(location.text().as_str(), folder.to_str().unwrap());
+    assert_eq!(selection.model(), Some(filtered));
+    assert_eq!(selection.n_items(), 1);
+    until("restored folder view", || !location.is_mapped());
+    assert_eq!(search.text(), "keep");
+    assert_eq!(selection.n_items(), 1);
+    window.close();
+    app.quit();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn native_window_id(window: &adw::ApplicationWindow) -> String {
+    let search = std::process::Command::new("xdotool")
+        .args([
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &std::process::id().to_string(),
+        ])
+        .output()
+        .expect("native window lookup");
+    let title = window.title().expect("native window title");
+    String::from_utf8(search.stdout)
+        .unwrap()
+        .lines()
+        .find(|id| {
+            let name = std::process::Command::new("xdotool")
+                .args(["getwindowname", id])
+                .output()
+                .unwrap();
+            name.status.success()
+                && String::from_utf8_lossy(&name.stdout).trim_end() == title.as_str()
+        })
+        .expect("owned native main window")
+        .to_string()
+}
+
+fn xdotool(args: &[&str]) {
+    let status = std::process::Command::new("xdotool")
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "xdotool {args:?}");
+}
+
+fn move_pointer(window: &adw::ApplicationWindow, id: &str, widget: &impl IsA<gtk::Widget>) {
+    let center = gtk::graphene::Point::new(widget.width() as f32 / 2., widget.height() as f32 / 2.);
+    let native = widget.native().expect("native pointer surface");
+    let point = widget
+        .compute_point(native.dynamic_cast_ref::<gtk::Widget>().unwrap(), &center)
+        .expect("native pointer target");
+    let (left, top) = native.surface_transform();
+    let (horizontal, vertical) = if let Some(popup) = native.surface().and_downcast::<gdk::Popup>()
+    {
+        assert_eq!(popup.parent(), window.surface());
+        (
+            f64::from(point.x()) - left + f64::from(popup.position_x()),
+            f64::from(point.y()) - top + f64::from(popup.position_y()),
+        )
+    } else {
+        (f64::from(point.x()) + left, f64::from(point.y()) + top)
+    };
+    let scale = f64::from(window.scale_factor());
+    let horizontal = (horizontal * scale) as i32;
+    let vertical = (vertical * scale) as i32;
+    xdotool(&[
+        "mousemove",
+        "--window",
+        id,
+        &horizontal.to_string(),
+        &vertical.to_string(),
+    ]);
+}
+fn check_opacity_wheel(
+    window: &adw::ApplicationWindow,
+    native: &str,
+    direction: &gtk::ToggleButton,
+    opacity: &gtk::Scale,
+) {
+    use std::{cell::Cell, cell::RefCell, process::Command, rc::Rc};
+
+    let prior_focus = gtk::prelude::GtkWindowExt::focus(window);
+    direction.set_active(true);
+    assert!(opacity.is_sensitive());
+    opacity.set_value(50.);
+    assert!(opacity.grab_focus());
+    let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    opacity.add_controller(motion.clone());
+
+    let trace_scroll = |widget: &gtk::Widget, phase| {
+        let observed = Rc::new(Cell::new((0, 0., 0.)));
+        let probe = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        probe.set_propagation_phase(phase);
+        let seen = observed.clone();
+        probe.connect_scroll(move |_, dx, dy| {
+            seen.set((seen.get().0 + 1, dx, dy));
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(probe.clone());
+        (probe, observed)
+    };
+    let parent = opacity.parent().unwrap();
+    let (win_probe, win_scroll) = trace_scroll(window.upcast_ref(), gtk::PropagationPhase::Capture);
+    let (parent_probe, parent_scroll) = trace_scroll(&parent, gtk::PropagationPhase::Bubble);
+
+    let surface = window.surface().unwrap();
+    let surface_events = Rc::new(RefCell::new(Vec::new()));
+    let seen = surface_events.clone();
+    let handler = surface.connect_event(move |_, event| {
+        let mut events = seen.borrow_mut();
+        if events.len() < 32 {
+            events.push(event.event_type());
+        }
+        false
+    });
+    let diagnostic = || {
+        let xdotool_output = |args: &[&str]| match Command::new("xdotool").args(args).output() {
+            Ok(output) => format!(
+                "{}: {}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => error.to_string(),
+        };
+        format!(
+            "getmouselocation={}, getwindowgeometry={}, surface_events={:?}, win_scroll={:?}, parent_scroll={:?}, opacity={}",
+            xdotool_output(&["getmouselocation"]),
+            xdotool_output(&["getwindowgeometry", native]),
+            surface_events.borrow(),
+            win_scroll.get(),
+            parent_scroll.get(),
+            opacity.value()
+        )
+    };
+    move_pointer(window, native, opacity);
+    until_with_diagnostics(
+        "GTK sees the pointer over opacity",
+        || motion.contains_pointer(),
+        diagnostic,
+    );
+    xdotool(&["click", "5"]);
+    until_with_diagnostics(
+        "native vertical wheel bubbles past opacity without editing it",
+        || parent_scroll.get().2 != 0. && opacity.value() == 50.,
+        diagnostic,
+    );
+
+    surface.disconnect(handler);
+    window.remove_controller(&win_probe);
+    parent.remove_controller(&parent_probe);
+    opacity.remove_controller(&motion);
+    opacity.set_value(100.);
+    direction.set_active(false);
+    if let Some(focus) = prior_focus {
+        focus.grab_focus();
+    }
+}
+
 fn click(root: &impl IsA<gtk::Widget>, name: &str) {
     descendants(root.as_ref())
         .into_iter()
@@ -440,6 +689,15 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("nonrecursive folder list", || {
         grid.is_mapped() && grid.model().is_some_and(|m| m.n_items() == 5)
     });
+    until("only the broken photograph shows a warning", || {
+        let warnings: Vec<_> = descendants(grid.upcast_ref())
+            .into_iter()
+            .filter(|widget| {
+                widget.widget_name() == "browser-thumbnail-warning" && widget.is_mapped()
+            })
+            .collect();
+        warnings.len() == 1 && warnings[0].tooltip_text().is_some()
+    });
     let pane = named(&window, "browser-tree-preview")
         .downcast::<gtk::Paned>()
         .unwrap();
@@ -476,9 +734,20 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                     })
             },
             || {
-                format!("requested content={width}x{height}, surface target={surface_size:?}; window={}x{}, surface={:?}, transform={:?}; pane={}x{} pos={}, tree viewport={} mapped={}, tree={:?}, preview={:?}, expected={expected_preview}",
-            window.width(), window.height(), window.surface().map(|s| (s.width(), s.height())), window.surface_transform(), pane.width(), pane.height(), pane.position(), tree.height(), tree.is_mapped(),
-            pane.start_child().map(|w| (w.is_mapped(), w.height())), pane.end_child().map(|w| (w.is_mapped(), w.height())))
+                format!(
+                    "requested content={width}x{height}, surface target={surface_size:?}; window={}x{}, surface={:?}, transform={:?}; pane={}x{} pos={}, tree viewport={} mapped={}, tree={:?}, preview={:?}, expected={expected_preview}",
+                    window.width(),
+                    window.height(),
+                    window.surface().map(|s| (s.width(), s.height())),
+                    window.surface_transform(),
+                    pane.width(),
+                    pane.height(),
+                    pane.position(),
+                    tree.height(),
+                    tree.is_mapped(),
+                    pane.start_child().map(|w| (w.is_mapped(), w.height())),
+                    pane.end_child().map(|w| (w.is_mapped(), w.height()))
+                )
             },
         );
     };
@@ -488,28 +757,23 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     } else {
         (1920, 1080)
     };
-    check_allocation(1280, 800, 320);
-    check_allocation(wide, tall, 352);
-    check_allocation(1280, 800, 320);
-    check_allocation(wide, tall, 352);
-    check_allocation(1280, 800, 320);
-    let marker = named(&window, "browser-current-folder")
-        .downcast::<gtk::Label>()
-        .unwrap();
-    assert_eq!(marker.tooltip_text().as_deref(), directory.to_str());
-    let tree_selection = tree
-        .model()
-        .unwrap()
-        .downcast::<gtk::SingleSelection>()
-        .unwrap();
-    assert_eq!(
-        tree_selection.selected(),
-        0,
-        "current folder root is selected instead of an unrelated filesystem root"
-    );
-    assert!(descendants(tree.upcast_ref()).iter().any(|w| w
-        .downcast_ref::<gtk::Label>()
-        .is_some_and(|l| l.tooltip_text().as_deref() == directory.to_str())));
+    check_allocation(1280, 800, 252);
+    check_allocation(960, 700, 228);
+    check_allocation(wide, tall, 280);
+    check_allocation(1280, 800, 252);
+    check_allocation(wide, tall, 280);
+    check_allocation(1280, 800, 252);
+    let crumbs = named(&window, "browser-breadcrumbs");
+    assert!(descendants(&crumbs)
+        .iter()
+        .any(|widget| widget.has_css_class("active")
+            && widget.tooltip_text().as_deref() == directory.to_str()));
+    assert!(named(&window, "browser-places").is_mapped());
+    until("current folder ancestor chain", || {
+        descendants(tree.upcast_ref())
+            .iter()
+            .any(|widget| widget.has_css_class("current-folder"))
+    });
     // Native handle keyboard intent preserves the user's chosen preview height.
     let divider_geometry = || {
         format!(
@@ -565,7 +829,11 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                     .is_some_and(|w| w.is_mapped() && w.height() == initial_preview + 60)
         },
         || {
-            format!("initial position={initial_position}, initial preview={initial_preview}, initial end allocation={initial_end_allocation}, requested position={requested_position}, expected end allocation={expected_end_allocation}, expected preview={}; {}", initial_preview + 60, divider_geometry())
+            format!(
+                "initial position={initial_position}, initial preview={initial_preview}, initial end allocation={initial_end_allocation}, requested position={requested_position}, expected end allocation={expected_end_allocation}, expected preview={}; {}",
+                initial_preview + 60,
+                divider_geometry()
+            )
         },
     );
     // Widget content height excludes CSS padding. Measure the chosen content
@@ -593,29 +861,85 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         });
         eprintln!(
             "user divider retained: content={}x{}, surface={:?}, transform={:?}, pane={}x{}, position={}, end allocation={}, preview content={}",
-            window.width(), window.height(), window.surface().map(|s| (s.width(), s.height())),
-            window.surface_transform(), pane.width(), pane.height(), pane.position(),
-            user_end_allocation, user_preview
+            window.width(),
+            window.height(),
+            window.surface().map(|s| (s.width(), s.height())),
+            window.surface_transform(),
+            pane.width(),
+            pane.height(),
+            pane.position(),
+            user_end_allocation,
+            user_preview
         );
     }
     let selection = grid.model().unwrap();
     selection.select_item(1, true);
     selection.select_item(2, false);
-    let show = named(&window, "browser-show-menu")
-        .downcast::<gtk::MenuButton>()
-        .unwrap();
-    let popover = show.popover().unwrap();
-    let layouts = descendants(popover.upcast_ref())
+    let modes = named(&window, "browser-view-modes");
+    let layouts: Vec<_> = descendants(&modes)
         .into_iter()
-        .find_map(|w| w.downcast::<gtk::ListView>().ok())
-        .unwrap();
-    for (mode, details) in [(1u32, false), (2, true)] {
-        show.popup();
-        layouts.emit_by_name::<()>("activate", &[&mode]);
+        .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+        .collect();
+    assert_eq!(layouts.len(), 3);
+    let native = native_window_id(&window);
+    xdotool(&["windowfocus", "--sync", &native]);
+    let scroll = grid
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .expect("file surface");
+    move_pointer(&window, &native, &scroll);
+    let actual_width = || {
+        descendants(grid.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.has_css_class("browser-tile") && widget.is_mapped())
+            .map(|widget| widget.width_request() + 12)
+    };
+    let notch = |button: &str| {
+        xdotool(&[
+            "keydown",
+            "Control_L",
+            "click",
+            button,
+            "keyup",
+            "Control_L",
+        ])
+    };
+    for width in [176, 224, 272, 320] {
+        notch("4");
+        until("Ctrl-wheel grows Grid", || actual_width() == Some(width));
+    }
+    notch("4");
+    xdotool(&["click", "5"]);
+    assert_eq!(actual_width(), Some(320));
+    for width in [272, 224, 176, 144, 112, 96] {
+        notch("5");
+        until("Ctrl-wheel shrinks Grid", || actual_width() == Some(width));
+    }
+    notch("5");
+    until("Ctrl-wheel enters List", || layouts[1].is_active());
+    notch("5");
+    until("Ctrl-wheel enters Details", || layouts[2].is_active());
+    notch("5");
+    assert!(layouts[2].is_active());
+    notch("4");
+    until("Ctrl-wheel returns to List", || layouts[1].is_active());
+    notch("4");
+    until("Ctrl-wheel returns to Grid at 96", || {
+        layouts[0].is_active() && actual_width() == Some(96)
+    });
+    for width in [112, 144] {
+        notch("4");
+        until("restore starting Grid width", || {
+            actual_width() == Some(width)
+        });
+    }
+    for (mode, details) in [(1, false), (2, true)] {
+        layouts[mode].emit_clicked();
         let rows = named(&window, "browser-rows")
             .downcast::<gtk::ListView>()
             .unwrap();
-        until("requested file layout", || rows.is_mapped() && !popover.is_mapped());
+        until("requested file layout", || {
+            rows.is_mapped() && layouts[mode].is_active()
+        });
         assert_eq!(rows.model().as_ref(), Some(&selection));
         assert!(selection.is_selected(1) && selection.is_selected(2));
         let heading = descendants(window.upcast_ref())
@@ -623,12 +947,101 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
             .find(|w| w.has_css_class("browser-details-header"))
             .unwrap();
         assert_eq!(heading.is_mapped(), details);
+        if details {
+            let edges = |container: &gtk::Widget| {
+                let mut column = container.first_child().unwrap().next_sibling();
+                std::array::from_fn::<_, 3, _>(|_| {
+                    let cell = column.take().expect("Details column");
+                    column = cell.next_sibling();
+                    let left = cell
+                        .compute_point(&window, &gtk::graphene::Point::zero())
+                        .unwrap()
+                        .x();
+                    (left, left + cell.width() as f32)
+                })
+            };
+            let aligned = || {
+                let rendered = descendants(rows.upcast_ref())
+                    .into_iter()
+                    .filter(|widget| {
+                        widget.is_mapped()
+                            && widget.has_css_class("browser-file-row")
+                            && widget.width() > 0
+                    })
+                    .collect::<Vec<_>>();
+                !rendered.is_empty()
+                    && rendered.iter().all(|row| {
+                        edges(&heading).iter().zip(edges(row)).all(|(header, row)| {
+                            (header.0 - row.0).abs() <= 1. && (header.1 - row.1).abs() <= 1.
+                        })
+                    })
+            };
+            until(
+                "Details Type/Size/Modified edges align at default font",
+                aligned,
+            );
+            let css = gtk::CssProvider::new();
+            css.load_from_string(".browser-details-header, .browser-rows { font-size: 25px; }");
+            let display = gtk::prelude::WidgetExt::display(&window);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_USER,
+            );
+            until("Details edges align with enlarged font", || {
+                heading
+                    .pango_context()
+                    .font_description()
+                    .is_some_and(|font| font.size() >= 24 * gtk::pango::SCALE)
+                    && aligned()
+            });
+            gtk::style_context_remove_provider_for_display(&display, &css);
+        }
     }
-    show.popup();
-    layouts.emit_by_name::<()>("activate", &[&0u32]);
-    until("return to grid", || grid.is_mapped() && !popover.is_mapped());
+    layouts[0].emit_clicked();
+    until("return to grid", || {
+        grid.is_mapped() && layouts[0].is_active()
+    });
     assert!(selection.is_selected(1) && selection.is_selected(2));
     selection.unselect_all();
+    let sort = named(&window, "browser-sort-menu")
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    let popup = sort.popover().unwrap();
+    let sort_rows: Vec<_> = descendants(popup.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+        .collect();
+    assert_eq!(sort_rows.len(), 6);
+    sort.popup();
+    until("Sort popup rows are allocated", || {
+        sort_rows[1].is_mapped() && sort_rows[1].width() > 0 && sort_rows[1].height() > 0
+    });
+    move_pointer(&window, &native, &sort_rows[1]);
+    until("pointer hovers the Size sort row", || {
+        sort_rows[1]
+            .state_flags()
+            .contains(gtk::StateFlags::PRELIGHT)
+    });
+    assert!(sort_rows[0].is_active() && sort_rows[4].is_active());
+    assert!(sort_rows[1].grab_focus());
+    xdotool(&["key", "Down", "Tab"]);
+    until("focus travels without changing Sort", || {
+        sort_rows[3].has_focus()
+    });
+    assert!(sort_rows[0].is_active() && sort_rows[4].is_active());
+    sort_rows[1].emit_clicked();
+    sort_rows[5].emit_clicked();
+    assert!(sort_rows[1].is_active() && sort_rows[5].is_active() && popup.is_mapped());
+    sort_rows[0].emit_clicked();
+    sort_rows[4].emit_clicked();
+    xdotool(&["key", "Escape"]);
+    until("Sort Escape dismisses and restores focus", || {
+        !popup.is_mapped()
+            && gtk::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|focus| focus == sort || focus.is_ancestor(&sort))
+    });
+    assert_eq!(tabs(&window), 0);
     let navigation = descendants(window.upcast_ref())
         .into_iter()
         .find(|w| w.has_css_class("browser-navigation"))
@@ -649,10 +1062,6 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         .downcast::<gtk::Entry>()
         .unwrap();
     assert_eq!(location.text().as_str(), directory.to_str().unwrap());
-    let thumbnails = named(&window, "browser-grid-thumbnails")
-        .downcast::<gtk::CheckButton>()
-        .unwrap();
-    thumbnails.set_active(false);
     let preview = named(&window, "browser-selected-preview")
         .downcast::<gtk::Picture>()
         .unwrap();
@@ -663,7 +1072,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         .downcast::<gtk::Label>()
         .unwrap();
     selection.select_item(1, true);
-    until("selected preview with grid thumbnails disabled", || {
+    until("selected preview with grid thumbnails enabled", || {
         preview.paintable().is_some()
     });
     assert_eq!(preview_name.text(), "a.jpg");
@@ -721,10 +1130,63 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     );
     assert_eq!(tabs(&window), 0, "preview does not open documents");
     assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
-    assert!(descendants(grid.upcast_ref())
-        .iter()
-        .filter_map(|w| w.downcast_ref::<gtk::Picture>())
-        .all(|p| p.paintable().is_none()));
+    let tiff = directory.join("c.tiff");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff"),
+        &tiff,
+    )
+    .unwrap();
+    activate(&window, "folder-refresh");
+    until(
+        "all three images load while other tiles keep their icons",
+        || {
+            let tiles = descendants(grid.upcast_ref());
+            [
+                "a.jpg",
+                "b.png",
+                "c.tiff",
+                "child",
+                "broken.jpg",
+                "notes.txt",
+            ]
+            .into_iter()
+            .all(|name| {
+                tiles.iter().any(|tile| {
+                    if !tile.is_mapped() || !tile.has_css_class("browser-tile") {
+                        return false;
+                    }
+                    let Some(inset) = tile.first_child().and_downcast::<gtk::Overlay>() else {
+                        return false;
+                    };
+                    let Some(label) = inset.next_sibling().and_downcast::<gtk::Label>() else {
+                        return false;
+                    };
+                    if label.text() != name {
+                        return false;
+                    }
+                    let picture = inset.child().and_downcast::<gtk::Picture>().unwrap();
+                    let icon = picture.next_sibling().and_downcast::<gtk::Image>().unwrap();
+                    if matches!(name, "a.jpg" | "b.png" | "c.tiff") {
+                        picture.paintable().and_downcast::<gdk::Texture>().is_some()
+                            && !icon.is_visible()
+                    } else {
+                        picture.paintable().is_none()
+                            && icon.is_mapped()
+                            && (icon.gicon().is_some() || icon.icon_name().is_some())
+                            && inset.last_child().is_some_and(|warning| {
+                                warning.widget_name() == "browser-thumbnail-warning"
+                                    && warning.is_mapped() == (name == "broken.jpg")
+                            })
+                    }
+                })
+            })
+        },
+    );
+    std::fs::remove_file(tiff).unwrap();
+    activate(&window, "folder-refresh");
+    until("original folder fixtures restored", || {
+        selection.n_items() == 5
+    });
     // Identity changes clear old pixels synchronously, including an unsupported file.
     selection.select_item(4, true);
     assert!(preview.paintable().is_none());
@@ -748,28 +1210,54 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("activated b.png opens alone", || {
         activated.is_mapped() && activated.texture().is_some() && tabs(&window) == 1
     });
-    let zoom_range = named(&window, "viewer-zoom-range")
-        .downcast::<gtk::Scale>()
+    let zoom_percent = named(&window, "zoom-percent")
+        .downcast::<gtk::SpinButton>()
         .unwrap();
-    zoom_range.set_value(150f64.ln());
-    until("Viewer zoom range applies", || {
+    assert!(zoom_percent.grab_focus());
+    xdotool(&["key", "ctrl+a", "1", "5", "0"]);
+    until("Viewer digits edit the native spin draft", || {
+        zoom_percent.text() == "150"
+    });
+    xdotool(&["key", "Return"]);
+    until("Viewer zoom percent applies", || {
         let view = activated.inspection_view();
         !view.fit && (view.zoom - 1.5).abs() < 1e-9
     });
-    activate(&window, "fit");
-    let source = directory.join("b.png").display().to_string();
-    let tab = descendants(window.upcast_ref())
-        .into_iter()
-        .find(|w| w.has_css_class("document-tab"))
-        .unwrap();
-    assert!(
-        descendants(&tab).iter().any(|w| w
-            .downcast_ref::<gtk::Button>()
-            .is_some_and(|b| b.tooltip_text().as_deref() == Some(source.as_str()))),
-        "activated document source is b.png even though a.jpg is selected"
+    assert!(activated.grab_focus());
+    xdotool(&["key", "1"]);
+    until("Viewer 1 returns custom zoom to Fit", || {
+        activated.inspection_view().fit
+    });
+    for (binding, zoom) in [("1", 1.), ("2", 2.), ("3", 3.), ("4", 4.), ("5", 4.)] {
+        xdotool(&["key", binding]);
+        until("Viewer zoom keyboard preset", || {
+            let view = activated.inspection_view();
+            !view.fit && (view.zoom - zoom).abs() < 1e-9
+        });
+    }
+    xdotool(&["key", "ctrl+0"]);
+    until("Viewer Ctrl+0 fits", || activated.inspection_view().fit);
+    let current_selection = [selection.is_selected(1), selection.is_selected(2)];
+    move_pointer(&window, &native, &activated);
+    xdotool(&["click", "--repeat", "2", "--delay", "75", "1"]);
+    until("Viewer double-click returns to Browser", || {
+        grid.is_mapped()
+    });
+    assert_eq!(tabs(&window), 1);
+    assert_eq!(
+        current_selection,
+        [selection.is_selected(1), selection.is_selected(2)]
     );
+    activate(&window, "editor");
+    assert!(labels(&window).iter().any(|label| label == "b.png"));
+    assert!(window.lookup_action("close").unwrap().is_enabled());
     activate(&window, "close");
-    until("clean activated document closes", || tabs(&window) == 0);
+    until("clean activated document closes", || {
+        tabs(&window) == 0
+            && !window.lookup_action("close").unwrap().is_enabled()
+            && !activated.is_mapped()
+            && labels(&window).iter().any(|label| label == "Open a photo…")
+    });
     activate(&window, "browser");
     // Import support determines the named activation target, even when that
     // file has no bounded thumbnail route. Keep this folder's counts isolated.
@@ -783,6 +1271,10 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     .unwrap();
     std::fs::copy(directory.join("a.jpg"), preview_directory.join("b.jpg")).unwrap();
     assert!(visualysium_desktop::browser::thumbnail_route(&exr).is_err());
+    xdotool(&["key", "ctrl+l"]);
+    until("Ctrl+L swaps breadcrumbs for the full path", || {
+        location.is_mapped() && location.selection_bounds().is_some()
+    });
     location.set_text(preview_directory.to_str().unwrap());
     location.emit_by_name::<()>("activate", &[]);
     until("isolated EXR folder", || {
@@ -835,13 +1327,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                     .is_some_and(|t| (t.width(), t.height()) == (8, 4))
                 && tabs(&window) == 1
         });
-        let tab = descendants(window.upcast_ref())
-            .into_iter()
-            .find(|w| w.has_css_class("document-tab"))
-            .unwrap();
-        assert!(descendants(&tab).iter().any(|w| w
-            .downcast_ref::<gtk::Button>()
-            .is_some_and(|b| b.tooltip_text().as_deref() == exr.to_str())));
+        assert!(labels(&window).iter().any(|label| label == "a.exr"));
         assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
         activate(&window, "close");
         until("untouched EXR closes without a dirty prompt", || {
@@ -849,6 +1335,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         });
         activate(&window, "browser");
     }
+    activate(&window, "location");
     location.set_text(directory.to_str().unwrap());
     location.emit_by_name::<()>("activate", &[]);
     until(
@@ -867,19 +1354,44 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
             && selection.n_items() == 0
     });
     assert_eq!(tabs(&window), 0);
-    assert_eq!(
-        marker.tooltip_text().as_deref(),
-        directory.join("child").to_str()
-    );
-    assert_eq!(tree_selection.selected(), 0);
+    assert!(descendants(&crumbs)
+        .iter()
+        .any(|widget| widget.has_css_class("active")
+            && widget.tooltip_text().as_deref() == directory.join("child").to_str()));
+    key(&window, gdk::Key::Left, gdk::ModifierType::ALT_MASK);
+    until("browser Back retains parent", || {
+        location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 5
+    });
+    key(&window, gdk::Key::Right, gdk::ModifierType::ALT_MASK);
+    until("browser Forward returns to child", || {
+        location.text().as_str() == directory.join("child").to_str().unwrap()
+            && selection.n_items() == 0
+    });
+    let parent_crumb = descendants(&crumbs)
+        .into_iter()
+        .find_map(|widget| {
+            widget.downcast::<gtk::Button>().ok().filter(|button| {
+                button.tooltip_text().as_deref() == directory.to_str() && button.is_mapped()
+            })
+        })
+        .expect("wide window exposes the parent breadcrumb");
+    parent_crumb.emit_clicked();
+    until("parent breadcrumb navigates", || {
+        location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 5
+    });
+    key(&window, gdk::Key::Left, gdk::ModifierType::ALT_MASK);
+    until("Back retains child after breadcrumb navigation", || {
+        location.text().as_str() == directory.join("child").to_str().unwrap()
+            && selection.n_items() == 0
+    });
     activate(&window, "folder-up");
     until("parent mixed list restored", || {
         location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 5
     });
     selection.select_range(0, 3, true);
     assert_eq!(selection.selection().size(), 3);
-    until("mixed selection previews first eligible file", || {
-        preview.paintable().is_some() && preview_name.text() == "a.jpg"
+    until("mixed selection clears the single-image preview", || {
+        preview.paintable().is_none() && facts.text().contains("3 selected")
     });
     assert!(
         window
@@ -890,7 +1402,6 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     );
     selection.unselect_item(0);
     assert_eq!(selection.selection().size(), 2);
-    thumbnails.set_active(true);
     grid.grab_focus();
     key(&window, gdk::Key::p, gdk::ModifierType::empty());
     let a = named(&window, "comparison-a").downcast::<Canvas>().unwrap();
@@ -903,9 +1414,14 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         0,
         "comparison imports do not create or replace editor documents"
     );
-    assert!(labels(&window)
-        .iter()
-        .any(|s| s.contains("no pixel alignment")));
+    let policy = named(&window, "comparison-policy")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    assert_eq!(policy.text(), "Linked");
+    assert!(policy
+        .tooltip_text()
+        .unwrap()
+        .contains("does not do pixel alignment"));
     assert!(a.grab_focus(), "ready comparison pane A accepts focus");
     let actual = window
         .lookup_action("actual")
@@ -923,7 +1439,11 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     activate(&window, "actual");
     until_with_diagnostics(
         "comparison shows actual size",
-        || [a.inspection_view(), b.inspection_view()].iter().all(|view| view.zoom == 1.),
+        || {
+            [a.inspection_view(), b.inspection_view()]
+                .iter()
+                .all(|view| view.zoom == 1.)
+        },
         || {
             format!(
                 "actual enabled={}, A mapped={} stamp={}, B mapped={} stamp={}, focus={:?}, pane labels={:?}",
@@ -941,29 +1461,77 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     a.grab_focus();
     assert_eq!(a.inspection_view().zoom, 1.);
     assert_eq!(b.inspection_view().zoom, 1.);
-    for (key_, zoom) in [
-        (gdk::Key::_2, 1.),
-        (gdk::Key::_3, 2.),
-        (gdk::Key::_4, 3.),
-        (gdk::Key::_5, 4.),
-    ] {
+    for (key_, zoom) in [(gdk::Key::_2, 2.), (gdk::Key::_3, 3.), (gdk::Key::_4, 4.)] {
         key(&window, key_, gdk::ModifierType::empty());
         assert_eq!(a.inspection_view().zoom, zoom);
         assert_eq!(b.inspection_view().zoom, zoom);
     }
     key(&window, gdk::Key::_1, gdk::ModifierType::empty());
+    assert!(named(&window, "comparison-fit").has_css_class("checked-preset"));
     assert_eq!(a.inspection_view().pan, [0.; 2]);
     assert_eq!(b.inspection_view().pan, [0.; 2]);
-    key(&window, gdk::Key::_2, gdk::ModifierType::empty());
-    until("five-key journey returns both photos to actual size", || {
-        [a.inspection_view(), b.inspection_view()].iter().all(|view| view.zoom == 1.)
-    });
+    key(&window, gdk::Key::_1, gdk::ModifierType::empty());
+    until(
+        "second press of 1 returns both photos to actual size",
+        || {
+            [a.inspection_view(), b.inspection_view()]
+                .iter()
+                .all(|view| view.zoom == 1.)
+                && named(&window, "comparison-actual").has_css_class("checked-preset")
+        },
+    );
     let right_over_left = named(&window, "comparison-overlay-right")
         .downcast::<gtk::ToggleButton>()
         .unwrap();
     let left_over_right = named(&window, "comparison-overlay-left")
         .downcast::<gtk::ToggleButton>()
         .unwrap();
+    assert_eq!(right_over_left.label().as_deref(), Some("R→L"));
+    assert_eq!(left_over_right.label().as_deref(), Some("L→R"));
+    assert!(!right_over_left.is_active() && !left_over_right.is_active());
+    let topbar = named(&window, "comparison-topbar");
+    let overlay_group = named(&window, "comparison-overlay-group");
+    let opacity = named(&window, "comparison-overlay-opacity")
+        .downcast::<gtk::Scale>()
+        .unwrap();
+    let opacity_value = named(&window, "comparison-overlay-opacity-value")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    assert!(topbar.is_mapped() && overlay_group.is_mapped());
+    assert!(window
+        .lookup_action("compare-align-centers")
+        .unwrap()
+        .is_enabled());
+    let zoom_bar = named(&window, "comparison-zoom-bar");
+    let stage = zoom_bar.parent().unwrap();
+    let zoom_bounds = zoom_bar.compute_bounds(&stage).unwrap();
+    assert!((zoom_bounds.x() * 2. + zoom_bounds.width() - stage.width() as f32).abs() <= 2.);
+    assert_eq!(opacity.value(), 100.);
+    assert_eq!(opacity_value.text(), "100%");
+    assert!(!opacity.is_sensitive());
+    let canvas_size = (a.width(), a.height(), b.width(), b.height());
+    for (name, default) in [
+        ("comparison-filenames", true),
+        ("comparison-exif", false),
+        ("comparison-histogram", false),
+        ("comparison-smoothing", true),
+    ] {
+        let check = named(&window, name).downcast::<gtk::CheckButton>().unwrap();
+        assert!(check.is_mapped());
+        assert_eq!(check.is_active(), default);
+        check.activate();
+        assert_eq!(check.is_active(), !default);
+        if name == "comparison-histogram" {
+            until("histogram shows a real whole-preview plot", || {
+                named(&window, "comparison-histogram-plot").is_mapped()
+            });
+        }
+        check.activate();
+        assert_eq!(check.is_active(), default);
+    }
+    until("active information closes before the pixel checks", || {
+        (a.width(), a.height(), b.width(), b.height()) == canvas_size
+    });
     let views = [a.inspection_view(), b.inspection_view()];
     let textures = [a.texture().unwrap(), b.texture().unwrap()];
     let base_a = painted_pixels(&window, &a);
@@ -979,7 +1547,21 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         painted_pixels(&window, &b) != base_b
     });
     assert_eq!(painted_pixels(&window, &a), base_a);
+    assert!(opacity.is_sensitive());
+    opacity.set_value(0.);
+    assert_eq!(opacity_value.text(), "0%");
+    assert!(left_over_right.is_active());
+    until("zero opacity leaves destination unchanged", || {
+        painted_pixels(&window, &b) == base_b
+    });
+    opacity.set_value(35.);
+    assert_eq!(opacity_value.text(), "35%");
+    until("partial opacity paints only the destination", || {
+        painted_pixels(&window, &b) != base_b && painted_pixels(&window, &a) == base_a
+    });
+    opacity.set_value(100.);
     left_over_right.set_active(false);
+    check_opacity_wheel(&window, &native, &right_over_left, &opacity);
     assert_eq!(a.inspection_view(), views[0]);
     assert_eq!(b.inspection_view(), views[1]);
     assert_eq!(a.texture().unwrap(), textures[0]);
@@ -988,30 +1570,54 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     assert!((a.inspection_view().zoom - 2f64.sqrt()).abs() < 1e-9);
     assert_eq!(a.inspection_view().zoom, b.inspection_view().zoom);
     key(&window, gdk::Key::plus, gdk::ModifierType::CONTROL_MASK);
+    assert_eq!(policy.text(), "Ctrl · This pane");
     assert!((a.inspection_view().zoom - 2.).abs() < 1e-9);
     assert!((b.inspection_view().zoom - 2f64.sqrt()).abs() < 1e-9);
+    let controllers = a.observe_controllers();
+    let pan = (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+        .find(|drag| drag.button() == 0)
+        .unwrap();
+    pan.emit_by_name::<()>("drag-end", &[&0f64, &0f64]);
+    assert_eq!(policy.text(), "Ctrl · This pane");
+    let controllers = window.observe_controllers();
+    let controller = (0..controllers.n_items())
+        .find_map(|index| {
+            controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()
+        })
+        .unwrap();
+    let views_after_ctrl = [a.inspection_view(), b.inspection_view()];
+    controller.emit_by_name::<()>(
+        "key-released",
+        &[&gdk::Key::Control_L, &0u32, &gdk::ModifierType::empty()],
+    );
+    assert_eq!(policy.text(), "Linked");
+    assert_eq!([a.inspection_view(), b.inspection_view()], views_after_ctrl);
     let linked = named(&window, "comparison-linked")
         .downcast::<gtk::ToggleButton>()
         .unwrap();
     linked.set_active(false);
+    assert_eq!(policy.text(), "Independent");
     key(&window, gdk::Key::plus, gdk::ModifierType::CONTROL_MASK);
     assert!(
         (b.inspection_view().zoom - 2f64.sqrt()).abs() < 1e-9,
         "Ctrl never inverts Independent"
     );
-    click(&window, "comparison-reset");
-    assert!(linked.is_active());
+    linked.set_active(true);
+    click(&window, "comparison-actual");
     assert_eq!(a.inspection_view().zoom, 1.);
-    let zoom_range = named(&window, "comparison-zoom-range")
-        .downcast::<gtk::Scale>()
+    let percent = named(&window, "comparison-percent")
+        .downcast::<gtk::SpinButton>()
         .unwrap();
-    zoom_range.set_value(175f64.ln());
-    until("comparison zoom range applies to both panes", || {
+    percent.set_value(175.);
+    until("comparison percent applies to both panes", || {
         [a.inspection_view(), b.inspection_view()]
             .iter()
             .all(|v| (v.zoom - 1.75).abs() < 1e-9)
     });
-    click(&window, "comparison-reset");
+    click(&window, "comparison-actual");
     a.grab_focus();
     pinch(&a, true, 1.5);
     assert_eq!(a.inspection_view().zoom, 1.5);
@@ -1039,7 +1645,20 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         2.,
         "focus loss ends gesture; late deltas are ignored"
     );
-    click(&window, "comparison-reset");
+    click(&window, "comparison-actual");
+    move_pointer(&window, &native, &b);
+    xdotool(&["click", "--repeat", "2", "--delay", "75", "1"]);
+    until(
+        "double-click isolates and focuses the clicked image",
+        || !a.is_mapped() && b.is_mapped() && b.has_focus() && !topbar.is_mapped(),
+    );
+    move_pointer(&window, &native, &b);
+    xdotool(&["click", "--repeat", "2", "--delay", "75", "1"]);
+    until(
+        "second double-click restores the grid and pane focus",
+        || a.is_mapped() && b.is_mapped() && b.has_focus() && topbar.is_mapped(),
+    );
+    a.grab_focus();
     click(&window, "comparison-fullscreen");
     until("single candidate fullscreen", || {
         a.is_mapped() && !b.is_mapped()
@@ -1050,13 +1669,15 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     key(&window, gdk::Key::Escape, gdk::ModifierType::empty());
     until("fullscreen return restores grid", || {
-        a.is_mapped() && b.is_mapped()
+        a.is_mapped() && b.is_mapped() && b.has_focus() && topbar.is_mapped()
     });
     assert_eq!(b.inspection_view().zoom, 1.);
     // Add across folders through the production URI route; slots remain numbered.
     let third = directory.join("child/c.jpg");
     let fourth = directory.join("child/d.jpg");
     std::fs::copy(directory.join("a.jpg"), &third).unwrap();
+    right_over_left.set_active(true);
+    opacity.set_value(35.);
     std::fs::copy(directory.join("a.jpg"), &fourth).unwrap();
     let uri = gio::File::for_path(&third).uri();
     window
@@ -1067,6 +1688,10 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("three candidate layout", || {
         c.is_mapped() && c.texture().is_some()
     });
+    assert!(!overlay_group.is_visible() && !overlay_group.is_sensitive());
+    assert!(!right_over_left.is_active() && !left_over_right.is_active());
+    assert_eq!(opacity.value(), 100.);
+    assert_eq!(opacity_value.text(), "100%");
     let uri = gio::File::for_path(&fourth).uri();
     window
         .lookup_action("open-file")
@@ -1270,6 +1895,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     assert_eq!(selection.selection().size(), 2);
     assert_eq!(location.text().as_str(), directory.to_str().unwrap());
     // Invalid locations retain the previous successful folder and selection.
+    activate(&window, "location");
     location.set_text(directory.join("missing-folder").to_str().unwrap());
     location.emit_by_name::<()>("activate", &[]);
     until("honest folder error", || {
@@ -1279,13 +1905,18 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     assert_eq!(selection.n_items(), 5);
     assert_eq!(selection.selection().size(), 2);
+    assert_eq!(
+        location.text().as_str(),
+        directory.join("missing-folder").to_str().unwrap()
+    );
+    key(&window, gdk::Key::Escape, gdk::ModifierType::empty());
     assert_eq!(location.text().as_str(), directory.to_str().unwrap());
     activate(&window, "open-selected");
     let editor = named(&window, "editor-canvas")
         .downcast::<Canvas>()
         .unwrap();
     until("selected images in Editor", || {
-        editor.is_mapped() && editor.texture().is_some() && tabs(&window) == 2
+        editor.is_mapped() && editor.texture().is_some() && tabs(&window) == 1
     });
     let edit_stamp = editor.published_stamp();
     activate(&window, "edit-image");
@@ -1296,9 +1927,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("edited image", || {
         editor.published_stamp() > edit_stamp
             && editor.texture().is_some()
-            && labels(&window)
-                .iter()
-                .any(|s| s.contains("Current preview") && s.contains("Unsaved"))
+            && labels(&window).iter().any(|s| s.ends_with("Unsaved"))
     });
     let expected_content = texture_content(&editor.texture().unwrap());
     activate(&window, "browser");
@@ -1313,44 +1942,63 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     a.grab_focus();
     key(&window, gdk::Key::w, gdk::ModifierType::CONTROL_MASK);
     until("Ctrl-W closes comparison route", || grid.is_mapped());
-    assert_eq!(tabs(&window), 2, "route close retains dirty tabs");
+    assert_eq!(tabs(&window), 1, "route close retains the dirty document");
     activate(&window, "editor");
     until("dirty Editor retained", || {
         editor.is_mapped()
             && editor.texture().is_some()
-            && labels(&window)
-                .iter()
-                .any(|s| s.contains("Current preview") && s.contains("Unsaved"))
+            && labels(&window).iter().any(|s| s.ends_with("Unsaved"))
     });
-    assert_eq!(tabs(&window), 2);
+    assert_eq!(tabs(&window), 1);
     assert_eq!(
         texture_content(&editor.texture().unwrap()),
         expected_content,
         "route return retains edited image dimensions and pixels"
     );
     assert!(labels(&window).iter().any(|s| s.contains("Unsaved")));
-    // A multi-file open keeps both successes when the third file fails.
+    // The dirty source stays intact when a specifically authorized target fails.
     activate(&window, "browser");
-    selection.select_all();
-    activate(&window, "open-selected");
+    let broken = gio::File::for_path(directory.join("broken.jpg"));
+    for response in ["cancel", "discard"] {
+        gtk::prelude::WidgetExt::activate_action(
+            &window,
+            "win.open-file",
+            Some(&broken.uri().to_variant()),
+        )
+        .unwrap();
+        let prompt = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.is_mapped() && dialog.widget_name() == "replacement-prompt")
+            .unwrap();
+        assert_eq!(prompt.default_response().as_deref(), Some("cancel"));
+        prompt.response(response);
+        assert!(grid.is_mapped());
+        assert_eq!(
+            texture_content(&editor.texture().unwrap()),
+            expected_content
+        );
+    }
     until("individual decode error", || {
-        tabs(&window) == 3
-            && labels(&window)
-                .iter()
-                .any(|s| s.contains("could not be opened"))
+        descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .any(|label| {
+                label.is_mapped()
+                    && label.text().contains("“broken.jpg” could not be opened")
+                    && label
+                        .parent()
+                        .is_some_and(|parent| parent.has_css_class("notice-bar"))
+            })
     });
-    activate(&window, "browser");
-    selection.select_item(2, true);
-    activate(&window, "open-selected");
-    until("successful document survives failed sibling", || {
-        editor.is_mapped() && editor.texture().is_some()
-    });
-    assert_eq!(
-        tabs(&window),
-        3,
-        "existing dirty tabs are selected, never replaced"
-    );
+    assert!(grid.is_mapped());
+    activate(&window, "editor");
+    assert_eq!(tabs(&window), 1);
     assert!(labels(&window).iter().any(|s| s.contains("Unsaved")));
+    assert_eq!(
+        texture_content(&editor.texture().unwrap()),
+        expected_content
+    );
     // Browser selection of five is explicitly refused, with no silent truncation.
     activate(&window, "browser");
     std::fs::copy(directory.join("a.jpg"), directory.join("d.jpg")).unwrap();
@@ -1368,43 +2016,12 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     assert_eq!(selection.selection().size(), 7);
     assert!(grid.is_mapped());
-    // Removing the last selected type must publish All types with matching files.
-    let types_menu = named(&window, "browser-types-menu")
-        .downcast::<gtk::MenuButton>()
-        .unwrap();
-    let types_popup = types_menu.popover().unwrap();
-    let types_list = descendants(types_popup.upcast_ref())
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::ListView>().ok())
-        .expect("Browser type choices");
-    let types = types_list
-        .model()
-        .and_downcast::<gtk::SingleSelection>()
-        .unwrap();
-    let jpg = (0..types.n_items())
-        .find(|at| {
-            types
-                .item(*at)
-                .and_downcast::<gtk::StringObject>()
-                .is_some_and(|s| s.string() == "JPG")
-        })
-        .unwrap();
-    types_menu.popup();
-    types_list.emit_by_name::<()>("activate", &[&jpg]);
-    assert!(!types_popup.is_mapped());
-    until("JPG files and navigable folder published", || {
-        selection.n_items() == 4
-    });
     for name in ["a.jpg", "broken.jpg", "d.jpg"] {
         std::fs::remove_file(directory.join(name)).unwrap();
     }
     activate(&window, "folder-refresh");
-    until("missing type falls back with PNG files", || {
+    until("refresh publishes remaining file types", || {
         selection.n_items() == 4
-            && types
-                .selected_item()
-                .and_downcast::<gtk::StringObject>()
-                .is_some_and(|s| s.string() == "All types")
     });
     window.close();
     until("owned dirty-close cleanup", || {

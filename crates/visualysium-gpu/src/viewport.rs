@@ -1,6 +1,6 @@
 use crate::{
     adapter::{block_on, VulkanDevice},
-    readback::mapped_bytes,
+    readback::with_mapped_bytes,
 };
 use std::{
     num::NonZeroU64,
@@ -12,6 +12,7 @@ use visualysium_core::{
 };
 
 const WORKGROUP: u32 = 128;
+const BATCH_PIXELS: usize = 1024 * 1024;
 
 pub struct PackedFit {
     pub rgba: Vec<u8>,
@@ -26,11 +27,16 @@ pub struct PackedFit {
 pub struct FitPacker {
     gpu: VulkanDevice,
     pipeline: wgpu::ComputePipeline,
+    #[cfg(test)]
+    cancel_after_batch: std::cell::Cell<bool>,
 }
 
 impl FitPacker {
     pub fn new() -> Result<Self, String> {
-        let gpu = block_on(VulkanDevice::request(true))?;
+        Self::with_device(block_on(VulkanDevice::request(true))?)
+    }
+
+    fn with_device(gpu: VulkanDevice) -> Result<Self, String> {
         let device = &gpu.device;
         let pipeline = scoped(device, || {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -50,7 +56,12 @@ impl FitPacker {
                 }),
             )
         })?;
-        Ok(Self { gpu, pipeline })
+        Ok(Self {
+            gpu,
+            pipeline,
+            #[cfg(test)]
+            cancel_after_batch: std::cell::Cell::default(),
+        })
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -68,10 +79,10 @@ impl FitPacker {
         let queue = &self.gpu.queue;
         let limits = device.limits();
         let rgba = frame.pixels();
-        let pixels = u32::try_from(rgba.len() / 4).map_err(|_| "viewport is too large")?;
+        let pixels = (rgba.len() / 4).min(BATCH_PIXELS) as u32;
         let groups = pixels.div_ceil(WORKGROUP);
-        let src_size = std::mem::size_of_val(rgba) as u64;
-        let dst_size = rgba.len() as u64;
+        let src_size = u64::from(pixels) * 16;
+        let dst_size = u64::from(pixels) * 4;
         if groups == 0
             || groups > limits.max_compute_workgroups_per_dimension
             || src_size > u64::from(limits.max_storage_buffer_binding_size)
@@ -85,9 +96,16 @@ impl FitPacker {
         let _gpu = resources.gpu.reserve(gpu_size).map_err(|e| e.to_string())?;
         let reservation = resources
             .ui
-            .reserve(dst_size as usize)
+            .reserve(rgba.len())
             .map_err(|e| e.to_string())?;
         scoped(device, || {
+            let mut packed = PackedFit {
+                rgba: Vec::with_capacity(rgba.len()),
+                reservation,
+                upload: Duration::ZERO,
+                compute_and_copy: Duration::ZERO,
+                readback: Duration::ZERO,
+            };
             let upload_started = Instant::now();
             let buffer = |label, size, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -102,26 +120,6 @@ impl FitPacker {
                 src_size,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
-            {
-                let mut staging = queue
-                    .write_buffer_with(
-                        &source,
-                        0,
-                        NonZeroU64::new(src_size).expect("checked viewport size"),
-                    )
-                    .ok_or("GPU upload staging is unavailable")?;
-                for (batch, output) in rgba.chunks(65536).zip(staging.chunks_mut(65536 * 4)) {
-                    cancel.check().map_err(|e| e.to_string())?;
-                    if cfg!(target_endian = "little") {
-                        output.copy_from_slice(bytemuck::cast_slice(batch));
-                    } else {
-                        for (&value, bytes) in batch.iter().zip(output.chunks_exact_mut(4)) {
-                            bytes.copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                }
-            }
-            let upload = upload_started.elapsed();
             let output = buffer(
                 "Viewer premultiplied RGBA",
                 dst_size,
@@ -146,30 +144,56 @@ impl FitPacker {
                     },
                 ],
             });
-            let gpu_started = Instant::now();
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
+            packed.upload = upload_started.elapsed();
+            for batch in rgba.chunks(BATCH_PIXELS * 4) {
+                cancel.check().map_err(|e| e.to_string())?;
+                let upload_started = Instant::now();
+                {
+                    let mut staging = queue
+                        .write_buffer_with(
+                            &source,
+                            0,
+                            NonZeroU64::new(std::mem::size_of_val(batch) as u64)
+                                .expect("nonempty batch"),
+                        )
+                        .ok_or("GPU upload staging is unavailable")?;
+                    if cfg!(target_endian = "little") {
+                        staging.copy_from_slice(bytemuck::cast_slice(batch));
+                    } else {
+                        for (&value, bytes) in batch.iter().zip(staging.chunks_exact_mut(4)) {
+                            bytes.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+                packed.upload += upload_started.elapsed();
+                let gpu_started = Instant::now();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &bindings, &[]);
+                    pass.dispatch_workgroups((batch.len() as u32 / 4).div_ceil(WORKGROUP), 1, 1);
+                }
+                encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, batch.len() as u64);
+                let submission = queue.submit([encoder.finish()]);
+                let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+                packed.compute_and_copy += gpu_started.elapsed();
+                cancel.check().map_err(|e| e.to_string())?;
+                let readback_started = Instant::now();
+                with_mapped_bytes(device, &staging, |bytes| {
+                    packed.rgba.extend_from_slice(&bytes[..batch.len()]);
+                })?;
+                packed.readback += readback_started.elapsed();
+                #[cfg(test)]
+                if self.cancel_after_batch.replace(false) {
+                    cancel.cancel();
+                }
             }
-            encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, dst_size);
-            let submission = queue.submit([encoder.finish()]);
-            let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-            let compute_and_copy = gpu_started.elapsed();
+            source.destroy();
+            output.destroy();
+            staging.destroy();
             cancel.check().map_err(|e| e.to_string())?;
-            let readback_started = Instant::now();
-            let rgba = mapped_bytes(device, &staging)?;
-            let readback = readback_started.elapsed();
-            cancel.check().map_err(|e| e.to_string())?;
-            Ok(PackedFit {
-                rgba,
-                reservation,
-                upload,
-                compute_and_copy,
-                readback,
-            })
+            Ok(packed)
         })
     }
 }
@@ -196,7 +220,88 @@ fn scoped<T>(device: &wgpu::Device, work: impl FnOnce() -> Result<T, String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use visualysium_core::{from_working, ResourceLimits, RgbSpace};
+    use visualysium_core::{from_working, CoreError, ResourceLimits, RgbSpace};
+
+    fn odd_two_batch_frame(limits: &ResourceLimits) -> LinearFrame {
+        let samples = (0..1025_usize * 1025)
+            .flat_map(|index| match (index < BATCH_PIXELS, index % 2) {
+                (true, 0) => [1.0, 0.0, 0.0, 0.25],
+                (true, _) => [1.0, 1.0, 0.0, 0.375],
+                (false, 0) => [0.0, 0.0, 1.0, 0.75],
+                (false, _) => [0.0, 1.0, 1.0, 1.0],
+            })
+            .collect();
+        LinearFrame::new(1025, 1025, samples, limits).unwrap()
+    }
+
+    fn cpu_fit_pixel(pixel: &[f32]) -> [u8; 4] {
+        let quantize = |value: f32| (value * 255.0).round_ties_even() as u8;
+        let [red, green, blue] = from_working([pixel[0], pixel[1], pixel[2]], RgbSpace::Srgb)
+            .map(|value| quantize(value.clamp(0.0, 1.0) * pixel[3]));
+        [red, green, blue, quantize(pixel[3])]
+    }
+
+    fn assert_exact_cpu_parity(frame: &LinearFrame, packed: &PackedFit) {
+        assert_eq!(packed.rgba.len(), frame.pixels().len());
+        for (index, (pixel, actual)) in frame
+            .pixels()
+            .chunks_exact(4)
+            .zip(packed.rgba.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(actual, cpu_fit_pixel(pixel), "pixel {index}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; software adapters are allowed"]
+    fn fit_batches_preserve_odd_tail_and_bound_transfer_reservation() {
+        let limits = ResourceLimits::default();
+        let mut resources = limits.resources().clone();
+        let budget = BATCH_PIXELS * 40;
+        resources.gpu = visualysium_core::limits::ResourcePool::new(budget).unwrap();
+        let frame = odd_two_batch_frame(&limits);
+        let gpu = FitPacker::with_device(block_on(VulkanDevice::request(false)).unwrap()).unwrap();
+        let packed = gpu
+            .pack(&frame, &resources, &CancelToken::default())
+            .unwrap();
+        assert_exact_cpu_parity(&frame, &packed);
+        assert_eq!(resources.gpu.peak(), budget);
+        assert_eq!(resources.gpu.used(), 0);
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        assert!(gpu.pack(&frame, &resources, &cancelled).is_err());
+        assert_eq!(resources.gpu.used(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; software adapters are allowed"]
+    fn fit_batches_cancellation_releases_reservations_and_allows_reuse() {
+        let limits = ResourceLimits::default();
+        let resources = limits.resources();
+        let frame = odd_two_batch_frame(&limits);
+        let gpu = FitPacker::with_device(block_on(VulkanDevice::request(false)).unwrap()).unwrap();
+        let _existing_gpu = resources.gpu.reserve(64).unwrap();
+        let _existing_ui = resources.ui.reserve(128).unwrap();
+        let usage = || (resources.gpu.used(), resources.ui.used());
+        let baseline = usage();
+
+        let cancel = CancelToken::default();
+        gpu.cancel_after_batch.set(true);
+        assert_eq!(
+            gpu.pack(&frame, resources, &cancel).err().as_deref(),
+            Some(CoreError::Cancelled.to_string().as_str())
+        );
+        assert_eq!(usage(), baseline);
+
+        let packed = gpu
+            .pack(&frame, resources, &CancelToken::default())
+            .unwrap();
+        assert_exact_cpu_parity(&frame, &packed);
+        assert_eq!(usage(), (baseline.0, baseline.1 + packed.rgba.len()));
+        drop(packed);
+        assert_eq!(usage(), baseline);
+    }
 
     #[test]
     #[ignore = "requires a hardware Vulkan adapter"]
@@ -223,12 +328,17 @@ mod tests {
             .chunks_exact(4)
             .zip(packed.rgba.chunks_exact(4))
         {
-            let rgb = from_working([pixel[0], pixel[1], pixel[2]], RgbSpace::Srgb)
-                .map(|v| (v.clamp(0.0, 1.0) * pixel[3] * 255.0).round_ties_even() as u8);
-            assert_eq!(actual[3], (pixel[3] * 255.0).round_ties_even() as u8);
+            let expected = cpu_fit_pixel(pixel);
+            assert_eq!(actual[3], expected[3]);
             for c in 0..3 {
-                assert!(actual[c].abs_diff(rgb[c]) <= 1 && actual[c] <= actual[3]);
+                assert!(actual[c].abs_diff(expected[c]) <= 1 && actual[c] <= actual[3]);
             }
         }
+
+        let frame = odd_two_batch_frame(&limits);
+        let packed = gpu
+            .pack(&frame, limits.resources(), &CancelToken::default())
+            .unwrap();
+        assert_exact_cpu_parity(&frame, &packed);
     }
 }

@@ -646,8 +646,15 @@ fn decode_tiff_inner(
         // or a null pointer for a header-only query.
         let code = unsafe {
             vy_tiff_common_read(
-                bytes.as_ptr(), bytes.len(), directory, info.as_mut_ptr(), output, count,
-                i32::from(compact), cancelled, token,
+                bytes.as_ptr(),
+                bytes.len(),
+                directory,
+                info.as_mut_ptr(),
+                output,
+                count,
+                i32::from(compact),
+                cancelled,
+                token,
             )
         };
         codec_status(code, cancel, "TIFF pixel or header data", unsupported)
@@ -658,22 +665,40 @@ fn decode_tiff_inner(
     limits.image_bytes(info[0], info[1], 4, 4)?;
     let profile = crate::import::tiff_profile(bytes, limits)?;
     let dimensions = [info[0], info[1]];
-    let compact = prefer_compact && info[2] == 1 && info[4] == 0
-        && info[5] == 8 && info[6] == 0 && profile.is_empty();
+    let compact = prefer_compact
+        && info[2] == 1
+        && info[4] == 0
+        && info[5] == 8
+        && info[6] == 0
+        && profile.is_empty();
     let scratch = |size: usize, tile_scratch| {
-        limits.resources().scratch.reserve(size.checked_add(1 << 20)
-                .and_then(|bytes| bytes.checked_add(tile_scratch))
-                .ok_or(CoreError::SizeOverflow)?)
+        limits
+            .resources()
+            .scratch
+            .reserve(
+                size.checked_add(1 << 20)
+                    .and_then(|bytes| bytes.checked_add(tile_scratch))
+                    .ok_or(CoreError::SizeOverflow)?,
+            )
             .map_err(FormatError::from)
     };
     let compact_pixels = |offset, mut header: [u32; 8], tile_scratch| {
         let dimensions = [header[0], header[1]];
         let channels = header[7] as usize;
         let bytes = limits.image_bytes(header[0], header[1], channels, 1)?;
-        let _native = scratch(limits.image_bytes(header[0], header[1], 4, 2)?, tile_scratch)?;
+        let _native = scratch(
+            limits.image_bytes(header[0], header[1], 4, 2)?,
+            tile_scratch,
+        )?;
         let charge = limits.resources().cpu.reserve(bytes)?;
         let mut samples = vec![0u8; bytes];
-        read_samples(offset, &mut header, true, samples.as_mut_ptr().cast(), samples.len())?;
+        read_samples(
+            offset,
+            &mut header,
+            true,
+            samples.as_mut_ptr().cast(),
+            samples.len(),
+        )?;
         Ok::<_, FormatError>(ViewingPixels::Srgb8(CompactSrgb8 {
             dimensions,
             channels,
@@ -684,13 +709,17 @@ fn decode_tiff_inner(
         if let (Some(edge), Some((offset, directory))) = (fit_edge, preview) {
             let [w, h] = dimensions.map(u64::from);
             let [pw, ph] = directory.dimensions.map(u64::from);
-            if !directory.has_profile && pw < w && ph < h
-                && pw.max(ph) >= u64::from(edge) && (w * ph).abs_diff(h * pw) <= w.max(h)
+            if !directory.has_profile
+                && pw < w
+                && ph < h
+                && pw.max(ph) >= u64::from(edge)
+                && (w * ph).abs_diff(h * pw) <= w.max(h)
             {
                 if let Ok(_metadata) = limits.resources().scratch.reserve(directory.metadata) {
                     let mut header = [0; 8];
                     if read_samples(offset, &mut header, false, std::ptr::null_mut(), 0).is_ok()
-                        && header[..2] == directory.dimensions && header[2..] == info[2..]
+                        && header[..2] == directory.dimensions
+                        && header[2..] == info[2..]
                     {
                         if let Ok(pixels) = compact_pixels(offset, header, directory.tile_scratch) {
                             return Ok((pixels, dimensions));
@@ -705,25 +734,34 @@ fn decode_tiff_inner(
     let _native = scratch(size, main.tile_scratch)?;
     let charge = limits.resources().cpu.reserve(size)?;
     let mut samples = vec![0u16; size / 2];
-    read_samples(0, &mut info, false, samples.as_mut_ptr().cast(), samples.len())?;
+    read_samples(
+        0,
+        &mut info,
+        false,
+        samples.as_mut_ptr().cast(),
+        samples.len(),
+    )?;
     let other_colour = info[6] != 0 && profile.is_empty();
-    Ok((ViewingPixels::Integer(Raster {
-        width: info[0],
-        height: info[1],
-        samples: owned(samples, charge)?,
-        profile,
-        eight_bit: info[5] == 8,
-        gray: info[3] != 0,
-        orientation: info[2],
-        associated: info[4] != 0,
-        declared_srgb: false,
-        other_colour,
-        detail: format!(
-            "TIFF {}-bit {}; native decode",
-            info[5],
-            if info[3] != 0 { "gray" } else { "RGB" }
-        ),
-    }), dimensions))
+    Ok((
+        ViewingPixels::Integer(Raster {
+            width: info[0],
+            height: info[1],
+            samples: owned(samples, charge)?,
+            profile,
+            eight_bit: info[5] == 8,
+            gray: info[3] != 0,
+            orientation: info[2],
+            associated: info[4] != 0,
+            declared_srgb: false,
+            other_colour,
+            detail: format!(
+                "TIFF {}-bit {}; native decode",
+                info[5],
+                if info[3] != 0 { "gray" } else { "RGB" }
+            ),
+        }),
+        dimensions,
+    ))
 }
 
 struct TiffDirectory {
@@ -859,7 +897,9 @@ fn preflight_tiff(
         let tiled = (322..=325).any(|tag| seen[tag]);
         let (offsets, counts, tile_scratch) = if tiled {
             if segments[..2].iter().any(Option::is_some)
-                || tile_dimensions.iter().any(|&edge| edge == 0 || !edge.is_multiple_of(16))
+                || tile_dimensions
+                    .iter()
+                    .any(|&edge| edge == 0 || !edge.is_multiple_of(16))
             {
                 return Err(invalid());
             }
@@ -874,9 +914,17 @@ fn preflight_tiff(
             if expected != offsets.1 as u64 {
                 return Err(invalid());
             }
-            (offsets, segments[3].ok_or_else(invalid)?, tile_bytes as usize)
+            (
+                offsets,
+                segments[3].ok_or_else(invalid)?,
+                tile_bytes as usize,
+            )
         } else {
-            (segments[0].ok_or_else(invalid)?, segments[1].ok_or_else(invalid)?, 0)
+            (
+                segments[0].ok_or_else(invalid)?,
+                segments[1].ok_or_else(invalid)?,
+                0,
+            )
         };
         let (offset_at, offset_count, offset_type) = offsets;
         let (count_at, count_count, count_type) = counts;
@@ -1177,15 +1225,30 @@ impl CompactSrgb8 {
             let at = (y * width + x) * channels;
             let pixel = &self.samples[at..at + channels];
             if RGB {
-                return [linear[pixel[0] as usize], linear[pixel[1] as usize], linear[pixel[2] as usize], 1.0];
+                return [
+                    linear[pixel[0] as usize],
+                    linear[pixel[1] as usize],
+                    linear[pixel[2] as usize],
+                    1.0,
+                ];
             }
             let [r, g, b, a] = self.rgba(pixel);
-            [linear[r as usize], linear[g as usize], linear[b as usize], a as f32 / 255.0]
+            [
+                linear[r as usize],
+                linear[g as usize],
+                linear[b as usize],
+                a as f32 / 255.0,
+            ]
         }
     }
 
     fn full_region(&self) -> RectI {
-        RectI { x: 0, y: 0, width: self.dimensions[0], height: self.dimensions[1] }
+        RectI {
+            x: 0,
+            y: 0,
+            width: self.dimensions[0],
+            height: self.dimensions[1],
+        }
     }
 
     pub fn pack_fit(
@@ -1202,9 +1265,21 @@ impl CompactSrgb8 {
             return Ok(bytes);
         }
         if self.channels == 3 {
-            pack_reduced_srgb8(self.dimensions, dimensions, size, self.sampler::<true>(), cancel)
+            pack_reduced_srgb8(
+                self.dimensions,
+                dimensions,
+                size,
+                self.sampler::<true>(),
+                cancel,
+            )
         } else {
-            pack_reduced_srgb8(self.dimensions, dimensions, size, self.sampler::<false>(), cancel)
+            pack_reduced_srgb8(
+                self.dimensions,
+                dimensions,
+                size,
+                self.sampler::<false>(),
+                cancel,
+            )
         }
     }
 
@@ -1218,9 +1293,23 @@ impl CompactSrgb8 {
             return self.region(self.full_region(), limits, cancel);
         }
         if self.channels == 3 {
-            reduce_preview(self.dimensions, edge, RgbSpace::LinearRec709, self.sampler::<true>(), limits, cancel)
+            reduce_preview(
+                self.dimensions,
+                edge,
+                RgbSpace::LinearRec709,
+                self.sampler::<true>(),
+                limits,
+                cancel,
+            )
         } else {
-            reduce_preview(self.dimensions, edge, RgbSpace::LinearRec709, self.sampler::<false>(), limits, cancel)
+            reduce_preview(
+                self.dimensions,
+                edge,
+                RgbSpace::LinearRec709,
+                self.sampler::<false>(),
+                limits,
+                cancel,
+            )
         }
     }
 
@@ -1239,7 +1328,10 @@ impl CompactSrgb8 {
             pixels.extend_from_slice(&to_working(rgb, RgbSpace::LinearRec709));
             pixels.push(a as f32 / 255.0);
         })?;
-        Ok(LinearFrame::new(region.width, region.height, pixels, limits)?.with_reservation(charge)?)
+        Ok(
+            LinearFrame::new(region.width, region.height, pixels, limits)?
+                .with_reservation(charge)?,
+        )
     }
 
     pub fn copy_detail(
@@ -1254,7 +1346,10 @@ impl CompactSrgb8 {
         }
         let mut pixels = bytes.chunks_exact_mut(4);
         self.visit_region(region, cancel, |pixel| {
-            pixels.next().expect("validated display length").copy_from_slice(&premultiply_srgb8(pixel));
+            pixels
+                .next()
+                .expect("validated display length")
+                .copy_from_slice(&premultiply_srgb8(pixel));
         })
     }
 
@@ -1326,7 +1421,11 @@ pub(crate) fn copy_srgb8(
         return Err(CoreError::InvalidParameter("sRGB display buffer size").into());
     }
     let stride = raster.width as usize * 4;
-    for (src, dst) in raster.samples.chunks_exact(stride).zip(bytes.chunks_exact_mut(stride)) {
+    for (src, dst) in raster
+        .samples
+        .chunks_exact(stride)
+        .zip(bytes.chunks_exact_mut(stride))
+    {
         cancel.check()?;
         for (sample, pixel) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
             // Decoders expand 8-bit samples by 257. Display bytes use premultiplied sRGB.
@@ -1337,15 +1436,18 @@ pub(crate) fn copy_srgb8(
     Ok(())
 }
 
-fn region_bounds(
-    roi: RectI,
-    [width, height]: [u32; 2],
-) -> Result<[u32; 4], FormatError> {
+fn region_bounds(roi: RectI, [width, height]: [u32; 2]) -> Result<[u32; 4], FormatError> {
     let invalid = || FormatError::InvalidData("view region exceeds image bounds");
     let x0 = u32::try_from(roi.x).map_err(|_| invalid())?;
     let y0 = u32::try_from(roi.y).map_err(|_| invalid())?;
-    let x1 = x0.checked_add(roi.width).filter(|x| *x <= width).ok_or_else(invalid)?;
-    let y1 = y0.checked_add(roi.height).filter(|y| *y <= height).ok_or_else(invalid)?;
+    let x1 = x0
+        .checked_add(roi.width)
+        .filter(|x| *x <= width)
+        .ok_or_else(invalid)?;
+    let y1 = y0
+        .checked_add(roi.height)
+        .filter(|y| *y <= height)
+        .ok_or_else(invalid)?;
     Ok([x0, y0, x1, y1])
 }
 
@@ -1356,7 +1458,11 @@ pub(crate) fn crop_oriented(
     cancel: &CancelToken,
 ) -> Result<Raster, FormatError> {
     let [w, h] = [raster.width, raster.height];
-    let dimensions = if raster.orientation >= 5 { [h, w] } else { [w, h] };
+    let dimensions = if raster.orientation >= 5 {
+        [h, w]
+    } else {
+        [w, h]
+    };
     let [x0, y0, x1, y1] = region_bounds(roi, dimensions)?;
     let size = limits.image_bytes(roi.width, roi.height, 4, 2)?;
     let charge = limits.resources().cpu.reserve(size)?;
@@ -1496,7 +1602,8 @@ mod viewing_tests {
             include_bytes!("../tests/data/common-raster/grayalpha8.png").as_slice(),
         ] {
             let reference = decode_png(bytes, &limits, &cancel).unwrap();
-            let ViewingPixels::Srgb8(actual) = decode_png_viewing(bytes, &limits, &cancel).unwrap() else {
+            let ViewingPixels::Srgb8(actual) = decode_png_viewing(bytes, &limits, &cancel).unwrap()
+            else {
                 panic!("expected compact sRGB");
             };
             let [w, h] = actual.dimensions;
@@ -1518,7 +1625,9 @@ mod viewing_tests {
             let reference_crop = crop_oriented(&reference, roi, &limits, &cancel).unwrap();
             let mut detail = vec![0; reference_crop.samples.len()];
             let mut expected = detail.clone();
-            actual.copy_detail(roi, &mut detail, &limits, &cancel).unwrap();
+            actual
+                .copy_detail(roi, &mut detail, &limits, &cancel)
+                .unwrap();
             copy_srgb8(&reference_crop, &mut expected, &cancel).unwrap();
             assert_eq!(detail, expected);
         }
@@ -1527,7 +1636,10 @@ mod viewing_tests {
             include_bytes!("../tests/data/common-raster/adam7-rgba16.png").as_slice(),
             include_bytes!("../tests/data/common-raster/tagged16.png").as_slice(),
         ] {
-            assert!(matches!(decode_png_viewing(bytes, &limits, &cancel).unwrap(), ViewingPixels::Integer(_)));
+            assert!(matches!(
+                decode_png_viewing(bytes, &limits, &cancel).unwrap(),
+                ViewingPixels::Integer(_)
+            ));
         }
     }
 
@@ -1541,13 +1653,25 @@ mod viewing_tests {
             include_bytes!("../tests/data/common-raster/graya8.tiff").as_slice(),
         ] {
             let reference = decode_tiff(bytes, &limits, &cancel).unwrap();
-            let (ViewingPixels::Srgb8(actual), _) = decode_tiff_viewing(bytes, None, &limits, &cancel).unwrap() else {
+            let (ViewingPixels::Srgb8(actual), _) =
+                decode_tiff_viewing(bytes, None, &limits, &cancel).unwrap()
+            else {
                 panic!("expected compact sRGB");
             };
             assert_eq!(actual.dimensions, [reference.width, reference.height]);
-            assert_eq!(actual.samples.len() / actual.channels, reference.samples.len() / 4);
-            for (raw, rgba16) in actual.samples.chunks_exact(actual.channels).zip(reference.samples.chunks_exact(4)) {
-                assert_eq!(actual.rgba(raw).map(|v| u16::from(v) * 257).as_slice(), rgba16);
+            assert_eq!(
+                actual.samples.len() / actual.channels,
+                reference.samples.len() / 4
+            );
+            for (raw, rgba16) in actual
+                .samples
+                .chunks_exact(actual.channels)
+                .zip(reference.samples.chunks_exact(4))
+            {
+                assert_eq!(
+                    actual.rgba(raw).map(|v| u16::from(v) * 257).as_slice(),
+                    rgba16
+                );
             }
         }
         for bytes in [
@@ -1556,7 +1680,12 @@ mod viewing_tests {
             include_bytes!("../tests/data/common-raster/oriented.tiff").as_slice(),
             include_bytes!("../tests/data/common-raster/tagged16.tiff").as_slice(),
         ] {
-            assert!(matches!(decode_tiff_viewing(bytes, None, &limits, &cancel).unwrap().0, ViewingPixels::Integer(_)));
+            assert!(matches!(
+                decode_tiff_viewing(bytes, None, &limits, &cancel)
+                    .unwrap()
+                    .0,
+                ViewingPixels::Integer(_)
+            ));
         }
     }
 
@@ -1651,7 +1780,8 @@ mod viewing_tests {
             );
             for (position, pixel) in raster.samples.chunks_exact(4).enumerate() {
                 let (x, y) = ((position % 19) as u16, (position / 19) as u16);
-                let mut expected = [x, y, x ^ y, 0].map(|v| v * 257 + if bits == 16 { 3 } else { 0 });
+                let mut expected =
+                    [x, y, x ^ y, 0].map(|v| v * 257 + if bits == 16 { 3 } else { 0 });
                 expected[3] = u16::MAX;
                 assert_eq!(pixel, expected);
             }
@@ -1662,7 +1792,11 @@ mod viewing_tests {
                     panic!("expected compact tiled pixels");
                 };
                 assert_eq!(compact.dimensions, [19, 17]);
-                for (rgb, rgba) in compact.samples.chunks_exact(3).zip(raster.samples.chunks_exact(4)) {
+                for (rgb, rgba) in compact
+                    .samples
+                    .chunks_exact(3)
+                    .zip(raster.samples.chunks_exact(4))
+                {
                     assert_eq!(rgb, &[rgba[0] as u8, rgba[1] as u8, rgba[2] as u8]);
                 }
             }
@@ -1685,12 +1819,10 @@ mod viewing_tests {
             (Some(11), [19, 17], 0),
             (None, [19, 17], 0),
         ] {
-            let image = crate::import::decode_for_viewing(
-                &mut Cursor::new(&image),
-                edge,
-                &limits,
-                &cancel,
-            ).unwrap().unwrap();
+            let image =
+                crate::import::decode_for_viewing(&mut Cursor::new(&image), edge, &limits, &cancel)
+                    .unwrap()
+                    .unwrap();
             assert_eq!(image.dimensions, [19, 17]);
             assert_eq!(image.is_full_resolution(), expected == [19, 17]);
             assert_eq!(image.supports_srgb8_detail(), expected == [19, 17]);
@@ -1699,7 +1831,10 @@ mod viewing_tests {
             assert_eq!(fit.rgba[0], first_red);
         }
         let raster = decode_tiff(&image, &limits, &cancel).unwrap();
-        assert_eq!((raster.width, raster.height, raster.samples[0]), (19, 17, 0));
+        assert_eq!(
+            (raster.width, raster.height, raster.samples[0]),
+            (19, 17, 0)
+        );
         let mut truncated = image.clone();
         truncated.pop();
         let (ViewingPixels::Srgb8(fallback), _) =
@@ -1711,11 +1846,11 @@ mod viewing_tests {
         assert!(decode_tiff(&truncated, &limits, &cancel).is_ok());
 
         let primary = preflight_tiff(&image, None, &limits).unwrap().unwrap();
-        let primary_scratch = image.len() + primary.metadata + (2 << 20)
-            + primary.tile_scratch + 19 * 17 * 8;
+        let primary_scratch =
+            image.len() + primary.metadata + (2 << 20) + primary.tile_scratch + 19 * 17 * 8;
         let mut resources = limits::Resources::default();
-        resources.scratch = limits::ResourcePool::bounded_by(primary_scratch, resources.scratch)
-            .unwrap();
+        resources.scratch =
+            limits::ResourcePool::bounded_by(primary_scratch, resources.scratch).unwrap();
         let bounded = ResourceLimits::default().with_resources(resources);
         for edge in [8, 19] {
             let (ViewingPixels::Srgb8(fallback), _) =
@@ -1738,18 +1873,34 @@ mod viewing_tests {
         let limits = ResourceLimits::default();
         let cancel = CancelToken::default();
         for raster in [
-            decode_png(include_bytes!("../tests/data/common-raster/grayalpha8.png"), &limits, &cancel)
-                .unwrap(),
-            decode_tiff(include_bytes!("../tests/data/common-raster/rgba8.tiff"), &limits, &cancel)
-                .unwrap(),
+            decode_png(
+                include_bytes!("../tests/data/common-raster/grayalpha8.png"),
+                &limits,
+                &cancel,
+            )
+            .unwrap(),
+            decode_tiff(
+                include_bytes!("../tests/data/common-raster/rgba8.tiff"),
+                &limits,
+                &cancel,
+            )
+            .unwrap(),
         ] {
             let (full, _, _) = normalize(
-                &raster, &ProfilePolicy::ExplicitDefaultSRgb, &limits, &cancel, &mut Vec::new(),
-            ).unwrap();
+                &raster,
+                &ProfilePolicy::ExplicitDefaultSRgb,
+                &limits,
+                &cancel,
+                &mut Vec::new(),
+            )
+            .unwrap();
             let edge = full.width().max(full.height()) / 2;
             let reduced = preview_frame(full, edge, &limits, &cancel).unwrap();
             let streamed = preview_srgb8(&raster, edge, &limits, &cancel).unwrap();
-            assert_eq!([streamed.width(), streamed.height()], [reduced.width(), reduced.height()]);
+            assert_eq!(
+                [streamed.width(), streamed.height()],
+                [reduced.width(), reduced.height()]
+            );
             for (actual, expected) in streamed
                 .pixels()
                 .chunks_exact(4)
@@ -1770,10 +1921,14 @@ mod viewing_tests {
         let cancel = CancelToken::default();
         let policy = ProfilePolicy::ExplicitDefaultSRgb;
         for orientation in 1..=8 {
-            let samples = (0..6).flat_map(|i| {
-                [i * 4000 + 300, i * 2300, i * 847 + 657, i * 6000]
-            }).collect::<Vec<u16>>();
-            let charge = limits.resources().cpu.reserve(samples.capacity() * 2).unwrap();
+            let samples = (0..6)
+                .flat_map(|i| [i * 4000 + 300, i * 2300, i * 847 + 657, i * 6000])
+                .collect::<Vec<u16>>();
+            let charge = limits
+                .resources()
+                .cpu
+                .reserve(samples.capacity() * 2)
+                .unwrap();
             let raster = Raster {
                 width: 3,
                 height: 2,
@@ -1787,10 +1942,17 @@ mod viewing_tests {
                 other_colour: false,
                 detail: "region fixture".into(),
             };
-            let (full, _, _) = normalize(&raster, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
-            let roi = RectI { x: 1, y: 1, width: full.width() - 1, height: full.height() - 1 };
+            let (full, _, _) =
+                normalize(&raster, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
+            let roi = RectI {
+                x: 1,
+                y: 1,
+                width: full.width() - 1,
+                height: full.height() - 1,
+            };
             let region = crop_oriented(&raster, roi, &limits, &cancel).unwrap();
-            let (region, _, _) = normalize(&region, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
+            let (region, _, _) =
+                normalize(&region, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
             for y in 0..roi.height {
                 let start = (y * roi.width * 4) as usize;
                 let expected = (((y + 1) * full.width() + 1) * 4) as usize;

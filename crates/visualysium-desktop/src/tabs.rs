@@ -46,7 +46,6 @@ pub struct Tab {
     pub expected: Option<FrameIdentity>,
     pub serial: u64,
     pub opening: bool,
-    pub(crate) navigation_open: bool,
     pub saving: bool,
     pub pending_since: Option<Instant>,
     pub error: Option<String>,
@@ -83,7 +82,6 @@ impl Tab {
             expected: None,
             serial: 0,
             opening: true,
-            navigation_open: false,
             saving: false,
             pending_since: Some(Instant::now()),
             error: None,
@@ -149,11 +147,16 @@ impl Default for Tabs {
     }
 }
 impl Tabs {
+    #[cfg(test)]
     pub fn add(&mut self, title: String, path: Option<PathBuf>) -> TabId {
+        let id = self.stage(title, path);
+        self.active = Some(id);
+        id
+    }
+    pub fn stage(&mut self, title: String, path: Option<PathBuf>) -> TabId {
         let id = self.next;
         self.next += 1;
         self.items.push(Tab::loading(id, title, path));
-        self.active = Some(id);
         id
     }
     pub fn active(&self) -> Option<&Tab> {
@@ -181,20 +184,21 @@ impl Tabs {
             }
         }
     }
-    pub fn next(&mut self) {
-        if !self.items.is_empty() {
-            let at = self
-                .items
-                .iter()
-                .position(|t| Some(t.id) == self.active)
-                .unwrap_or(0);
-            self.active = Some(self.items[(at + 1) % self.items.len()].id);
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_and_rolling_back_replacement_leave_active_source_unchanged() {
+        let mut tabs = Tabs::default();
+        let source = tabs.add("source".into(), Some("source.png".into()));
+        let target = tabs.stage("replacement".into(), Some("replacement.png".into()));
+        assert_eq!(tabs.active, Some(source));
+        assert!(tabs.get_mut(target).unwrap().accepts_open(0));
+        tabs.remove(target);
+        assert_eq!(tabs.active().unwrap().source, Some("source.png".into()));
+        assert!(tabs.get_mut(target).is_none());
+    }
     #[test]
     fn independent_sessions_selection_and_closed_result_rejection() {
         let mut tabs = Tabs::default();
@@ -212,7 +216,7 @@ mod tests {
         let identity = FrameIdentity::new(a, 1, &first, None, 0);
         tabs.get_mut(a).unwrap().expected = Some(identity.clone());
         assert!(!tabs.get_mut(b).unwrap().accepts(&identity));
-        tabs.next();
+        tabs.active = Some(a);
         assert_eq!(tabs.active, Some(a));
         assert_eq!(tabs.active().unwrap().dimensions(), Some([13, 17]));
         tabs.remove(a);

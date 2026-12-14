@@ -30,6 +30,11 @@ impl AsRef<[u8]> for DisplayBytes {
 }
 
 impl DisplayFrame {
+    pub(crate) fn rgba_rows(&self) -> impl Iterator<Item = &[u8]> {
+        self.bytes
+            .chunks_exact(self.stride)
+            .map(|row| &row[..self.width as usize * 4])
+    }
     pub(crate) fn duplicate(&self) -> Result<Self, String> {
         let reservation = limits::Resources::default()
             .ui
@@ -143,7 +148,10 @@ impl DisplayFrame {
     }
 }
 pub(crate) fn display_pixel(p: &[f32]) -> [u8; 4] {
-    display_srgb8(from_working([p[0], p[1], p[2]], RgbSpace::LinearRec709), p[3])
+    display_srgb8(
+        from_working([p[0], p[1], p[2]], RgbSpace::LinearRec709),
+        p[3],
+    )
 }
 impl AsRef<[u8]> for DisplayFrame {
     fn as_ref(&self) -> &[u8] {
@@ -281,7 +289,12 @@ mod imp {
                         gtk::gsk::ScalingFilter::Nearest
                     };
                     let detail = texture_bounds(regions[0], texture);
-                    if let Some(fit) = self.fit_fallback.borrow().as_ref().filter(|_| regions[0].is_some()) {
+                    if let Some(fit) = self
+                        .fit_fallback
+                        .borrow()
+                        .as_ref()
+                        .filter(|_| regions[0].is_some())
+                    {
                         let bounds_right = bounds.x() + bounds.width();
                         let bounds_bottom = bounds.y() + bounds.height();
                         let x = detail.x().clamp(bounds.x(), bounds_right);
@@ -289,8 +302,18 @@ mod imp {
                         let right = (detail.x() + detail.width()).clamp(x, bounds_right);
                         let bottom = (detail.y() + detail.height()).clamp(y, bounds_bottom);
                         for clip in [
-                            graphene::Rect::new(bounds.x(), bounds.y(), bounds.width(), y - bounds.y()),
-                            graphene::Rect::new(bounds.x(), bottom, bounds.width(), bounds_bottom - bottom),
+                            graphene::Rect::new(
+                                bounds.x(),
+                                bounds.y(),
+                                bounds.width(),
+                                y - bounds.y(),
+                            ),
+                            graphene::Rect::new(
+                                bounds.x(),
+                                bottom,
+                                bounds.width(),
+                                bounds_bottom - bottom,
+                            ),
                             graphene::Rect::new(bounds.x(), y, x - bounds.x(), bottom - y),
                             graphene::Rect::new(right, y, bounds_right - right, bottom - y),
                         ] {
@@ -465,6 +488,16 @@ impl Canvas {
     /// Workspace publication. The caller has already verified all work identity.
     pub(crate) fn set_fit_fallback(&self, frame: Option<gdk::Texture>) {
         self.imp().fit_fallback.replace(frame);
+        self.queue_draw();
+    }
+
+    pub(crate) fn clear_editor(&self) {
+        let state = self.imp();
+        state.texture.take();
+        state.before.take();
+        state.fit_fallback.take();
+        state.dimensions.set(None);
+        state.regions.set([None; 2]);
         self.queue_draw();
     }
 
@@ -644,7 +677,12 @@ mod tests {
 
     #[test]
     fn display_matches_scalar_srgb_quantization() {
-        for rgb in [[0.5; 3], [0.03, 0.6, 0.25], [1.3, 0.26, -0.2], [0.0, 0.15, 2.1]] {
+        for rgb in [
+            [0.5; 3],
+            [0.03, 0.6, 0.25],
+            [1.3, 0.26, -0.2],
+            [0.0, 0.15, 2.1],
+        ] {
             for alpha in [0.0, 0.5, 0.9999, 1.0] {
                 let [r, g, b] = from_working(rgb, RgbSpace::Srgb)
                     .map(|v| (v.clamp(0.0, 1.0) * alpha * 255.0).round_ties_even() as u8);
@@ -679,8 +717,7 @@ mod tests {
     #[test]
     fn shared_display_bytes_hold_one_reservation_until_the_last_frame_drops() {
         let pool = limits::ResourcePool::new(4).unwrap();
-        let frame =
-            DisplayFrame::reserved(1, 1, 4, vec![0; 4], pool.reserve(4).unwrap()).unwrap();
+        let frame = DisplayFrame::reserved(1, 1, 4, vec![0; 4], pool.reserve(4).unwrap()).unwrap();
         let cached = frame.clone();
         assert_eq!(frame.as_ref().as_ptr(), cached.as_ref().as_ptr());
         drop(frame);

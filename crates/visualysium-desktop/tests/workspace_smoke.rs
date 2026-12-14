@@ -1,7 +1,7 @@
 //! Developer UI smoke for an owned private display. No hardware probe or
 //! independent integration expectation lives here.
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -44,6 +44,82 @@ fn status(window: &adw::ApplicationWindow) -> String {
         .text()
         .to_string()
 }
+
+fn check_history_shortcut(window: &adw::ApplicationWindow, undo: &gtk::Button) {
+    let toplevel = |title| {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some(title) && window.is_visible())
+            .unwrap()
+    };
+    let label = |key, modifiers| format!("Undo · {}", gtk::accelerator_get_label(key, modifiers));
+    let control = gdk::ModifierType::CONTROL_MASK;
+    let assert_hint = |operation, expected: &str| {
+        assert_eq!(
+            undo.tooltip_text().as_deref(),
+            Some(expected),
+            "Undo tooltip after {operation}"
+        );
+    };
+    let default_hint = label(gdk::Key::z, control);
+    assert_hint("opening history", &default_hint);
+    activate(window, "shortcuts");
+    let shortcuts = toplevel("Shortcuts");
+    let action_button = |caption| {
+        descendants(shortcuts.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::ListBoxRow>().ok())
+            .find_map(|row| {
+                let widgets = descendants(row.upcast_ref());
+                widgets
+                    .iter()
+                    .any(|widget| {
+                        widget
+                            .downcast_ref::<gtk::Label>()
+                            .is_some_and(|text| text.text() == "Undo")
+                    })
+                    .then(|| {
+                        widgets
+                            .into_iter()
+                            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                            .find(|button| button.label().as_deref() == Some(caption))
+                            .unwrap()
+                    })
+            })
+            .unwrap()
+    };
+    action_button("Record / Edit…").emit_clicked();
+    let capture_dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<adw::MessageDialog>().ok())
+        .find(|dialog| dialog.heading().as_deref() == Some("Press shortcut") && dialog.is_visible())
+        .unwrap();
+    let capture = capture_dialog.observe_controllers();
+    let key = gdk::Key::F9;
+    let modifiers = control | gdk::ModifierType::ALT_MASK;
+    assert!(gtk::accelerator_valid(key, modifiers));
+    assert!((0..capture.n_items()).any(|index| {
+        capture
+            .item(index)
+            .and_downcast::<gtk::EventControllerKey>()
+            .is_some_and(|keys| {
+                keys.propagation_phase() == gtk::PropagationPhase::Capture
+                    && keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &modifiers])
+            })
+    }));
+    assert!(
+        !capture_dialog.is_visible(),
+        "shortcut capture stayed open: {:?}",
+        capture_dialog.body()
+    );
+    assert_hint("recording Ctrl+Alt+F9", &label(key, modifiers));
+    action_button("Clear").emit_clicked();
+    assert_hint("clearing the binding", "Undo");
+    action_button("Reset action").emit_clicked();
+    assert_hint("resetting the binding", &default_hint);
+    shortcuts.close();
+}
 #[test]
 fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     assert_eq!(
@@ -57,6 +133,15 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let window = visualysium_desktop::create_window(&app);
     window.present();
     until(|| window.is_mapped());
+    let comparison_topbar = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "comparison-topbar")
+        .unwrap();
+    assert!(!comparison_topbar.is_mapped());
+    assert!(!window
+        .lookup_action("compare-align-centers")
+        .unwrap()
+        .is_enabled());
     let canvas = descendants(window.upcast_ref())
         .into_iter()
         .filter(|w| w.widget_name() == "editor-canvas")
@@ -74,22 +159,61 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         Some(&file.uri().to_variant()),
     )
     .unwrap();
-    until(|| canvas.texture().is_some() && status(&window).contains("Current preview"));
+    until(|| canvas.texture().is_some() && status(&window).ends_with("Unedited"));
     let opening = canvas.texture().unwrap();
     activate(&window, "actual");
     activate(&window, "pan-right");
     until(|| {
         let view = canvas.inspection_view();
-        !view.fit && view.zoom == 1. && status(&window).contains("Current preview")
+        !view.fit
+            && view.zoom == 1.
+            && canvas.texture().is_some()
+            && status(&window).ends_with("Unedited")
     });
     assert!(!window.lookup_action("wipe").unwrap().is_enabled());
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "edit-image");
     until(|| {
-        descendants(window.upcast_ref())
-            .iter()
-            .any(|w| w.widget_name() == "view-image" && w.is_mapped())
+        descendants(window.upcast_ref()).iter().any(|w| {
+            w.widget_name() == "edit-image"
+                && w.is_mapped()
+                && w.downcast_ref::<gtk::Button>()
+                    .is_some_and(|button| button.action_name().as_deref() == Some("win.viewer"))
+        })
     });
+    let coordinates = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "canvas-coordinates")
+        .unwrap()
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let controllers = canvas.observe_controllers();
+    let motion = (0..controllers.n_items())
+        .filter_map(|i| {
+            controllers
+                .item(i)?
+                .downcast::<gtk::EventControllerMotion>()
+                .ok()
+        })
+        .next()
+        .unwrap();
+    motion.emit_by_name::<()>("leave", &[]);
+    assert!(!coordinates.is_mapped(), "idle Edit has no coordinates");
+    let center = (
+        f64::from(canvas.width()) / 2.,
+        f64::from(canvas.height()) / 2.,
+    );
+    motion.emit_by_name::<()>("motion", &[&center.0, &center.1]);
+    assert!(
+        coordinates.is_mapped(),
+        "hovering the Edit canvas shows coordinates"
+    );
+    assert!(coordinates.text().starts_with("x ") && coordinates.text().contains(" · y "));
+    motion.emit_by_name::<()>("leave", &[]);
+    assert!(
+        !coordinates.is_mapped(),
+        "leaving Edit canvas unmaps coordinates"
+    );
     activate(&window, "photography");
     until(|| {
         descendants(window.upcast_ref())
@@ -108,17 +232,111 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     exposure.set_value(1.25);
     assert!(status(&window).contains("Unsaved"));
     exposure.emit_by_name::<()>("activate", &[]);
-    until(|| status(&window).contains("Current preview"));
+    until(|| {
+        canvas.texture().is_some_and(|texture| texture != opening)
+            && status(&window).ends_with("Unsaved")
+    });
     assert_ne!(
         canvas.texture().unwrap(),
         opening,
         "committed Core edit must publish a fresh texture"
     );
+    let named = |name: &str| {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .unwrap()
+    };
+    let toggle = named("edit-image").downcast::<gtk::Button>().unwrap();
+    let grip = named("comparison-wipe-grip");
+    let before = named("comparison-before-chip");
+    let after = named("comparison-after-chip");
+    let image_bar = named("image-action-bar");
+    let undo = named("image-undo").downcast::<gtk::Button>().unwrap();
+    let redo = named("image-redo").downcast::<gtk::Button>().unwrap();
+    let curves = named("image-curves");
+    let inspector = named("image-inspector-toggle");
+    assert!(image_bar.is_mapped() && curves.is_mapped() && inspector.is_mapped());
+    assert!(undo.is_sensitive() && !redo.is_sensitive());
+    check_history_shortcut(&window, &undo);
+    let controllers = canvas.observe_controllers();
+    let click = (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())
+        .find(|gesture| gesture.name().as_deref() == Some("viewer-double-click"))
+        .unwrap();
+    let click_canvas = |count| {
+        let center_x = f64::from(canvas.width()) / 2.;
+        let center_y = f64::from(canvas.height()) / 2.;
+        assert!(
+            canvas.contains(center_x, center_y),
+            "canvas must be allocated"
+        );
+        click.emit_by_name::<()>("pressed", &[&count, &center_x, &center_y]);
+        click.emit_by_name::<()>("released", &[&count, &center_x, &center_y]);
+    };
+    click_canvas(2i32);
+    assert!(
+        canvas.is_mapped() && grip.is_mapped(),
+        "Edit ignores double-click navigation"
+    );
+    assert!(grip.is_mapped() && before.is_mapped() && after.is_mapped());
+    toggle.emit_clicked();
+    until(|| toggle.action_name().as_deref() == Some("win.edit-image"));
+    assert!(image_bar.is_mapped());
+    assert!(!curves.is_mapped() && !inspector.is_mapped());
+    assert!(!undo.is_sensitive() && !redo.is_sensitive());
+    assert!(!grip.is_mapped() && !before.is_mapped() && !after.is_mapped());
+    for action in ["before", "wipe", "hold-before"] {
+        assert!(
+            !window.lookup_action(action).unwrap().is_enabled(),
+            "{action}"
+        );
+    }
+    assert_eq!(canvas.inspection_view().zoom, 1.);
+    assert!(status(&window).ends_with("Unsaved"));
+    click_canvas(1i32);
+    assert!(canvas.is_mapped());
+    click_canvas(2i32);
+    let browser_modes = named("browser-view-modes");
+    assert!(!canvas.is_mapped(), "Viewer double-click leaves the canvas");
+    until(|| browser_modes.is_mapped());
+    assert!(!image_bar.is_mapped());
+    activate(&window, "editor");
+    until(|| {
+        canvas.is_mapped()
+            && !browser_modes.is_mapped()
+            && toggle.action_name().as_deref() == Some("win.edit-image")
+            && status(&window).ends_with("Unsaved")
+    });
+    assert!(canvas.grab_focus());
+    let controllers = window.observe_controllers();
+    assert!((0..controllers.n_items())
+        .filter_map(|index| controllers
+            .item(index)
+            .and_downcast::<gtk::EventControllerKey>())
+        .filter(|controller| controller.propagation_phase() == gtk::PropagationPhase::Capture)
+        .any(|controller| {
+            controller.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::Escape, &0u32, &gdk::ModifierType::empty()],
+            )
+        }));
+    assert!(!canvas.is_mapped(), "Viewer Escape leaves the canvas");
+    until(|| browser_modes.is_mapped());
+    activate(&window, "editor");
+    until(|| toggle.is_mapped() && toggle.action_name().as_deref() == Some("win.edit-image"));
+    toggle.emit_clicked();
+    until(|| toggle.action_name().as_deref() == Some("win.viewer"));
+    assert!(!grip.is_mapped() && !before.is_mapped() && !after.is_mapped());
+    activate(&window, "wipe");
+    until(|| grip.is_mapped());
+    assert!(grip.tooltip_text().is_some_and(|text| text.contains("50%")));
     activate(&window, "duplicate");
-    until(|| status(&window).contains("Current preview"));
-    activate(&window, "undo");
-    activate(&window, "redo");
-    until(|| status(&window).contains("Current preview"));
+    until(|| canvas.texture().is_some() && status(&window).ends_with("Unsaved"));
+    undo.emit_clicked();
+    until(|| redo.is_sensitive());
+    redo.emit_clicked();
+    until(|| canvas.texture().is_some() && status(&window).ends_with("Unsaved"));
     activate(&window, "fit");
     activate(&window, "search");
     let search = gtk::Window::list_toplevels()

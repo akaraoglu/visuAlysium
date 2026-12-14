@@ -4,15 +4,10 @@ use std::{
     collections::VecDeque,
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Instant,
 };
 use visualysium_core::{limits::Resources, CancelToken};
-pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
-pub(crate) fn idle(last: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(last) >= IDLE
-}
 // The caller supplies only tiles intersecting a mapped viewport.
-pub(crate) fn visible_candidates(mut candidates: Vec<(bool, Arc<Entry>)>) -> Vec<Arc<Entry>> {
+pub(crate) fn visible_candidates(mut candidates: Vec<(u64, Arc<Entry>)>) -> Vec<Arc<Entry>> {
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
     let mut seen = std::collections::HashSet::new();
     candidates
@@ -23,8 +18,6 @@ pub(crate) fn visible_candidates(mut candidates: Vec<(bool, Arc<Entry>)>) -> Vec
 pub(crate) struct Request {
     pub serial: u64,
     pub folder: u64,
-    pub view: u64,
-    pub interaction: u64,
     pub entry: Arc<Entry>,
     pub cancel: CancelToken,
 }
@@ -53,7 +46,7 @@ impl ThumbnailWorker {
             1
         };
         let resources =
-            Resources::new(128 << 20, 64 << 20, 1, 32 << 20).expect("thumbnail resources");
+            Resources::new(128 << 20, 64 << 20, 1, 256 << 20).expect("thumbnail resources");
         let (send, jobs) = mpsc::sync_channel::<Request>(count);
         let jobs = Arc::new(Mutex::new(jobs));
         let (finish, receive) = mpsc::sync_channel(2);
@@ -97,6 +90,9 @@ impl ThumbnailWorker {
         self.pending.push_back(request);
         self.dispatch();
         true
+    }
+    pub fn can_start_visible(&self) -> bool {
+        self.send.is_some() && self.pending.is_empty() && self.active.len() < self.count
     }
     fn dispatch(&mut self) {
         while self.active.len() < self.count {
@@ -165,13 +161,11 @@ fn decode(
 mod tests {
     use super::*;
     use crate::worker::{browser_worker as bw, Completion, Job, Task, Worker};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     fn request(serial: u64) -> Request {
         Request {
             serial,
             folder: 1,
-            view: 1,
-            interaction: 1,
             entry: Arc::new(Entry {
                 path: format!("{serial}.jpg").into(),
                 name: format!("{serial}.jpg"),
@@ -189,9 +183,9 @@ mod tests {
         let visible = request(1).entry;
         let offscreen = request(2).entry;
         let ordered = visible_candidates(vec![
-            (true, visible.clone()),
-            (true, selected.clone()),
-            (false, selected.clone()),
+            (1, visible.clone()),
+            (2, selected.clone()),
+            (0, selected.clone()),
         ]);
         assert_eq!(ordered.len(), 2);
         assert_eq!(ordered[0].path, selected.path);
@@ -199,14 +193,48 @@ mod tests {
         assert!(!ordered.iter().any(|e| e.path == offscreen.path));
     }
     #[test]
-    fn idle_boundary_is_250ms() {
-        let last = Instant::now();
-        assert!(!idle(last, last + Duration::from_millis(249)));
-        assert!(idle(last, last + Duration::from_millis(250)));
-        assert!(!idle(
-            last + Duration::from_millis(200),
-            last + Duration::from_millis(251)
-        ));
+    fn saturated_worker_defers_each_visible_request_until_a_slot_drains() {
+        let (started, starts) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let mut worker = ThumbnailWorker::with_decoder(Arc::new(move |request, _| {
+            started.send(request.serial).unwrap();
+            gate.lock().unwrap().recv().unwrap();
+            request.cancel.check().unwrap();
+            Err("test completion".into())
+        }));
+        let mut visible: VecDeque<_> = (0..(worker.count as u64 + 5)).map(request).collect();
+        let mut finished = std::collections::HashSet::new();
+        let expected = visible.len();
+        while finished.len() != expected {
+            while worker.can_start_visible() {
+                let Some(next) = visible.pop_front() else {
+                    break;
+                };
+                assert!(worker.enqueue(next));
+            }
+            starts
+                .recv_timeout(Duration::from_secs(2))
+                .expect("accepted decode starts");
+            if !visible.is_empty() {
+                assert!(
+                    !worker.can_start_visible(),
+                    "visible demand stays with the caller while full"
+                );
+            }
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(done) = worker.poll() {
+                    assert!(done.request.cancel.check().is_ok());
+                    assert!(finished.insert(done.request.serial));
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(visible.is_empty());
     }
     #[test]
     fn blocked_thumbnail_does_not_block_browser_or_document_and_queues_retire_on_close() {

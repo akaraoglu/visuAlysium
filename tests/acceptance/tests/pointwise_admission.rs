@@ -306,7 +306,7 @@ impl RenderBackend for ScratchBackend {
         BackendCapabilities {
             generation: 16,
             hardware: false,
-            kernels: vec![(KernelKind::Colour, 2)],
+            kernels: vec![(KernelKind::Colour, 3)],
             max_tile_bytes: 1_048_576,
         }
     }
@@ -597,7 +597,7 @@ impl RenderBackend for ActiveUntilCancelled {
         BackendCapabilities {
             generation: 16,
             hardware: false,
-            kernels: vec![(KernelKind::Colour, 2)],
+            kernels: vec![(KernelKind::Colour, 3)],
             max_tile_bytes: 1_048_576,
         }
     }

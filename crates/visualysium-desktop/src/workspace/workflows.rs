@@ -79,16 +79,19 @@ impl Workspace {
             .child(&content)
             .build();
         root.append(&scroll);
-        let footer = form();
-        footer.set_orientation(gtk::Orientation::Horizontal);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         footer.add_css_class("utility-footer");
         let close = gtk::Button::with_label("Close");
+        close.add_css_class("suggested-action");
         let weak = dialog.downgrade();
         close.connect_clicked(move |_| {
             if let Some(d) = weak.upgrade() {
                 d.close();
             }
         });
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        footer.append(&spacer);
         footer.append(&close);
         root.append(&footer);
         dialog.set_content(Some(&root));
@@ -157,11 +160,20 @@ impl Workspace {
                 let row = gtk::ListBoxRow::new();
                 row.set_widget_name(&format!("history-state-{at}"));
                 row.set_height_request(32);
-                let text = gtk::Label::new(Some(&format!("{at} · {label}")));
+                let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let text = gtk::Label::new(Some(label));
                 text.set_xalign(0.);
+                text.set_hexpand(true);
                 text.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 text.set_tooltip_text(Some(label));
-                row.set_child(Some(&text));
+                contents.append(&text);
+                if at == capture.cursor() {
+                    row.add_css_class("current");
+                    let cue = gtk::Label::new(Some("Current"));
+                    cue.add_css_class("history-current");
+                    contents.append(&cue);
+                }
+                row.set_child(Some(&contents));
                 list.append(&row);
             }
             list.select_row(list.row_at_index(capture.cursor() as i32).as_ref());
@@ -186,7 +198,11 @@ impl Workspace {
             controls.append(&self.button(id, None));
         }
         self.layers.append(&controls);
-        self.layers.append(&self.history_list(tab));
+        let history = self.history_list(tab);
+        if history.row_at_index(1).is_none() {
+            self.layers.append(&body("No edits yet"));
+        }
+        self.layers.append(&history);
         self.layers.append(&self.button("history", None));
         self.history_revision.set(
             self.tabs
@@ -643,12 +659,12 @@ impl Workspace {
         ] {
             unavailable(&content, label, "Captured batch jobs, dispatch, output receipts and cancellation are unavailable. Local selection changes do not execute processing.");
         }
-        footer.append(&body("No jobs executed"));
+        footer.prepend(&body("No jobs executed"));
         dialog.present();
     }
     pub(super) fn recovery_dialog(self: &Rc<Self>) {
         let (dialog, content, footer) = self.workflow_window("Recovery", 960, 620);
-        content.append(&heading("Recovery scan unavailable · not scanned"));
+        content.append(&heading("Recovery hasn’t been checked yet."));
         content.append(&body("No recovery directory discovery or scan service is connected to this desktop session. This is not a “no files found” result. Original files remain accessible with Open."));
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Multiple);
@@ -698,7 +714,7 @@ impl Workspace {
         unavailable(&content, "Scan / Retry scan", "Recovery location discovery and bounded scan are not connected. No empty, loading, error or integrity result has been asserted.");
         unavailable(&content, "Select verified endpoint / Recover Readable Content / Save Preview", "A verified recovery reader and preview are required. Recovery must create a new unsaved tab; it must never overwrite the base file.");
         unavailable(
-            &footer,
+            &content,
             "Recover Selected",
             "No verified recovery sets have been selected.",
         );
@@ -709,7 +725,7 @@ impl Workspace {
                 d.close();
             }
         });
-        footer.append(&keep);
+        footer.prepend(&keep);
         unavailable(&content, "Discard Selected…", "Recovery deletion is unavailable in this task. No recovery data or originals will be deleted.");
         content.append(&body("Discard would require confirmation naming every selected set, defaulting to Keep, and excluding other live sessions. Partial tails require a last-verified-state warning before recovery."));
         dialog.present();
@@ -718,25 +734,30 @@ impl Workspace {
         self.help_dialog();
     }
     pub(super) fn about_workflow(self: &Rc<Self>) {
-        let (dialog, content, _) = self.workflow_window("About / Build and capabilities", 760, 640);
+        let (dialog, content, _) = self.workflow_window("About Visualysium", 760, 640);
         content.append(&heading(&format!(
             "Visualysium {}",
             env!("CARGO_PKG_VERSION")
         )));
-        content.append(&body(&format!(
+        content.append(&body(
+            "A desktop editor for photographs. Project license: GPL-3.0-only.",
+        ));
+        let disclosure = gtk::Expander::new(Some("Diagnostics"));
+        let diagnostics = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        disclosure.set_child(Some(&diagnostics));
+        content.append(&disclosure);
+        diagnostics.append(&body(&format!(
             "Native Rust desktop · {} · GTK {:?}\nLicense: {} · Application ID: {}",
             std::env::consts::ARCH,
             crate::app::gtk_runtime_version(),
             env!("CARGO_PKG_LICENSE"),
             crate::app::APPLICATION_ID
         )));
-        content.append(&body(&format!("Display backend: {}\nWorking document: Linear Rec.2020 f32\nPreview: approximate SDR editor rendering; output proof is not connected.", gdk::Display::default().map_or_else(|| "unavailable".into(), |d| d.type_().name().to_string()))));
+        diagnostics.append(&body(&format!("Display backend: {}\nWorking document: Linear Rec.2020 f32\nPreview: approximate SDR editor rendering; output proof is not connected.", gdk::Display::default().map_or_else(|| "unavailable".into(), |d| d.type_().name().to_string()))));
         match visualysium_formats::native_capabilities() {
-            Ok(c) => content.append(&body(&format!("Runtime registrations, not encode/decode proof:\nLibRaw {} · {} registered cameras\nlibheif {} · HEVC decode {} / encode {} · AV1 decode {} / encode {}\nGExiv2 encoded version {} · LittleCMS encoded version {}", c.libraw_version, c.libraw_camera_count, c.heif_version, c.hevc_decoder_registered, c.hevc_encoder_registered, c.av1_decoder_registered, c.av1_encoder_registered, c.metadata_version, c.lcms_version))),
-            Err(e) => content.append(&body(&format!("Native capability query failed: {e}"))),
+            Ok(c) => diagnostics.append(&body(&format!("Runtime registrations, not encode/decode proof:\nLibRaw {} · {} registered cameras\nlibheif {} · HEVC decode {} / encode {} · AV1 decode {} / encode {}\nGExiv2 encoded version {} · LittleCMS encoded version {}", c.libraw_version, c.libraw_camera_count, c.heif_version, c.hevc_decoder_registered, c.hevc_encoder_registered, c.av1_decoder_registered, c.av1_encoder_registered, c.metadata_version, c.lcms_version))),
+            Err(e) => diagnostics.append(&body(&format!("Native capability query failed: {e}"))),
         }
-        content.append(&body("Connected: native project open/save receipts; supported image import; document undo/redo; editor adjustments and view/comparison. Export proof/encoding jobs, preset library, batch dispatch, recovery scan and durable preferences are unavailable."));
-        content.append(&body("Built with GTK, libadwaita, Rust, wgpu and native format libraries. Project license: GPL-3.0-only. Detailed third-party license inventory and user-reviewed diagnostics export are not connected; no diagnostics are uploaded."));
         dialog.present();
     }
 }

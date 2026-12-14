@@ -887,7 +887,7 @@ impl RenderBackend for InspectBackend {
         BackendCapabilities {
             generation: 16,
             hardware: false,
-            kernels: vec![(KernelKind::Colour, 2), (KernelKind::Lut, 2)],
+            kernels: vec![(KernelKind::Colour, 3), (KernelKind::Lut, 3)],
             max_tile_bytes: 1_048_576,
         }
     }
@@ -1670,12 +1670,12 @@ fn native_save_never_cancels_an_uncancelled_caller_token() {
     let temp = Temp::new();
     let mut observations = vec![];
     for (tag, op) in [
-        ("supported", Op::Brightness { amount: 0.1 }),
-        ("unavailable", Op::GaussianBlur { sigma_px: 2. }),
+        ("brightness", Op::Brightness { amount: 0.1 }),
+        ("blur-blend", Op::GaussianBlur { sigma_px: 2. }),
     ] {
         let (mut doc, _store, _frame) = document(vec![0.1, 0.2, 0.3, 1.], 1);
         install(&mut doc, 0, op);
-        if tag == "unavailable" {
+        if tag == "blur-blend" {
             doc.apply(
                 doc.revision(),
                 EditCommand::SetLayer {
@@ -1704,7 +1704,10 @@ fn native_save_never_cancels_an_uncancelled_caller_token() {
                 observations.join("\n")
             );
             let inspected = oracle(&path);
-            assert_eq!(!inspected["preview"].is_null(), tag == "supported");
+            assert!(
+                !inspected["preview"].is_null(),
+                "{tag} iteration {iteration}"
+            );
         }
     }
 }

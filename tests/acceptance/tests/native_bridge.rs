@@ -23,8 +23,10 @@ fn until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let context = glib::MainContext::default();
-        while context.pending() {
-            context.iteration(false);
+        for _ in 0..8 {
+            if !context.iteration(false) {
+                break;
+            }
         }
         if ready() {
             return;
@@ -387,9 +389,13 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     let binary =
         PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("explicit target directory"))
             .join("debug/visualysium");
-    let log = fs::File::create(artifacts.join("entrypoint.log")).unwrap();
+    let photo = root.join("fixtures/images/ramp16.tiff");
+    let log_path = artifacts.join("entrypoint.log");
+    let log = fs::File::create(&log_path).unwrap();
     let mut child = Running(
         Command::new(&binary)
+            .arg(&photo)
+            .env("VISUALYSIUM_OPEN_PROBE", "1")
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -424,6 +430,13 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
             false
         }
     });
+    until(|| {
+        assert!(child.0.try_wait().unwrap().is_none(), "entry point exited");
+        fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("viewer_fit tab=") && line.contains("Some([32, 16])"))
+    });
     settle();
     let screen = Screen::capture(&id);
     fs::write(
@@ -433,6 +446,7 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     .unwrap();
     let attribution = serde_json::json!({
         "source": "actual visualysium entrypoint",
+        "photo_sha256": sha(&fs::read(&photo).unwrap()),
         "binary": binary, "binary_sha256": sha(&fs::read(&binary).unwrap()),
         "scale": scale, "window_size_physical": [screen.width, screen.height],
         "expected_size_physical": [1280 * scale, 800 * scale],
@@ -446,15 +460,14 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     .unwrap();
     println!("entrypoint capture attribution={attribution}");
     assert_eq!((screen.width, screen.height), (1280 * scale, 800 * scale));
-    // The main entry point must show the actual colour ramp, not just a mapped blank shell.
-    let coloured = (0..screen.height)
-        .flat_map(|y| (0..screen.width).map(move |x| (x, y)))
+    let coloured = (screen.height / 3..screen.height * 2 / 3)
+        .flat_map(|y| (screen.width / 4..screen.width * 3 / 4).map(move |x| (x, y)))
         .filter(|(x, y)| {
             let p = screen.pixel(*x, *y);
             p[0].abs_diff(p[1]) > 30 || p[1].abs_diff(p[2]) > 30
         })
         .count();
-    assert!(coloured > 1000, "entry point canvas ramp absent");
+    assert!(coloured > 1000, "entry point photograph absent");
     println!(
         "entrypoint={} scale={scale} window={}x{} coloured_pixels={coloured} framebuffer_sha256={}",
         binary.display(),
@@ -482,20 +495,29 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     assert_eq!(ui.used(), baseline);
     let app = visualysium_desktop::application();
     app.register(None::<&gio::Cancellable>).unwrap();
-    let window = visualysium_desktop::create_window(&app);
-    window.set_title(Some("T010 independent native acceptance"));
-    let content = window.content().unwrap().downcast::<gtk::Box>().unwrap();
-    let canvas = content.last_child().unwrap().downcast::<Canvas>().unwrap();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let canvas = Canvas::default();
+    canvas.set_vexpand(true);
+    content.append(&canvas);
     let entry = gtk::Entry::builder().enable_undo(true).build();
     let next = gtk::Button::with_label("T010 next focus");
     content.append(&entry);
     content.append(&next);
+    let window = adw::ApplicationWindow::builder()
+        .application(&app)
+        .title("T010 independent native acceptance")
+        .default_width(1280)
+        .default_height(800)
+        .content(&content)
+        .build();
     let activated = Rc::new(Cell::new(false));
     entry.connect_activate({
         let a = activated.clone();
         move |_| a.set(true)
     });
     window.present();
+    let presenter = Presenter::new(&canvas);
+    presenter.submit(visualysium_desktop::canvas::ramp).unwrap();
     until(|| window.is_mapped() && canvas.texture().is_some());
     assert_eq!(canvas.scale_factor() as usize, scale);
     let id = input(&[
@@ -507,7 +529,6 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     .trim()
     .to_owned();
     assert!(!id.contains('\n'), "one private test window");
-    let presenter = Presenter::new(&canvas);
     let initial: Vec<u8> = (0..64)
         .flat_map(|y| {
             (0..513).flat_map(move |x| {

@@ -123,8 +123,15 @@ pub enum Task {
         prepared: Option<Arc<PreparedMask>>,
     },
     Open(PathBuf),
-    ViewOpen { path: PathBuf, edge: u32, use_warm_fit: bool },
-    WarmFit { path: PathBuf, edge: u32 },
+    ViewOpen {
+        path: PathBuf,
+        edge: u32,
+        use_warm_fit: bool,
+    },
+    WarmFit {
+        path: PathBuf,
+        edge: u32,
+    },
     ViewDetail {
         source: viewing::ViewSource,
         region: crate::view::RenderRegion,
@@ -277,12 +284,12 @@ impl Worker {
                             loading_stage("worker_open", started);
                             Completion::Open(result)
                         },
-                        Task::ViewOpen { path, edge, use_warm_fit } => {
+                        Task::ViewOpen { path, edge, use_warm_fit: viewer_open } => {
                             let started = std::time::Instant::now();
-                            let result = warm_fits.open(&path, edge, use_warm_fit, &mut fit_renderer, &job.cancel).and_then(|image| {
+                            let result = warm_fits.open(&path, edge, viewer_open, &mut fit_renderer, &job.cancel).and_then(|image| {
                                 if let Some(mut image) = image {
                                     job.cancel.check().map_err(|error| error.to_string())?;
-                                    if use_warm_fit {
+                                    if viewer_open {
                                         decoded_photos.retain_folder(&path);
                                     }
                                     if let Some(pixels) = image.decoded.take() {
@@ -405,11 +412,7 @@ impl Worker {
     pub fn try_enqueue(&mut self, job: Job) -> Result<(), (Box<Job>, String)> {
         if !matches!(job.task, Task::WarmFit { .. }) {
             let keep = match &job.task {
-                Task::ViewOpen {
-                    path,
-                    edge,
-                    use_warm_fit: true,
-                } => Some((path.as_path(), *edge)),
+                Task::ViewOpen { path, edge, .. } => Some((path.as_path(), *edge)),
                 _ => None,
             };
             self.preempt_warm_fit(keep);
@@ -508,7 +511,13 @@ impl Worker {
         self.preempt_warm_fit(None);
     }
     fn preempt_warm_fit(&mut self, keep: Option<(&Path, u32)>) {
-        self.pending.retain(|job| !matches!(job.task, Task::WarmFit { .. }));
+        self.pending
+            .retain(|job| !matches!(job.task, Task::WarmFit { .. }));
+        let keep = match self.pending.front().map(|job| &job.task) {
+            Some(Task::ViewOpen { path, edge, .. }) => Some((path.as_path(), *edge)),
+            Some(_) => None,
+            None => keep,
+        };
         if let Some(active) = &self.active {
             if active
                 .warm_fit
@@ -625,7 +634,11 @@ fn prepare_viewing(
     cancel: &CancelToken,
 ) -> Result<Box<Session>, String> {
     let file = source.open()?;
-    let session = open_raster(file.try_clone().map_err(|e| e.to_string())?, cancel, ResourceLimits::default())?;
+    let session = open_raster(
+        file.try_clone().map_err(|e| e.to_string())?,
+        cancel,
+        ResourceLimits::default(),
+    )?;
     source.validate(&file)?;
     Ok(session)
 }
@@ -635,30 +648,30 @@ fn open_raster(
     cancel: &CancelToken,
     limits: ResourceLimits,
 ) -> Result<Box<Session>, String> {
-        let blobs = MemoryBlobStore::default();
-        let started = std::time::Instant::now();
-        let imported=import(&mut file,&ImportOptions {
+    let blobs = MemoryBlobStore::default();
+    let started = std::time::Instant::now();
+    let imported=import(&mut file,&ImportOptions {
             limits,profile_policy:ProfilePolicy::ExplicitDefaultSRgb,
             raw:raw::RawSettings::default(),metadata:metadata::MetadataPolicy::Keep,strict_nonfinite:true
         },&blobs,cancel).map_err(|e|format!("{e}. Available imports: JPEG/JPG (gray/RGB), PNG (8/16-bit, palette/transparency), common 8/16-bit TIFF, OpenEXR, RAW and HEIF; native projects: .vlys. Embedded ICC and supported source declarations are honored; untagged common photographs explicitly default to sRGB with a retained warning. CMYK requires prior conversion. Other unsupported RGB/gray colour declarations require conversion or explicit library assignment."))?;
-        loading_stage("read_decode_colour_stage", started);
-        let started = std::time::Instant::now();
-        let provenance = format!(
-            "{:?} · {}",
-            imported.provenance.format, imported.provenance.detail
-        );
-        let document = Document::new(imported.initial, imported.sources, HistoryLimits::default())
-            .map_err(|e| e.to_string())?;
-        let mut session = Session::new(
-            document,
-            SaveCoordinator::default(),
-            SaveOptions::default(),
-            imported.warnings,
-            provenance,
-        );
-        session.clean_opening = true;
-        loading_stage("document_session", started);
-        Ok(Box::new(session))
+    loading_stage("read_decode_colour_stage", started);
+    let started = std::time::Instant::now();
+    let provenance = format!(
+        "{:?} · {}",
+        imported.provenance.format, imported.provenance.detail
+    );
+    let document = Document::new(imported.initial, imported.sources, HistoryLimits::default())
+        .map_err(|e| e.to_string())?;
+    let mut session = Session::new(
+        document,
+        SaveCoordinator::default(),
+        SaveOptions::default(),
+        imported.warnings,
+        provenance,
+    );
+    session.clean_opening = true;
+    loading_stage("document_session", started);
+    Ok(Box::new(session))
 }
 #[cfg(test)]
 fn thumbnail(
@@ -847,14 +860,19 @@ fn render(
         let tile_y = coord.y * TILE_SIDE;
         let start_x = tile_x.max(origin[0]);
         let end_x = (tile_x + tile.width()).min(origin[0] + w);
+        if end_x <= start_x {
+            continue;
+        }
+        let row_width = (end_x - start_x) as usize * 4;
         for y in tile_y.max(origin[1])..(tile_y + tile.height()).min(origin[1] + h) {
             cancel.check().map_err(|e| e.to_string())?;
-            let row = (y - origin[1]) as usize * stride;
-            for x in start_x..end_x {
-                let at = row + (x - origin[0]) as usize * 4;
-                bytes[at..at + 4].copy_from_slice(&crate::canvas::display_pixel(
-                    tile.sample(x - tile_x, y - tile_y),
-                ));
+            let dest = (y - origin[1]) as usize * stride + (start_x - origin[0]) as usize * 4;
+            let source = ((y - tile_y) * TILE_SIDE + start_x - tile_x) as usize * 4;
+            for (output, pixel) in bytes[dest..dest + row_width]
+                .chunks_exact_mut(4)
+                .zip(tile.padded_samples()[source..source + row_width].chunks_exact(4))
+            {
+                output.copy_from_slice(&crate::canvas::display_pixel(pixel));
             }
         }
     }
@@ -906,11 +924,231 @@ mod tests {
     }
 
     #[test]
+    fn rapid_photo_render_retains_latest_job_and_rejects_stale_completion() {
+        let (mut worker, jobs, finish) = controlled_worker();
+        let mut tab = crate::tabs::Tab::loading(7, "Photo".into(), None);
+        let mut session = editor::blank(16, 16).unwrap();
+        let mut tokens = Vec::new();
+        let mut identities = Vec::new();
+        for ticket in 1..=24 {
+            session
+                .preview_photo(
+                    0,
+                    None,
+                    ops::OperationKind::Exposure {
+                        ev: ticket as f32 / 8.,
+                    },
+                )
+                .unwrap();
+            let current = session.snapshot();
+            let preview = session.preview.as_ref().map(|draft| draft.preview);
+            let identity = FrameIdentity::new(tab.id, ticket, &current, preview, 0);
+            tab.render_cancel.cancel();
+            tab.render_cancel = CancelToken::default();
+            tab.expected = Some(identity.clone());
+            tokens.push(tab.render_cancel.clone());
+            identities.push(identity.clone());
+            worker
+                .enqueue(Job {
+                    tab: tab.id,
+                    ticket,
+                    cancel: tab.render_cancel.clone(),
+                    task: Task::Render {
+                        identity,
+                        current,
+                        opening: None,
+                    },
+                })
+                .unwrap();
+        }
+        let active = jobs.try_recv().unwrap();
+        assert_eq!(active.ticket, 1);
+        assert_eq!(worker.pending.len(), 1);
+        assert!(tokens[..23].iter().all(|token| token.check().is_err()));
+        let stale = identities.remove(0);
+        finish
+            .send(Finished {
+                tab: tab.id,
+                ticket: 1,
+                completion: Completion::Render {
+                    identity: stale,
+                    frames: Err("superseded".into()),
+                },
+            })
+            .unwrap();
+        let Completion::Render { identity, .. } = worker.poll().unwrap().completion else {
+            panic!("render completion");
+        };
+        assert!(!tab.accepts(&identity));
+        worker.dispatch();
+        let latest = jobs.try_recv().unwrap();
+        assert_eq!(latest.ticket, 24);
+        assert!(latest.cancel.check().is_ok());
+        let Task::Render {
+            identity, current, ..
+        } = latest.task
+        else {
+            panic!("latest render");
+        };
+        assert!(tab.accepts(&identity));
+        assert_eq!(current.state_id, session.snapshot().state_id);
+    }
+
+    #[test]
+    #[ignore = "opt-in CPU timing probe"]
+    fn editing_latency_probe() {
+        use std::time::Instant;
+        for (width, height) in [(640, 400), (1600, 1000)] {
+            let cancel = CancelToken::default();
+            let samples = (0..width * height)
+                .flat_map(|index| {
+                    let x = (index % width) as f32 / width as f32;
+                    let y = (index / width) as f32 / height as f32;
+                    [x, y * 0.8, (x + y) * 0.35, 0.75]
+                })
+                .collect();
+            let frame =
+                LinearFrame::new(width, height, samples, &ResourceLimits::default()).unwrap();
+            let blobs = Arc::new(MemoryBlobStore::default());
+            let source = stage_frame(
+                &frame,
+                None,
+                "Editing timing".into(),
+                blobs.as_ref(),
+                &cancel,
+            )
+            .unwrap();
+            let source_id = source.id();
+            let sources = Arc::new(SourceStore::new(vec![source], blobs.clone()).unwrap());
+            let renderer = Renderer::new(
+                RendererConfig {
+                    threads: 1,
+                    preference: BackendPreference::Cpu,
+                    ..Default::default()
+                },
+                blobs,
+                None,
+            )
+            .unwrap();
+            for history in [0, 24] {
+                for family in 0..20 {
+                    let state = DocumentState::from_source(source_id, &sources).unwrap();
+                    let document =
+                        Document::new(state, sources.clone(), HistoryLimits::default()).unwrap();
+                    let mut session = Session::new(
+                        document,
+                        SaveCoordinator::default(),
+                        SaveOptions::default(),
+                        Vec::new(),
+                        "CPU probe".into(),
+                    );
+                    for step in 0..history {
+                        session
+                            .preview_photo(
+                                0,
+                                None,
+                                ops::OperationKind::Exposure {
+                                    ev: (step % 3 + 1) as f32 / 16.,
+                                },
+                            )
+                            .unwrap();
+                        session.commit().unwrap();
+                    }
+                    let start_snapshot = session.snapshot();
+                    let draw = |snapshot: &DocumentSnapshot, preview| {
+                        let identity = FrameIdentity::new(1, 1, snapshot, preview, 0);
+                        render(&renderer, snapshot, &identity, &cancel).unwrap()
+                    };
+                    let original = draw(&start_snapshot, None);
+                    let input;
+                    let mut preview_ms = None;
+                    let started = Instant::now();
+                    let final_frame = if family < 16 {
+                        let (_, op) = session.photo_operation(family, None).unwrap();
+                        let mut edit = op.kind;
+                        if let ops::OperationKind::Curves { scopes } = &mut edit {
+                            scopes[0][0].nodes.insert(1, [0.5, 0.625]);
+                        } else {
+                            let (parameter, value) = match family {
+                                5 | 7 => (0, 0.125),
+                                8 => (0, 5900.5),
+                                9 => (0, 27.125),
+                                14 => (2, 0.625),
+                                15 => (5, -0.625),
+                                _ => (0, 0.625),
+                            };
+                            editor::set_parameter(&mut edit, parameter, value).unwrap();
+                        }
+                        session.preview_photo(family, None, edit).unwrap();
+                        input = started.elapsed();
+                        let preview_start = Instant::now();
+                        let preview = draw(
+                            &session.snapshot(),
+                            session.preview.as_ref().map(|draft| draft.preview),
+                        );
+                        preview_ms = Some(preview_start.elapsed().as_secs_f64() * 1000.);
+                        let apply_start = Instant::now();
+                        session.commit().unwrap();
+                        let committed = draw(&session.snapshot(), None);
+                        assert_eq!(preview.as_ref(), committed.as_ref());
+                        (committed, apply_start.elapsed())
+                    } else {
+                        let canvas = start_snapshot.state.canvas();
+                        match family {
+                            16 => session.apply_canvas(
+                                CanvasEdit::crop_rect(
+                                    canvas,
+                                    [8., 8., f64::from(width - 8), f64::from(height - 8)],
+                                    None,
+                                )
+                                .unwrap(),
+                            ),
+                            17 => session.apply_canvas(CanvasEdit::Rotate { quarter_turns: 1 }),
+                            18 => {
+                                let mut resized = canvas.clone();
+                                resized.width /= 2;
+                                resized.height /= 2;
+                                session.apply_canvas(CanvasEdit::Resize { canvas: resized })
+                            }
+                            _ => session.apply_transform(
+                                Homography::new([1., 0., 7.25, 0., 1., 3.5, 0., 0., 1.]).unwrap(),
+                            ),
+                        }
+                        .unwrap();
+                        input = started.elapsed();
+                        let committed = draw(&session.snapshot(), None);
+                        (committed, started.elapsed())
+                    };
+                    assert_eq!(
+                        session.document.capture_project().unwrap().cursor(),
+                        history + 1
+                    );
+                    session.undo(false).unwrap();
+                    assert_eq!(session.snapshot().state_id, start_snapshot.state_id);
+                    assert_eq!(draw(&session.snapshot(), None).as_ref(), original.as_ref());
+                    session.undo(true).unwrap();
+                    assert_eq!(
+                        draw(&session.snapshot(), None).as_ref(),
+                        final_frame.0.as_ref()
+                    );
+                    let label = editor::ADJUSTMENTS
+                        .get(family as usize)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            ["Crop", "Rotate", "Resize", "Transform"][(family - 16) as usize]
+                        });
+                    eprintln!("{width}x{height} history={history:02} {label}: model_input_ms={:.3} preview_ms={preview_ms:?} apply_ms={:.3}", input.as_secs_f64() * 1000., final_frame.1.as_secs_f64() * 1000.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn foreground_open_keeps_only_an_exact_active_fit_warmup() {
-        for (path, edge, use_warm_fit, reused) in [
+        for (path, edge, viewer_open, reused) in [
             ("next.tiff", 1440, true, true),
             ("next.tiff", 2560, true, false),
-            ("next.tiff", 1440, false, false),
+            ("next.tiff", 1440, false, true),
             ("previous.png", 1440, true, false),
         ] {
             let (mut worker, jobs, done) = controlled_worker();
@@ -927,7 +1165,7 @@ mod tests {
                     task: Task::ViewOpen {
                         path: path.into(),
                         edge,
-                        use_warm_fit,
+                        use_warm_fit: viewer_open,
                     },
                 })
                 .unwrap();
@@ -944,6 +1182,30 @@ mod tests {
             assert!(worker.poll().is_none());
             assert_eq!(jobs.try_recv().unwrap().tab, 7);
         }
+    }
+
+    #[test]
+    fn comparison_batch_keeps_the_warmup_needed_by_its_first_pane() {
+        let (mut worker, jobs, _) = controlled_worker();
+        assert!(worker.warm_fit(vec!["first.tiff".into(), "unused.png".into()], 1440));
+        let warming = jobs.try_recv().unwrap();
+        for (tab, path) in [(7, "first.tiff"), (8, "second.png")] {
+            worker
+                .enqueue(Job {
+                    tab,
+                    ticket: 0,
+                    cancel: CancelToken::default(),
+                    task: Task::ViewOpen {
+                        path: path.into(),
+                        edge: 1440,
+                        use_warm_fit: false,
+                    },
+                })
+                .unwrap();
+        }
+        worker.cancel_warm_fit();
+        assert!(warming.cancel.check().is_ok());
+        assert_eq!(worker.pending.len(), 2);
     }
 
     #[test]
@@ -1033,6 +1295,251 @@ mod tests {
         );
         assert_eq!(before.as_ref(), expected.as_ref());
     }
+    #[test]
+    fn odd_fit_edges_and_offset_detail_survive_edit_and_undo() {
+        let (width, height) = (515, 259);
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let sample = |x: u32, y: u32| {
+            [
+                (x % 5) as f32 / 16.,
+                (y % 7) as f32 / 16.,
+                0.125,
+                [0.25, 0.5, 1., 0.][(x + y) as usize % 4],
+            ]
+        };
+        let pixels = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| sample(x, y)))
+            .collect();
+        let frame = LinearFrame::new(width, height, pixels, &limits).unwrap();
+        let blobs = Arc::new(MemoryBlobStore::default());
+        let record = stage_frame(
+            &frame,
+            None,
+            "Odd tile bounds".into(),
+            blobs.as_ref(),
+            &cancel,
+        )
+        .unwrap();
+        let id = record.id();
+        let sources = Arc::new(SourceStore::new(vec![record], blobs.clone()).unwrap());
+        let state = DocumentState::from_source(id, &sources).unwrap();
+        let document = Document::new(state, sources, HistoryLimits::default()).unwrap();
+        let mut session = Session::new(
+            document,
+            SaveCoordinator::default(),
+            SaveOptions::default(),
+            Vec::new(),
+            "Test".into(),
+        );
+        let renderer = Renderer::new(
+            RendererConfig {
+                preference: BackendPreference::Cpu,
+                ..Default::default()
+            },
+            blobs,
+            None,
+        )
+        .unwrap();
+        for (view_epoch, edited) in [(1, false), (2, true), (3, false)] {
+            if edited {
+                session
+                    .add_operation(ops::OperationKind::Exposure { ev: 1. })
+                    .unwrap();
+            } else if view_epoch == 3 {
+                session.undo(false).unwrap();
+            }
+            let snapshot = session.snapshot();
+            let sample = |x, y| {
+                let mut pixel = sample(x, y);
+                if edited {
+                    for value in &mut pixel[..3] {
+                        *value *= 2.;
+                    }
+                }
+                pixel
+            };
+            let mut identity = FrameIdentity::new(view_epoch, view_epoch, &snapshot, None, 0);
+            identity.region.mip = 1;
+            let fit = render(&renderer, &snapshot, &identity, &cancel).unwrap();
+            let expected: Vec<_> = (0..height)
+                .step_by(2)
+                .flat_map(|y| {
+                    (0..width).step_by(2).flat_map(move |x| {
+                        let mut sum = [0.; 4];
+                        let mut count = 0;
+                        for row in y..(y + 2).min(height) {
+                            for col in x..(x + 2).min(width) {
+                                let pixel = sample(col, row);
+                                for channel in 0..3 {
+                                    sum[channel] += f64::from(pixel[channel]) * f64::from(pixel[3]);
+                                }
+                                sum[3] += f64::from(pixel[3]);
+                                count += 1;
+                            }
+                        }
+                        let rgb = |channel: usize| {
+                            if sum[3] == 0. {
+                                0.
+                            } else {
+                                (sum[channel] / sum[3]) as f32
+                            }
+                        };
+                        crate::canvas::display_pixel(&[
+                            rgb(0),
+                            rgb(1),
+                            rgb(2),
+                            (sum[3] / f64::from(count)) as f32,
+                        ])
+                    })
+                })
+                .collect();
+            assert_eq!(fit.as_ref(), expected);
+            identity.region = crate::view::RenderRegion {
+                mip: 0,
+                roi: visualysium_core::RectI {
+                    x: 253,
+                    y: 253,
+                    width: 262,
+                    height: 6,
+                },
+            };
+            let detail = render(&renderer, &snapshot, &identity, &cancel).unwrap();
+            let expected: Vec<_> = (253..height)
+                .flat_map(|y| {
+                    (253..width).flat_map(move |x| crate::canvas::display_pixel(&sample(x, y)))
+                })
+                .collect();
+            assert_eq!(detail.as_ref(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VISUALYSIUM_LOADING_INPUTS/photo.png; developer timing probe"]
+    fn large_view_stage_probe() {
+        let folder = std::env::var_os("VISUALYSIUM_LOADING_INPUTS").expect("probe folder");
+        let edge = std::env::var("VISUALYSIUM_FIT_EDGE")
+            .map_or(1440, |value| value.parse::<u32>().unwrap());
+        let path = Path::new(&folder).join("photo.png");
+        let cancel = CancelToken::default();
+        let mut cache = viewing::WarmFits::default();
+        let mut fit = viewing::FitRenderer::new();
+        let started = std::time::Instant::now();
+        let photo = cache
+            .open(&path, edge, false, &mut fit, &cancel)
+            .unwrap()
+            .unwrap();
+        loading_stage("probe_cold_fit", started);
+        let started = std::time::Instant::now();
+        let mut region = crate::view::RenderRegion::full(photo.source.dimensions);
+        region.roi.width = region.roi.width.min(edge);
+        region.roi.height = region.roi.height.min(edge * 2 / 3);
+        let detail = viewing::detail(&photo.source, region, photo.decoded, &cancel).unwrap();
+        loading_stage("probe_first_detail", started);
+        assert!(detail
+            .frame
+            .as_ref()
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] < 255));
+        if std::env::var_os("VISUALYSIUM_FIT_ONLY").is_some() {
+            return;
+        }
+        let Opened::Editable(mut session) = open(&path, &cancel).unwrap() else {
+            panic!("editable photograph");
+        };
+        for edited in [false, true] {
+            if edited {
+                session
+                    .add_operation(ops::OperationKind::Exposure { ev: 1. })
+                    .unwrap();
+            }
+            let snapshot = session.snapshot();
+            for fit in [false, true] {
+                let renderer = Renderer::cpu(ResourceLimits::default());
+                let mut identity = FrameIdentity::new(1, 1, &snapshot, None, 0);
+                if fit {
+                    while photo.source.dimensions[0]
+                        .max(photo.source.dimensions[1])
+                        .div_ceil(1 << identity.region.mip)
+                        > edge
+                    {
+                        identity.region.mip += 1;
+                    }
+                } else {
+                    identity.region = region;
+                }
+                eprintln!(
+                    "large_view edited={edited} fit={fit} mip={}",
+                    identity.region.mip
+                );
+                let frame = render(&renderer, &snapshot, &identity, &cancel).unwrap();
+                println!("pixels={}", frame.as_ref().len() / 4);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VISUALYSIUM_LOADING_INPUTS/{photo,settle-0,settle-1,settle-2}.png"]
+    fn large_png_worker_burst_probe() {
+        use std::time::{Duration, Instant};
+        let folder = std::env::var_os("VISUALYSIUM_LOADING_INPUTS").expect("probe folder");
+        let folder = Path::new(&folder);
+        let edge = std::env::var("VISUALYSIUM_FIT_EDGE")
+            .map_or(1440, |value| value.parse::<u32>().unwrap());
+        let mut worker = Worker::new();
+        for burst in 0..3 {
+            for tap in 0..4 {
+                let tab = (burst * 5 + tap + 1) as TabId;
+                if tap != 0 {
+                    worker.cancel_tab(tab - 1);
+                }
+                let path = if tap == 3 {
+                    folder.join(format!("settle-{burst}.png"))
+                } else {
+                    folder.join("photo.png")
+                };
+                let started = Instant::now();
+                worker
+                    .enqueue(Job {
+                        tab,
+                        ticket: 0,
+                        cancel: CancelToken::default(),
+                        task: Task::ViewOpen {
+                            path: path.clone(),
+                            edge,
+                            use_warm_fit: true,
+                        },
+                    })
+                    .unwrap();
+                if tap != 3 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    let _ = worker.poll();
+                    continue;
+                }
+                loop {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "final worker open timed out"
+                    );
+                    match worker.poll() {
+                        Some(done) if done.tab == tab => {
+                            let Completion::Open(Ok(Opened::Viewing(photo))) = done.completion
+                            else {
+                                panic!("last tap must open the requested photo");
+                            };
+                            assert_eq!(photo.source.path, path);
+                            assert!(photo.fit.as_ref().chunks_exact(4).any(|p| p[3] < 255));
+                            loading_stage("probe_burst_settle", started);
+                            break;
+                        }
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            }
+        }
+    }
+
     /// Manual stage probe, deliberately without CI timing thresholds.
     #[test]
     #[ignore = "requires VISUALYSIUM_LOADING_INPUTS; records measured stage times"]

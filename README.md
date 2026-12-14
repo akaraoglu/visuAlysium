@@ -6,7 +6,7 @@ From a local desktop session, run:
 
 ```sh
 ./scripts/run-local.sh
-./scripts/run-local.sh "/path/to/photograph.exr" "/path/to/project.vlys"
+./scripts/run-local.sh "/path/to/photograph.exr"
 ./scripts/run-local.sh "/path/to/photographs/"
 ```
 
@@ -43,17 +43,18 @@ are retained. Unknown native semantics may offer an explicitly read-only
 convenience preview.
 
 Use **Open Folder** (`Ctrl+Shift+O`) or drop a local folder to enter **Browser**.
-The header's **Browser / Editor** buttons preserve folder location, selection,
-scroll and each open document. `Ctrl+L` edits the Browser location; Enter navigates
-and Escape restores the last valid path. Expand the folder tree to load one
-directory at a time. Filter filenames and file types, sort by name, size, type
-or modified time, and resize previews from 96–256 pixels. Native arrows,
-Home/End, Shift and Ctrl select files. Double-click, Enter or **Open Selected**
-opens them through the same float importer as Open. Individual errors retain the
-other documents. **Previous / Next image in folder** (`Alt+Left` / `Alt+Right`)
-follows the current sorted, filtered file list; `Ctrl+Tab` switches document tabs.
-Tabs identify files outside that filter. The menu also toggles the shared
-filmstrip, initially visible in wide windows and collapsed in narrow windows.
+Browser starts in Pictures when available. The **Places / Folders** sidebar
+provides shortcuts and a folder tree that loads one directory at a time.
+Use the Explorer-style breadcrumbs or **Back / Forward** (`Alt+Left` /
+`Alt+Right` in Browser) to navigate. `Ctrl+L` edits the location; Enter navigates
+and `Esc` restores the last confirmed location and its filename filter.
+Search by filename and click **Sort By** to sort by name, size, type or modified
+time. `Ctrl+Scroll` zooms through **Grid → List → Details** as you scroll out.
+Use arrows, Home/End, Shift and Ctrl to select files. Double-click, Enter or
+**Open Selected** opens an image through the same importer as Open. **Previous /
+Next image in folder** follows the sorted, filtered file list in Viewer. The
+menu also toggles the filmstrip, initially visible in wide windows and
+collapsed in narrow windows.
 
 Select exactly two files and choose **Compare Selected** for labelled A/B panes.
 Each pane has **Change…**, Fit, 100%, zoom and retry/cancel controls; wheel zooms,
@@ -61,9 +62,9 @@ drag or arrows pan, and Home fits. View shortcuts such as `Ctrl+0` and `Ctrl+1`
 apply to the focused comparison pane. Views fit independently for different
 dimensions. Wipe and Hold A are available for equal canvas dimensions with a
 common origin and view; no registration or pixel alignment is implied.
-Comparison pins current snapshots from already open documents, or imports the
-two chosen files in the background. Returning through Browser, Editor or the
-menu's **Comparison workspace** retains documents and comparison choices.
+Comparison pins the current snapshot when it matches a chosen file, or imports
+the chosen files in the background. Moving between Browser, the image and the
+menu's **Comparison workspace** retains the active image and comparison choices.
 Comparison and folder navigation do not add document history.
 
 Browser shows real filesystem facts and available dimensions/profile information.
@@ -93,12 +94,19 @@ camera-field retention and Keep remain unavailable. See `results/T023-common-for
 and `results/T023-common-formats-att002.md` for the corrected untagged-RGB policy
 and current development-check limitations.
 
-The editor provides independent document tabs, fit/actual/percentage zoom, pan,
-an opening-reference comparison, ordered adjustments and layers, undo/redo, and
-complete native project saving. **Save** (`Ctrl+S`) retains authoritative float
-sources and history. Numeric entries expose the full Core ranges; Enter commits
-and Escape restores. `Ctrl+K` searches the fixed action inventory and `F1`
-describes keyboard controls and unavailable features.
+Viewer and Edit share one active image. Use the header's **Edit Image** /
+**View Image** toggle to switch in place; `Esc` returns from Viewer to Browser.
+Replacing an image with unsaved work asks whether to **Save**, **Discard**, or
+**Cancel**. A failed open or cancelled Save As keeps the current image. The live
+RGB/Luma **Histogram** follows the current rendered output, and the
+**Properties** grid shows image information.
+
+Edit provides fit/actual/percentage zoom, pan, an opening-reference comparison,
+ordered adjustments and layers, undo/redo, and complete native project saving.
+**Save** (`Ctrl+S`) retains authoritative float sources and history. Numeric
+entries expose the full Core ranges; Enter commits and Escape restores.
+`Ctrl+K` searches the fixed action inventory and `F1` describes keyboard
+controls and unavailable features.
 
 The scrollable tool rail and active-tool dropdown expose Move (`V`), photography,
 curves, crop (`C`), rotate/flip/straighten, resize/transform, layers/masks, marquee

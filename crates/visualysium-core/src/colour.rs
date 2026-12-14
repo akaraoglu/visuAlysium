@@ -82,7 +82,8 @@ pub fn display_srgb8(rgb: [f32; 3], alpha: f32) -> [u8; 4] {
         let [r, g, b] = rgb.map(opaque_srgb_code);
         return [r, g, b, 255];
     }
-    let [r, g, b] = rgb.map(|v| (srgb_encode(v).clamp(0.0, 1.0) * alpha * 255.0).round_ties_even() as u8);
+    let [r, g, b] =
+        rgb.map(|v| (srgb_encode(v).clamp(0.0, 1.0) * alpha * 255.0).round_ties_even() as u8);
     [r, g, b, (alpha * 255.0).round_ties_even() as u8]
 }
 

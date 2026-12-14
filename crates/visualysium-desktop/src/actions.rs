@@ -31,7 +31,9 @@ pub const INVENTORY: &[Action] = &[
         "Ctrl+L",
         ["<Control>l"]
     ),
-    action!("folder-up", "Parent folder", "Browser", "", []),
+    action!("folder-back", "Back", "Browser", "Alt+Left", []),
+    action!("folder-forward", "Forward", "Browser", "Alt+Right", []),
+    action!("folder-up", "Parent folder", "Browser", "Alt+Up", []),
     action!("folder-refresh", "Refresh folder", "Browser", "", []),
     action!("browser-nav", "Show / hide folders", "Browser", "", []),
     action!(
@@ -96,7 +98,7 @@ pub const INVENTORY: &[Action] = &[
     action!("save", "Save", "Document", "Ctrl+S", ["<Control>s"]),
     action!(
         "save-as",
-        "Save as…",
+        "Save project as…",
         "Document",
         "Ctrl+Shift+S",
         ["<Control><Shift>s"]
@@ -116,13 +118,6 @@ pub const INVENTORY: &[Action] = &[
         "Ctrl+Q",
         ["<Control>q"]
     ),
-    action!(
-        "next",
-        "Next document",
-        "Document",
-        "Ctrl+Tab",
-        ["<Control>Tab"]
-    ),
     action!("undo", "Undo", "History", "Ctrl+Z", ["<Control>z"]),
     action!(
         "redo",
@@ -138,9 +133,9 @@ pub const INVENTORY: &[Action] = &[
         "Ctrl+K",
         ["<Control>k"]
     ),
-    action!("fit", "Fit photograph", "View", "1", ["1", "<Control>0"]),
-    action!("actual", "Actual pixels · 100%", "View", "2", ["2"]),
-    action!("toggle-actual", "Toggle fit / actual", "View", "", []),
+    action!("fit", "Fit photograph", "View", "Ctrl+0", ["<Control>0"]),
+    action!("actual", "Actual pixels · 100%", "View", "", []),
+    action!("toggle-actual", "Toggle fit / actual", "View", "1", ["1"]),
     action!(
         "zoom-in",
         "Zoom in",
@@ -155,9 +150,9 @@ pub const INVENTORY: &[Action] = &[
         "−",
         ["minus", "KP_Subtract"]
     ),
-    action!("zoom-200", "Zoom to 200%", "View", "3", ["3"]),
-    action!("zoom-300", "Zoom to 300%", "View", "4", ["4"]),
-    action!("zoom-400", "Zoom to 400%", "View", "5", ["5"]),
+    action!("zoom-200", "Zoom to 200%", "View", "2", ["2"]),
+    action!("zoom-300", "Zoom to 300%", "View", "3", ["3"]),
+    action!("zoom-400", "Zoom to 400%", "View", "4", ["4"]),
     action!(
         "pan",
         "Pan · hold Space and drag",
@@ -169,8 +164,8 @@ pub const INVENTORY: &[Action] = &[
     action!("pan-right", "Pan right", "Canvas", "→", ["Right"]),
     action!("pan-up", "Pan up", "Canvas", "↑", ["Up"]),
     action!("pan-down", "Pan down", "Canvas", "↓", ["Down"]),
-    action!("before", "Before / after", "Compare", "", []),
-    action!("wipe", "Before / after", "Compare", "", []),
+    action!("before", "Toggle opening reference", "Compare", "", []),
+    action!("wipe", "Before / after wipe", "Compare", "", []),
     action!("hold-before", "Hold opening reference", "Compare", "", []),
     action!("inspector", "Show / hide inspector", "Workspace", "", []),
     action!(
@@ -349,13 +344,13 @@ pub fn get(id: &str) -> &'static Action {
 mod tests {
     use super::*;
     #[test]
-    fn comparison_and_editor_share_five_zoom_keys_and_four_distinct_pane_keys() {
+    fn comparison_and_editor_share_zoom_keys_and_four_distinct_pane_keys() {
         for (id, key) in [
-            ("fit", "1"),
-            ("actual", "2"),
-            ("zoom-200", "3"),
-            ("zoom-300", "4"),
-            ("zoom-400", "5"),
+            ("toggle-actual", "1"),
+            ("zoom-200", "2"),
+            ("zoom-300", "3"),
+            ("zoom-400", "4"),
+            ("fit", "<Control>0"),
             ("compare-pane-1", "<Control>1"),
             ("compare-pane-2", "<Control>2"),
             ("compare-pane-3", "<Control>3"),
@@ -368,6 +363,8 @@ mod tests {
                 1
             );
         }
+        assert!(get("actual").keys.is_empty());
+        assert!(INVENTORY.iter().all(|action| !action.keys.contains(&"5")));
     }
     #[test]
     fn workflow_surfaces_are_searchable_navigation_actions() {
@@ -418,12 +415,9 @@ mod tests {
             "save",
             "save-as",
             "close",
-            "next",
-            "undo",
-            "redo",
             "search",
             "fit",
-            "actual",
+            "toggle-actual",
             "rename",
             "duplicate",
             "fullscreen",

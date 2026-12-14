@@ -31,6 +31,35 @@ fn native_edit_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         )
 }
 impl Workspace {
+    pub(super) fn update_pointer_coordinates(&self) {
+        let point = self.pointer.get().filter(|point| {
+            !self.viewer.get()
+                && self.pages.visible_child_name().as_deref() == Some("editor")
+                && self.canvas.is_mapped()
+                && self.canvas.contains(point[0], point[1])
+        });
+        if let Some(point) = point {
+            let tabs = self.tabs.borrow();
+            if let Some((tab, dimensions)) =
+                tabs.active().and_then(|tab| Some((tab, tab.dimensions()?)))
+            {
+                let [x, y] = tab.view().image_point(
+                    point,
+                    dimensions,
+                    [
+                        f64::from(self.canvas.width()),
+                        f64::from(self.canvas.height()),
+                    ],
+                    self.canvas.scale_factor(),
+                );
+                self.coordinates.set_text(&format!("x {x:.0} · y {y:.0}"));
+                self.coordinates.set_visible(true);
+                return;
+            }
+        }
+        self.coordinates.set_visible(false);
+    }
+
     pub(super) fn connect_input(self: &Rc<Self>) {
         let canvas_keys = gtk::EventControllerKey::new();
         canvas_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -63,6 +92,53 @@ impl Workspace {
             glib::Propagation::Proceed
         });
         self.canvas.add_controller(canvas_keys);
+
+        let click = gtk::GestureClick::new();
+        click.set_name(Some("viewer-double-click"));
+        click.set_button(1);
+        let double_click = Rc::new(Cell::new(None));
+        let pressed = double_click.clone();
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |_, count, x, y| {
+            pressed.set(
+                (count == 2 && weak.upgrade().is_some_and(|ui| ui.viewer.get()))
+                    .then_some((x as i32, y as i32)),
+            );
+        });
+        let stopped = double_click.clone();
+        click.connect_stopped(move |_| stopped.set(None));
+        let cancelled = double_click.clone();
+        click.connect_cancel(move |_, _| cancelled.set(None));
+        let released = double_click.clone();
+        let weak = Rc::downgrade(self);
+        click.connect_released(move |gesture, count, x, y| {
+            let Some((start_x, start_y)) = released.take() else {
+                return;
+            };
+            let Some(ui) = weak.upgrade() else { return };
+            if count != 2
+                || !ui.viewer.get()
+                || !ui.canvas.is_mapped()
+                || !ui.canvas.contains(x, y)
+                || ui.replacement_busy()
+                || ui
+                    .canvas
+                    .drag_check_threshold(start_x, start_y, x as i32, y as i32)
+                || !ui
+                    .tabs
+                    .borrow()
+                    .active()
+                    .is_some_and(|tab| tab.current.is_some() && tab.error.is_none() && !tab.opening)
+            {
+                return;
+            }
+            gesture.reset();
+            if ui.window.is_fullscreen() {
+                ui.window.unfullscreen();
+            }
+            ui.set_mode("browser");
+        });
+        self.canvas.add_controller(click);
         let region_keys = gtk::EventControllerKey::new();
         region_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
@@ -81,16 +157,88 @@ impl Workspace {
                     gtk::accelerator_parse(keybind)
                         .is_some_and(|(k, m)| k.to_lower() == key.to_lower() && m == modifiers)
                 }) {
-                    ui.browser.focus_region(
-                        gtk::prelude::GtkWindowExt::focus(&ui.window),
-                        reverse,
-                    );
+                    ui.browser
+                        .focus_region(gtk::prelude::GtkWindowExt::focus(&ui.window), reverse);
                     return glib::Propagation::Stop;
                 }
             }
             glib::Propagation::Proceed
         });
         self.browser.root.add_controller(region_keys);
+        let viewer_escape = gtk::EventControllerKey::new();
+        viewer_escape.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        viewer_escape.connect_key_pressed(move |_, key, _, _| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if key != gdk::Key::Escape
+                || !ui.viewer.get()
+                || ui.pages.visible_child_name().as_deref() != Some("editor")
+            {
+                return glib::Propagation::Proceed;
+            }
+            let mut focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
+            while let Some(widget) = focus {
+                if widget.is::<gtk::Popover>() {
+                    return glib::Propagation::Proceed;
+                }
+                focus = widget.parent();
+            }
+            if ui.window.is_fullscreen() {
+                ui.window.unfullscreen();
+            } else if ui.zoom_has_draft() {
+                ui.zoom.set_text(&format!("{:.0}", ui.zoom.value()));
+                ui.canvas.grab_focus();
+            } else {
+                ui.set_mode("browser");
+            }
+            glib::Propagation::Stop
+        });
+        self.window.add_controller(viewer_escape);
+        let browser_keys = gtk::EventControllerKey::new();
+        browser_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        browser_keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if ui.pages.visible_child_name().as_deref() != Some("browser") {
+                return glib::Propagation::Proceed;
+            }
+            let mut focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
+            while let Some(widget) = focus {
+                if widget.is::<gtk::Popover>() || widget.is::<gtk::Editable>() {
+                    return glib::Propagation::Proceed;
+                }
+                focus = widget.parent();
+            }
+            if state
+                & (gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::SUPER_MASK)
+                == gdk::ModifierType::ALT_MASK
+            {
+                match key {
+                    gdk::Key::Left => ui.folder_history(-1),
+                    gdk::Key::Right => ui.folder_history(1),
+                    gdk::Key::Up => ui.folder_up(),
+                    _ => return glib::Propagation::Proceed,
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(self);
+        browser_keys.connect_key_released(move |_, key, _, _| {
+            if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
+                if let Some(ui) = weak.upgrade() {
+                    ui.reset_smooth_browser_zoom();
+                }
+            }
+        });
+        self.window.add_controller(browser_keys);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
         let weak = Rc::downgrade(self);
@@ -113,6 +261,13 @@ impl Workspace {
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Escape {
+                if ui.window.is_fullscreen()
+                    && ui.pages.visible_child_name().as_deref() != Some("compare")
+                    && !ui.zoom_has_draft()
+                {
+                    ui.window.unfullscreen();
+                    return glib::Propagation::Stop;
+                }
                 if ui.pages.visible_child_name().as_deref() == Some("editor")
                     && ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
                 {
@@ -197,21 +352,27 @@ impl Workspace {
                 return glib::Propagation::Proceed;
             }
             if modifiers.is_empty()
-                && ui.viewer.get()
                 && ui.pages.visible_child_name().as_deref() == Some("editor")
                 && matches!(key, gdk::Key::Left | gdk::Key::Right)
             {
-                let repeating = ui.held_viewer_arrow.replace(Some(key)) == Some(key);
-                // A held key can repeat faster than the decoder. Let this
-                // frame finish before accepting another repeat, while allowing
-                // a fresh press to change direction or supersede the request.
-                if repeating
-                    && ui
-                        .tabs
-                        .borrow()
-                        .active()
-                        .is_some_and(|tab| ui.photo_is_opening(tab))
-                {
+                if gtk::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|focus| {
+                    focus.is::<gtk::Range>()
+                        || focus.is::<gtk::DropDown>()
+                        || focus.is::<gtk::CheckButton>()
+                        || focus == ui.comparison_grip
+                        || focus.is_ancestor(&ui.instrument_dock)
+                        || focus.is_ancestor(&ui.rail)
+                        || focus.is_ancestor(&ui.inspector_scroll)
+                        || focus.is_ancestor(&ui.options_slot)
+                        || ui
+                            .instruments
+                            .iter()
+                            .any(|instrument| focus.is_ancestor(&instrument.host))
+                }) {
+                    return glib::Propagation::Proceed;
+                }
+                let repeat = ui.held_viewer_arrow.replace(Some(key)) == Some(key);
+                if ui.replacement_busy() || (repeat && ui.replacement_needs_confirmation()) {
                     return glib::Propagation::Stop;
                 }
                 let id = if key == gdk::Key::Left {
@@ -233,7 +394,7 @@ impl Workspace {
                         return glib::Propagation::Proceed;
                     }
                     if ui.reason(a.id).is_none() {
-                        ui.dispatch(a.id);
+                        ui.dispatch_with_zoom_policy(a.id);
                         return glib::Propagation::Stop;
                     }
                     return glib::Propagation::Proceed;
@@ -355,24 +516,49 @@ impl Workspace {
         self.canvas.add_controller(drag);
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_enter(move |_, x, y| {
             if let Some(ui) = weak.upgrade() {
-                ui.reveal_hud();
                 ui.pointer.set(Some([x, y]));
-                ui.local_motion([x, y]);
+                ui.update_pointer_coordinates();
             }
         });
         let weak = Rc::downgrade(self);
+        let moved = double_click.clone();
+        motion.connect_motion(move |_, x, y| {
+            if let Some(ui) = weak.upgrade() {
+                if moved.get().is_some_and(|(start_x, start_y)| {
+                    ui.canvas
+                        .drag_check_threshold(start_x, start_y, x as i32, y as i32)
+                }) {
+                    moved.set(None);
+                }
+                ui.pointer.set(Some([x, y]));
+                ui.local_motion([x, y]);
+                ui.update_pointer_coordinates();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let left = double_click.clone();
         motion.connect_leave(move |_| {
+            left.set(None);
             if let Some(ui) = weak.upgrade() {
                 ui.pointer.set(None);
+                ui.update_pointer_coordinates();
             }
         });
         self.canvas.add_controller(motion);
+        let weak = Rc::downgrade(self);
+        self.canvas.connect_unmap(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.pointer.set(None);
+                ui.coordinates.set_visible(false);
+            }
+        });
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let weak = Rc::downgrade(self);
         scroll.connect_scroll(move |_, _, dy| {
             if let Some(ui) = weak.upgrade() {
+                ui.reveal_hud();
                 let anchor = ui.pointer.get();
                 ui.change_view(|v, d, size, scale| {
                     let zoom = v.factor(d, size, scale) * f64::from(scale) * (-dy * 0.15).exp();
@@ -389,6 +575,30 @@ impl Workspace {
             glib::Propagation::Proceed
         });
         self.canvas.add_controller(scroll);
+        let pinch = gtk::GestureZoom::new();
+        let last_scale = Rc::new(Cell::new(1.));
+        let start_scale = Rc::clone(&last_scale);
+        pinch.connect_begin(move |_, _| {
+            double_click.set(None);
+            start_scale.set(1.);
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_scale_changed(move |gesture, scale| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !scale.is_finite() || scale <= 0. {
+                return;
+            }
+            let relative = scale / last_scale.replace(scale);
+            let center = gesture.bounding_box_center();
+            ui.reveal_hud();
+            ui.change_view(|view, image, viewport, gtk_scale| {
+                let anchor = center.map_or([viewport[0] / 2., viewport[1] / 2.], |(x, y)| [x, y]);
+                let zoom =
+                    view.factor(image, viewport, gtk_scale) * f64::from(gtk_scale) * relative;
+                view.zoom_at(zoom, anchor, image, viewport, gtk_scale);
+            });
+        });
+        self.canvas.add_controller(pinch);
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let weak = Rc::downgrade(self);
         drop.connect_drop(move |_, value, _, _| {
@@ -414,11 +624,16 @@ impl Workspace {
             accepted
         });
         self.window.add_controller(drop);
+        self.zoom
+            .set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
         let weak = Rc::downgrade(self);
+        let last_value = Cell::new(self.zoom.value());
         self.zoom.connect_value_changed(move |spin| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.zoom_sync.get() {
-                    ui.zoom_to(spin.value() / 100.);
+                let value = spin.value();
+                let previous = last_value.replace(value);
+                if !ui.zoom_sync.get() && value != previous {
+                    ui.zoom_to(value / 100.);
                 }
             }
         });
@@ -429,7 +644,10 @@ impl Workspace {
                     let previous = spin.value();
                     spin.update();
                     if spin.value() == previous {
-                        ui.zoom_to(previous / 100.);
+                        let readout = format!("{previous:.0}");
+                        if spin.text() != readout {
+                            spin.set_text(&readout);
+                        }
                     }
                     ui.canvas.grab_focus();
                 }
@@ -441,6 +659,10 @@ impl Workspace {
         keys.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Escape {
                 if let Some(ui) = weak.upgrade() {
+                    if ui.viewer.get() {
+                        return glib::Propagation::Proceed;
+                    }
+                    ui.zoom.set_text(&format!("{:.0}", ui.zoom.value()));
                     ui.canvas.grab_focus();
                     ui.update_status();
                 }
@@ -461,6 +683,9 @@ mod tests {
             gdk::Key::space,
             gdk::Key::Left,
             gdk::Key::_1,
+            gdk::Key::_2,
+            gdk::Key::_3,
+            gdk::Key::_4,
             gdk::Key::minus,
             gdk::Key::Tab,
             gdk::Key::Return,

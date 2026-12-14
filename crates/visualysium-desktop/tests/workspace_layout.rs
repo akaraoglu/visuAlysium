@@ -135,6 +135,125 @@ fn fits_horizontally(widget: &impl IsA<gtk::Widget>, viewport: &gtk::Widget) -> 
     })
 }
 
+fn named(root: &gtk::Widget, name: &str) -> gtk::Widget {
+    descendants(root)
+        .into_iter()
+        .find(|widget| widget.widget_name() == name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn check_secondary_strip(
+    window: &adw::ApplicationWindow,
+    bar: &gtk::Widget,
+    first: &gtk::Widget,
+    previous: &gtk::Widget,
+    last: &gtk::Widget,
+) -> bool {
+    let scroll = bar.first_child().unwrap().next_sibling().unwrap();
+    let scroll = scroll.downcast::<gtk::ScrolledWindow>().unwrap();
+    let viewport = scroll.child().unwrap();
+    let adjustment = scroll.hadjustment();
+    let arrow = |direction| {
+        named(bar, &format!("{}-scroll-{direction}", bar.widget_name()))
+            .downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let (back, forward) = (arrow("back"), arrow("forward"));
+    let client = window.content().unwrap();
+    let observed = || {
+        format!(
+            "client={} bar={} viewport={} value={} upper={} page={} focus={:?}",
+            client.width(),
+            bar.width(),
+            viewport.width(),
+            adjustment.value(),
+            adjustment.upper(),
+            adjustment.page_size(),
+            gtk::prelude::GtkWindowExt::focus(window).map(|widget| widget.widget_name())
+        )
+    };
+    let traverse = |direction, target: &gtk::Widget| {
+        for _ in 0..16 {
+            assert!(bar.child_focus(direction), "{direction:?}: {}", observed());
+            let focused = gtk::prelude::GtkWindowExt::focus(window).expect("strip focus target");
+            until(
+                "Tab fully reveals the focused strip control",
+                || focused.has_focus() && fits_horizontally(&focused, &viewport),
+                observed,
+            );
+            if &focused == target {
+                return;
+            }
+        }
+        panic!(
+            "{direction:?} did not reach {}: {}",
+            target.widget_name(),
+            observed()
+        );
+    };
+    use gtk::DirectionType::{TabBackward, TabForward};
+    let (forward_sign, to_last, to_previous) = if bar.direction() == gtk::TextDirection::Rtl {
+        (-1., TabBackward, TabForward)
+    } else {
+        (1., TabForward, TabBackward)
+    };
+    let mut exercised_overflow = false;
+    for width in [900, 1024, 1280, 900] {
+        let had_focus = last.has_focus();
+        size_client(window, &client, width, 800, observed);
+        if had_focus {
+            until(
+                "end focus preserved and fully exposed after resize",
+                || last.has_focus() && fits_horizontally(last, &viewport),
+                observed,
+            );
+        }
+        adjustment.set_value(if forward_sign > 0. {
+            adjustment.lower()
+        } else {
+            adjustment.upper() - adjustment.page_size()
+        });
+        until(
+            "leading endpoint fully exposed",
+            || fits_horizontally(first, &viewport),
+            observed,
+        );
+        if !fits_horizontally(last, &viewport) {
+            exercised_overflow = true;
+            assert!(
+                forward.is_mapped() && forward.is_sensitive(),
+                "{}",
+                observed()
+            );
+            for (arrow, endpoint, sign) in [
+                (&forward, last, forward_sign),
+                (&back, first, -forward_sign),
+            ] {
+                let mut steps = 0;
+                while arrow.is_sensitive() {
+                    let before = adjustment.value();
+                    arrow.emit_clicked();
+                    until(
+                        "chevron advances",
+                        || (adjustment.value() - before) * sign > 0.5,
+                        observed,
+                    );
+                    steps += 1;
+                    assert!(steps < 32, "chevron stalled: {}", observed());
+                }
+                assert!(fits_horizontally(endpoint, &viewport), "{}", observed());
+            }
+        } else {
+            assert!(!back.is_mapped() && !forward.is_mapped(), "{}", observed());
+        }
+        assert!(previous.grab_focus(), "{}", observed());
+        traverse(to_last, last);
+        traverse(to_previous, previous);
+        traverse(to_last, last);
+    }
+    exercised_overflow
+}
+
 fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
     let adjustment = scroll.hadjustment();
     adjustment.value().abs() <= 1.
@@ -152,19 +271,356 @@ fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
 }
 
 fn instrument_option(host: &gtk::Widget, label: &str) {
-    let menu = descendants(host)
+    let command = descendants(host)
         .into_iter()
-        .filter_map(|w| w.downcast::<gtk::MenuButton>().ok())
-        .find(|b| b.tooltip_text().as_deref() == Some("Instrument options"))
+        .find(|widget| widget.widget_name() == "instrument-expand")
+        .unwrap()
+        .downcast::<gtk::Button>()
         .unwrap();
-    let popover = menu.popover().unwrap();
-    popover.popup();
-    let command = descendants(popover.upcast_ref())
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| b.label().as_deref() == Some(label))
-        .unwrap();
+    assert_eq!(command.tooltip_text().as_deref(), Some(label));
     command.emit_clicked();
+}
+
+fn ramp_properties_visible(host: &gtk::Widget) -> bool {
+    let Some(grid) = descendants(host)
+        .into_iter()
+        .find(|widget| widget.widget_name() == "image-properties" && widget.is_mapped())
+        .and_downcast::<gtk::Grid>()
+    else {
+        return false;
+    };
+    let fact = |column, row| {
+        grid.child_at(column, row)
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+    };
+    fact(0, 0) == "File"
+        && Path::new(fact(1, 0).as_str()).file_name() == Some("ramp16.tiff".as_ref())
+        && fact(0, 1) == "Dimensions"
+        && fact(1, 1) == "32 × 16 px"
+}
+
+fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk::Revealer) {
+    let window = visualysium_desktop::create_window(app);
+    let widgets = descendants(window.upcast_ref());
+    let comparison_topbar = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "comparison-topbar")
+        .unwrap();
+    let comparison_zoom = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "comparison-zoom-bar")
+        .unwrap();
+    let image_bar = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "image-action-bar")
+        .unwrap();
+    assert!(!image_bar.is_visible());
+    assert!(image_bar.has_css_class("secondary-action-bar"));
+    let image_controls = descendants(image_bar);
+    for name in [
+        "image-undo",
+        "image-redo",
+        "image-histogram",
+        "image-properties-toggle",
+        "image-curves",
+        "image-guides",
+        "image-pin-zoom",
+        "image-reset-layout",
+        "image-inspector-toggle",
+    ] {
+        assert_eq!(
+            image_controls
+                .iter()
+                .filter(|widget| widget.widget_name() == name)
+                .count(),
+            1,
+            "{name} must appear exactly once in the image action bar",
+        );
+    }
+    assert!(comparison_topbar.has_css_class("secondary-action-bar"));
+    assert!(!comparison_topbar.is_visible());
+    assert_eq!(comparison_zoom.halign(), gtk::Align::Center);
+    assert!(comparison_zoom.has_css_class("comparison-hud"));
+    assert!(descendants(comparison_topbar)
+        .into_iter()
+        .all(|widget| !widget.is::<gtk::MenuButton>()));
+    for retired in [
+        "comparison-add",
+        "comparison-reset",
+        "comparison-reset-fit",
+        "comparison-align",
+        "comparison-zoom-menu",
+        "comparison-zoom-range",
+        "instruments-menu",
+        "viewer-zoom-menu",
+        "viewer-zoom-range",
+    ] {
+        assert!(widgets.iter().all(|widget| widget.widget_name() != retired));
+    }
+    let canvas = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "editor-canvas")
+        .and_then(|widget| widget.clone().downcast::<Canvas>().ok())
+        .unwrap();
+    let hud = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "zoom-hud")
+        .cloned()
+        .and_downcast::<gtk::Revealer>()
+        .unwrap();
+    window.present();
+    let file = gio::File::for_path(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff"),
+    );
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.open-file",
+        Some(&file.uri().to_variant()),
+    )
+    .unwrap();
+    until(
+        "Viewer preview",
+        || canvas.texture().is_some(),
+        || format!("mapped={}", canvas.is_mapped()),
+    );
+    assert!(image_bar.is_mapped());
+    assert!(descendants(image_bar)
+        .iter()
+        .filter(|widget| matches!(
+            widget.widget_name().as_str(),
+            "image-curves" | "image-inspector-toggle"
+        ))
+        .all(|widget| !widget.is_mapped()));
+    (window, canvas, hud)
+}
+
+fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
+    let original_direction = gtk::Widget::default_direction();
+    if std::env::var_os("VISUALYSIUM_T112_RTL").is_some() {
+        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+    }
+    let (window, _, _) = viewer_window(app);
+    let root = window.upcast_ref();
+    activate(&window, "edit-image");
+    let inspector = named(root, "image-inspector-toggle");
+    until(
+        "Edit secondary strip",
+        || inspector.is_mapped(),
+        || "inspector action not mapped".into(),
+    );
+    let bar = named(root, "image-action-bar");
+    let first = named(root, "image-undo");
+    let reset = named(root, "image-reset-layout");
+    check_secondary_strip(&window, &bar, &first, &reset, &inspector);
+    reset.clone().downcast::<gtk::Button>().unwrap().set_label(
+        "Restore the original arrangement of all workspace controls, secondary actions and inspector panels",
+    );
+    assert!(
+        check_secondary_strip(&window, &bar, &first, &reset, &inspector),
+        "long Edit label must exercise overflow"
+    );
+
+    activate(&window, "browser");
+    activate(&window, "location");
+    let location = named(root, "browser-location")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/images")
+        .canonicalize()
+        .unwrap();
+    location.set_text(folder.to_str().unwrap());
+    location.emit_by_name::<()>("activate", &[]);
+    let grid = named(root, "browser-grid")
+        .downcast::<gtk::GridView>()
+        .unwrap();
+    until(
+        "Compare fixtures loaded",
+        || {
+            location.text().as_str() == folder.to_str().unwrap()
+                && grid.model().is_some_and(|model| model.n_items() >= 5)
+        },
+        || location.text().to_string(),
+    );
+    let selection = grid.model().unwrap();
+    assert!(selection.select_range(2, 2, true));
+    until(
+        "Compare action ready",
+        || {
+            window
+                .lookup_action("compare-selected")
+                .unwrap()
+                .is_enabled()
+        },
+        || format!("selection={:?}", selection.selection()),
+    );
+    activate(&window, "compare-selected");
+    let direction = named(root, "comparison-overlay-right")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    until(
+        "two Compare previews ready",
+        || direction.is_mapped() && direction.is_sensitive(),
+        || "opacity direction unavailable".into(),
+    );
+    let bar = named(root, "comparison-topbar");
+    let first = named(root, "comparison-return");
+    let previous = named(root, "comparison-histogram");
+    let smoothing = named(root, "comparison-smoothing")
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    check_secondary_strip(&window, &bar, &first, &previous, smoothing.upcast_ref());
+    smoothing.set_label(Some(
+        "Smooth preview interpolation for all photos in this comparison",
+    ));
+    assert!(
+        check_secondary_strip(&window, &bar, &first, &previous, smoothing.upcast_ref()),
+        "long Compare label must exercise overflow"
+    );
+    window.close();
+    gtk::Widget::set_default_direction(original_direction);
+}
+
+fn check_viewer_zoom_enter_and_idle_hud(
+    window: &adw::ApplicationWindow,
+    canvas: &Canvas,
+    hud: &gtk::Revealer,
+) {
+    let widgets = descendants(hud.upcast_ref());
+    let zoom = widgets
+        .iter()
+        .find_map(|widget| widget.downcast_ref::<gtk::SpinButton>())
+        .unwrap();
+    let preset = |action| {
+        widgets
+            .iter()
+            .find_map(|widget| {
+                let button = widget.downcast_ref::<gtk::Button>()?;
+                (button.action_name().as_deref() == Some(action)).then_some(button)
+            })
+            .unwrap()
+    };
+    let canvas_focused =
+        || gtk::prelude::GtkWindowExt::focus(window).is_some_and(|focus| focus == *canvas);
+    for (action, draft, selected) in [("fit", "0", "win.fit"), ("actual", "100", "win.actual")] {
+        activate(window, action);
+        assert!(canvas.grab_focus());
+        activate(window, "focus-next");
+        until(
+            "HUD revealed",
+            || hud.is_child_revealed(),
+            || hud.reveals_child().to_string(),
+        );
+        assert!(zoom.grab_focus());
+        let previous = canvas.inspection_view();
+        assert_eq!(previous.fit, action == "fit");
+        assert!(preset(selected).has_css_class("checked-preset"));
+        let formatted = zoom.text();
+        zoom.set_text(draft);
+        assert_eq!(zoom.text(), draft);
+        zoom.emit_by_name::<()>("activate", &[]);
+        assert_eq!(canvas.inspection_view(), previous);
+        assert_eq!(zoom.text(), formatted);
+        assert!(preset(selected).has_css_class("checked-preset"));
+        assert!(canvas_focused());
+    }
+    activate(window, "focus-next");
+    assert!(zoom.grab_focus());
+    zoom.set_text("150");
+    zoom.emit_by_name::<()>("activate", &[]);
+    assert_eq!(canvas.inspection_view().zoom, 1.5);
+    assert!(!canvas.inspection_view().fit);
+    assert!(canvas_focused());
+    assert!(hud.reveals_child());
+    until(
+        "unfocused, unhovered Viewer HUD hides after idle timeout",
+        || !hud.reveals_child() && !hud.is_child_revealed(),
+        || {
+            format!(
+                "canvas focus={}, HUD revealed={}",
+                canvas_focused(),
+                hud.is_child_revealed()
+            )
+        },
+    );
+    activate(window, "fit");
+    activate(window, "focus-next");
+    assert!(canvas.grab_focus());
+}
+
+fn check_viewer_fullscreen_edge_exit_restores_focus(app: &adw::Application) {
+    let (window, canvas, hud) = viewer_window(app);
+    until(
+        "window manager activates the Viewer",
+        || window.is_active(),
+        || {
+            format!(
+                "mapped={}, active={}",
+                window.is_mapped(),
+                window.is_active()
+            )
+        },
+    );
+    let zoom = descendants(hud.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::SpinButton>().ok())
+        .unwrap();
+    activate(&window, "focus-next");
+    until(
+        "HUD revealed",
+        || hud.is_child_revealed(),
+        || hud.reveals_child().to_string(),
+    );
+    assert!(zoom.grab_focus());
+    let prior_focus = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+    let overlay = canvas.ancestor(gtk::Overlay::static_type()).unwrap();
+    let exit = descendants(&overlay)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.tooltip_text().as_deref() == Some("Exit fullscreen (F11 or Escape)"))
+        .unwrap();
+    let controllers = overlay.observe_controllers();
+    let motion = (0..controllers.n_items())
+        .find_map(|index| {
+            controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerMotion>()
+        })
+        .unwrap();
+    activate(&window, "fullscreen");
+    until(
+        "fullscreen state and canvas focus",
+        || window.is_fullscreen() && canvas.has_focus() && !exit.is_visible(),
+        || {
+            format!(
+                "fullscreen={}, canvas focus={}",
+                window.is_fullscreen(),
+                canvas.has_focus()
+            )
+        },
+    );
+    let center = f64::from(overlay.width()) / 2.;
+    motion.emit_by_name::<()>("motion", &[&center, &6f64]);
+    assert!(exit.is_visible());
+    exit.emit_clicked();
+    until(
+        "fullscreen edge exit restores pre-fullscreen focus",
+        || {
+            !window.is_fullscreen()
+                && !exit.is_visible()
+                && gtk::prelude::GtkWindowExt::focus(&window).as_ref() == Some(&prior_focus)
+        },
+        || {
+            format!(
+                "fullscreen={}, focus={:?}",
+                window.is_fullscreen(),
+                gtk::prelude::GtkWindowExt::focus(&window)
+            )
+        },
+    );
+    window.close();
 }
 
 #[test]
@@ -259,12 +715,19 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         || {
             canvas.texture().is_some()
                 && descendants(window.upcast_ref()).iter().any(|w| {
-                    w.downcast_ref::<gtk::Label>()
-                        .is_some_and(|l| l.text().contains("Current preview"))
+                    w.widget_name() == "document-status"
+                        && w.downcast_ref::<gtk::Label>()
+                            .is_some_and(|l| l.text().ends_with("Unedited"))
                 })
         },
         observed,
     );
+    assert!(descendants(&client)
+        .iter()
+        .all(|w| !w.has_css_class("document-tab")));
+    assert!(!descendants(&client)
+        .iter()
+        .any(|w| { w.has_css_class("document-tabs") && w.is_mapped() }));
     size_client(&window, &client, 1280, 800, observed);
     if let Ok(scale) = std::env::var("GDK_SCALE") {
         assert_eq!(canvas.scale_factor(), scale.parse::<i32>().unwrap());
@@ -272,8 +735,9 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     let hud = descendants(&client)
         .into_iter()
         .find(|w| w.widget_name() == "zoom-hud")
+        .and_downcast::<gtk::Revealer>()
         .unwrap();
-    let zoom = descendants(&hud)
+    let zoom = descendants(hud.upcast_ref())
         .into_iter()
         .find_map(|w| w.downcast::<gtk::SpinButton>().ok())
         .unwrap();
@@ -285,9 +749,28 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .iter()
         .find(|w| w.has_css_class("workspace-header"))
         .unwrap();
+    let status_bar = widgets
+        .iter()
+        .find(|w| w.has_css_class("status-bar"))
+        .unwrap();
     until(
         "compact native header and navigation HUD",
-        || header.height() <= 48 && hud.width() <= 440 && hud.height() <= 44,
+        || {
+            let gap = bounds(status_bar, &client).unwrap().y()
+                - (bounds(&hud, &client).unwrap().y() + hud.height() as f32);
+            header.height() <= 48
+                && hud.width() <= 440
+                && (42..=44).contains(&hud.height())
+                && (gap - 16.).abs() <= 1.
+                && descendants(hud.upcast_ref())
+                    .iter()
+                    .filter(|widget| {
+                        widget.is_mapped()
+                            && (widget.is::<gtk::Button>()
+                                || widget == &&zoom.clone().upcast::<gtk::Widget>())
+                    })
+                    .all(|widget| widget.width() >= 32 && widget.height() >= 32)
+        },
         || {
             format!(
                 "header={}x{} HUD={}x{}",
@@ -299,21 +782,20 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         },
     );
     assert_eq!(
-        descendants(&hud)
+        descendants(hud.upcast_ref())
             .iter()
             .filter(|w| w.is::<gtk::Button>() && w.is_ancestor(&zoom))
             .count(),
         2,
         "the native percentage control provides one stepper pair"
     );
-    assert!(!descendants(&hud)
-        .iter()
-        .any(
-            |w| w.downcast_ref::<gtk::Button>().is_some_and(|b| matches!(
-                b.action_name().as_deref(),
-                Some("win.zoom-in" | "win.zoom-out")
-            ))
-        ));
+    assert!(!descendants(hud.upcast_ref()).iter().any(|w| w
+        .downcast_ref::<gtk::Button>()
+        .is_some_and(|b| matches!(
+            b.action_name().as_deref(),
+            Some("win.zoom-in" | "win.zoom-out")
+        ))));
+    check_viewer_zoom_enter_and_idle_hud(&window, &canvas, &hud);
     let undo = window.lookup_action("undo").unwrap().is_enabled();
     let tab_count = descendants(&client)
         .iter()
@@ -346,16 +828,15 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .find(|w| w.widget_name() == "properties-instrument")
         .unwrap();
     until("real properties host", || properties.is_mapped(), observed);
-    assert!(descendants(&properties)
-        .iter()
-        .filter_map(|w| w.downcast_ref::<gtk::Label>())
-        .any(|l| l.text().contains("pixels") && l.text().contains("ramp16.tiff")));
+    assert!(ramp_properties_visible(&properties));
     // Explicit collapse survives hide/reopen and opening another instrument.
     // Hidden shells must retain the user's choice; reopening can still expose
     // the actual facts through Expand, rather than a title-only substitute.
     instrument_option(&properties, "Collapse");
     activate(&window, "properties");
-    zoom.grab_focus();
+    activate(&window, "focus-next");
+    until("HUD revealed for zoom focus", || zoom.is_mapped(), observed);
+    assert!(zoom.grab_focus());
     activate(&window, "properties");
     assert!(!descendants(&properties)
         .iter()
@@ -363,15 +844,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     instrument_option(&properties, "Expand");
     until(
         "expanded properties expose real source facts",
-        || {
-            descendants(&properties).iter().any(|w| {
-                w.widget_name() == "image-properties"
-                    && w.is_mapped()
-                    && w.downcast_ref::<gtk::Label>().is_some_and(|l| {
-                        l.text().contains("pixels") && l.text().contains("ramp16.tiff")
-                    })
-            })
-        },
+        || ramp_properties_visible(&properties),
         observed,
     );
     activate(&window, "properties");
@@ -411,7 +884,13 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         tab_count
     );
     assert_eq!(window.lookup_action("undo").unwrap().is_enabled(), undo);
-    for (width, height, panel_width) in [(1280, 800, 304), (1919, 1080, 328), (1920, 1080, 328)] {
+    let (wide, tall) = if window.scale_factor() == 2 {
+        (1900, 1060)
+    } else {
+        (1920, 1080)
+    };
+    for (width, height, panel_width) in [(1280, 800, 304), (wide - 1, tall, 328), (wide, tall, 328)]
+    {
         size_client(&window, &client, width, height, observed);
         until(
             &format!("wide client {width}x{height}, inspector {panel_width}"),
@@ -429,6 +908,17 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             .into_iter()
             .find_map(|w| w.downcast::<gtk::StackSwitcher>().ok())
             .unwrap();
+        assert!(
+            (34..=38).contains(&switcher.height()),
+            "36px inspector tabs"
+        );
+        for tool in descendants(rail)
+            .into_iter()
+            .filter(|widget| widget.is::<gtk::Button>() && widget.is_mapped())
+        {
+            assert!(fits_horizontally(&tool, rail));
+            assert!((36.0..=38.0).contains(&bounds(&tool, rail).unwrap().height()));
+        }
         let pages = switcher.stack().unwrap();
         let selected_action = pages
             .child_by_name("selected-action")
@@ -468,7 +958,11 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::ToggleButton>().ok())
                 .collect::<Vec<_>>();
-            assert_eq!(tabs.len(), 2, "Selected action and History are the only tabs");
+            assert_eq!(
+                tabs.len(),
+                2,
+                "Selected action and History are the only tabs"
+            );
             assert_eq!(
                 pages
                     .page(&pages.child_by_name("selected-action").unwrap())
@@ -539,6 +1033,15 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                             "approved compact scalar rhythm, got {}px",
                             row.height()
                         );
+                        assert!(fits_horizontally(&row, inspector_scroll.upcast_ref()));
+                        let scale = descendants(&row)
+                            .into_iter()
+                            .find(|widget| widget.is::<gtk::Scale>())
+                            .unwrap();
+                        assert!(
+                            scale.height() >= 32
+                                && fits_horizontally(&scale, inspector_scroll.upcast_ref())
+                        );
                     }
                     let target = controls
                         .iter()
@@ -586,7 +1089,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             assert!(grip.is_mapped() && fits_horizontally(&grip, &client));
             activate(&window, "wipe");
         }
-        if width == 1280 || width == 1920 {
+        if width == 1280 || width == wide {
             // The viewport and its actual controls must both fit the dock.
             for id in [
                 "crop",
@@ -779,6 +1282,9 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     );
     assert!(split.sidebar().is_none(), "{}", observed());
     activate(&window, "browser");
+    assert!(descendants(window.upcast_ref())
+        .iter()
+        .any(|w| w.widget_name() == "browser-view-modes" && w.is_mapped()));
     let grid = descendants(window.upcast_ref())
         .into_iter()
         .find(|w| w.widget_name() == "browser-grid")
@@ -795,7 +1301,19 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .into_iter()
         .find(|w| w.widget_name() == "browser-selection-actions")
         .unwrap();
-    for (width, height, left) in [(1280, 800, 280), (1920, 1080, 320), (1024, 700, 248)] {
+    let model = grid
+        .clone()
+        .downcast::<gtk::GridView>()
+        .unwrap()
+        .model()
+        .unwrap();
+    model.unselect_all();
+    for (width, height, left) in [
+        (1280, 800, 280),
+        (wide, tall, 320),
+        (1024, 700, 248),
+        (960, 700, 248),
+    ] {
         size_client(&window, &client, width, height, observed);
         until(
             "Browser native tree over preview and compact grid",
@@ -806,8 +1324,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                     && grid.width() > tree_preview.width()
                     && preview.is_mapped()
                     && fits_horizontally(&preview, &tree_preview)
-                    && selection_bar.is_mapped()
-                    && selection_bar.height() >= 36
+                    && !selection_bar.is_mapped()
             },
             || {
                 format!(
@@ -820,19 +1337,52 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             },
         );
     }
-    size_client(&window, &client, 960, 700, observed);
     until(
-        "narrow Browser collapses the single sidebar",
-        || !tree_preview.is_mapped(),
+        "Browser indexes the open photograph's folder",
+        || model.n_items() > 0,
         observed,
     );
+    let valid = (0..model.n_items())
+        .find(|position| {
+            model.select_item(*position, true);
+            window.lookup_action("open-selected").unwrap().is_enabled()
+        })
+        .expect("eligible photograph in Browser model");
+    model.select_item(valid, true);
+    until(
+        "Selection dock maps for an image",
+        || selection_bar.is_mapped() && selection_bar.height() >= 36,
+        observed,
+    );
+    model.unselect_all();
+    let sidebar_toggle = descendants(window.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.action_name().as_deref() == Some("win.browser-nav"))
+        .expect("Browser sidebar toggle");
+    assert!(preview.grab_focus());
     activate(&window, "browser-nav");
     until(
-        "narrow Browser reveals the same tree and preview",
-        || tree_preview.is_mapped() && preview.is_mapped(),
+        "narrow Browser collapses the sidebar and focuses its toggle",
+        || {
+            !tree_preview.is_mapped()
+                && sidebar_toggle.is_mapped()
+                && gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|focus| focus == sidebar_toggle)
+        },
         observed,
     );
     size_client(&window, &client, 1280, 800, observed);
+    assert!(
+        !tree_preview.is_mapped(),
+        "an explicitly hidden sidebar stays hidden"
+    );
+    activate(&window, "browser-nav");
+    until(
+        "wider Browser reveals the same tree and preview",
+        || tree_preview.is_mapped() && preview.is_mapped(),
+        observed,
+    );
     activate(&window, "editor");
     // Imports are clean. Commit a real Photo edit before exercising the owned
     // Discard prompt, after preserving the whole allocation/focus journey.
@@ -928,5 +1478,9 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     );
     prompt.take().unwrap().response("discard");
     until("workspace closes", || app.windows().is_empty(), observed);
+    check_edit_and_compare_secondary_strips(&app);
+    if std::env::var_os("VISUALYSIUM_TEST_FULLSCREEN_WM").is_some() {
+        check_viewer_fullscreen_edge_exit_restores_focus(&app);
+    }
     app.quit();
 }

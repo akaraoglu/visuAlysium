@@ -14,6 +14,10 @@ use visualysium_formats::{metadata::MetadataPolicy, raw::RawSettings, *};
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+fn headless_edit() -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    root().join(target).join("debug/examples/headless_edit")
+}
 fn data(p: &str) -> Vec<u8> {
     fs::read(root().join("fixtures").join(p)).unwrap()
 }
@@ -280,7 +284,10 @@ fn tiff_formula_public_import_and_independent_16bit_export() {
     let store = MemoryBlobStore::default();
     let i = read(&b, &options(ProfilePolicy::HonorEmbedded), &store).unwrap();
     original(&i, &store, &b);
-    assert!(i.warnings.iter().any(|v| v.contains("assumed sRGB")));
+    assert!(i
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("untagged photograph explicitly defaulted to sRGB")));
     let frame = source_frame(&i);
     let p = frame.pixels();
     for (j, p) in p.chunks_exact(4).enumerate() {
@@ -798,9 +805,8 @@ fn errors_limits_and_nonfinite_snapshot_disclosure() {
 fn actual_headless_executable_pixels_and_existing_file_protection() {
     let input = root().join("fixtures/images/signed-float.exr");
     let output_path = temp("example.exr");
-    let executable =
-        std::path::Path::new("/tmp/visualysium-cargo-target/debug/examples/headless_edit");
-    run(Command::new(executable)
+    let executable = headless_edit();
+    run(Command::new(&executable)
         .arg(&input)
         .arg(&output_path)
         .arg("1"));
@@ -818,7 +824,7 @@ fn actual_headless_executable_pixels_and_existing_file_protection() {
         near(result[96 + j], (j % 4) as f64 / 4., 0.);
     }
     let before = fs::read(&output_path).unwrap();
-    let status = Command::new(executable)
+    let status = Command::new(&executable)
         .arg(&input)
         .arg(&output_path)
         .arg("1")
@@ -889,9 +895,7 @@ fn tiff_embedded_profile_and_explicit_assignment_are_distinct() {
 fn actual_headless_tiff_executable_preserves_all_linear_float_samples() {
     let input = root().join("fixtures/images/ramp16.tiff");
     let output_path = temp("example-tiff.exr");
-    let executable =
-        std::path::Path::new("/tmp/visualysium-cargo-target/debug/examples/headless_edit");
-    run(Command::new(executable)
+    run(Command::new(headless_edit())
         .arg(input)
         .arg(&output_path)
         .arg("1"));

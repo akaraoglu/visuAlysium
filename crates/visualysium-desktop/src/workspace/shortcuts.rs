@@ -20,7 +20,8 @@ impl Workspace {
     }
     pub(super) fn shortcuts_dialog(self: &Rc<Self>) {
         let (dialog, content, _) = self.workflow_window("Shortcuts", 880, 680);
-        content.append(&body("Action / Default / Current / Context. Changes apply atomically to this window session. Persistence and binding-file import/export are unavailable. Native text and IME editing, including Ctrl+A/C/V/Z and ordinary navigation, retain priority."));
+        content.append(&body("Changes apply until you quit."));
+        content.append(&body("Action / Default / Current / Context. Native text and IME editing, including Ctrl+A/C/V/Z and ordinary navigation, retain priority."));
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Filter by action, context or key"));
         content.append(&search);
@@ -62,6 +63,7 @@ impl Workspace {
         list: &gtk::ListBox,
         search: &gtk::SearchEntry,
     ) {
+        self.refresh_main_menu();
         while let Some(child) = list.first_child() {
             list.remove(&child);
         }

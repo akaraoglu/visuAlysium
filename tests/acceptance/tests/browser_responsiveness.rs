@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -457,10 +457,17 @@ fn activate(window: &adw::ApplicationWindow, action: &str) {
 }
 
 fn input_sample(args: &[&str], mut acknowledged: impl FnMut() -> bool) -> f64 {
+    struct InputChild(Child);
+    impl Drop for InputChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     assert!(!acknowledged(), "sample must begin before state change");
     let start = Instant::now();
     // Includes process dispatch overhead. A successful child exit is not the ack.
-    let mut child = Command::new("xdotool").args(args).spawn().unwrap();
+    let mut child = InputChild(Command::new("xdotool").args(args).spawn().unwrap());
     let deadline = start + Duration::from_secs(3);
     let mut ack = None;
     let mut exit = None;
@@ -469,14 +476,12 @@ fn input_sample(args: &[&str], mut acknowledged: impl FnMut() -> bool) -> f64 {
             ack = Some(start.elapsed().as_secs_f64() * 1000.);
         }
         if exit.is_none() {
-            exit = child.try_wait().unwrap();
+            exit = child.0.try_wait().unwrap();
         }
         if ack.is_some() && exit.is_some() {
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("native input {args:?}: no state acknowledgement or command retirement");
         }
         pump();
@@ -610,14 +615,20 @@ fn exercise_comparison(
     let opening_started = Instant::now();
     let mut progress_seen = false;
     app.open(&[gio::File::for_path(folder.join("a.png"))], "");
-    assert!(grid.is_mapped(), "Browse remains visible while the photo opens");
+    assert!(
+        grid.is_mapped(),
+        "Browse remains visible while the photo opens"
+    );
     assert!(!progress.is_mapped(), "loading feedback is delayed");
     until(
         "direct-opened photo and its indexed parent folder",
         WAIT,
         || {
             if canvas.texture() == old_texture {
-                assert!(grid.is_mapped(), "Browse remains until a new frame is ready");
+                assert!(
+                    grid.is_mapped(),
+                    "Browse remains until a new frame is ready"
+                );
                 progress_seen |= progress.is_mapped();
             }
             canvas.is_mapped()
@@ -630,7 +641,10 @@ fn exercise_comparison(
     if browse_open_ms > 340.0 {
         assert!(progress_seen, "slow photo opening shows loading feedback");
     }
-    assert!(!progress.is_mapped(), "loading feedback clears on publication");
+    assert!(
+        !progress.is_mapped(),
+        "loading feedback clears on publication"
+    );
     let ready = canvas.texture().unwrap();
     let preview = named(window, "browser-preview-name")
         .downcast::<gtk::Label>()
@@ -642,19 +656,30 @@ fn exercise_comparison(
         let mut progress_seen = false;
         x11(&["key", "--clearmodifiers", "--delay", "0", key]);
         until("Viewer arrow selects and opens its neighbour", WAIT, || {
-            assert!(canvas.is_mapped(), "the Viewer stays mapped during navigation");
-            assert!(canvas.texture().is_some(), "the Viewer retains a photograph");
+            assert!(
+                canvas.is_mapped(),
+                "the Viewer stays mapped during navigation"
+            );
+            assert!(
+                canvas.texture().is_some(),
+                "the Viewer retains a photograph"
+            );
             progress_seen |= progress.is_mapped();
             canvas.texture().is_some_and(|texture| texture != previous)
                 && preview.text() == expected
         });
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
         if elapsed_ms < 240.0 {
-            assert!(!progress_seen, "a quick image switch skips the progress bar");
+            assert!(
+                !progress_seen,
+                "a quick image switch skips the progress bar"
+            );
         }
         assert!(!progress.is_mapped());
-        switches.push(json!({"key": key, "target": expected, "elapsed_ms": elapsed_ms,
-                             "progress_seen": progress_seen}));
+        switches.push(
+            json!({"key": key, "target": expected, "elapsed_ms": elapsed_ms,
+                             "progress_seen": progress_seen}),
+        );
     }
     assert_eq!(
         canvas.texture().as_ref(),
@@ -662,16 +687,30 @@ fn exercise_comparison(
         "return to the original photograph"
     );
     let started = Instant::now();
-    x11(&["key", "--clearmodifiers", "--delay", "0", "Right", "Left", "Right"]);
-    until("rapid arrows settle on the last requested image", WAIT, || {
-        assert!(canvas.is_mapped() && canvas.texture().is_some());
-        canvas.texture().as_ref() != Some(&ready) && preview.text() == "b.tiff"
-    });
+    x11(&[
+        "key",
+        "--clearmodifiers",
+        "--delay",
+        "0",
+        "Right",
+        "Left",
+        "Right",
+    ]);
+    until(
+        "rapid arrows settle on the last requested image",
+        WAIT,
+        || {
+            assert!(canvas.is_mapped() && canvas.texture().is_some());
+            canvas.texture().as_ref() != Some(&ready) && preview.text() == "b.tiff"
+        },
+    );
     let rapid_ms = started.elapsed().as_secs_f64() * 1000.;
     x11(&["key", "--clearmodifiers", "--delay", "0", "Left"]);
-    until("return to the retained first photo before warmup", WAIT, || {
-        canvas.texture().as_ref() == Some(&ready) && preview.text() == "a.png"
-    });
+    until(
+        "return to the retained first photo before warmup",
+        WAIT,
+        || canvas.texture().as_ref() == Some(&ready) && preview.text() == "a.png",
+    );
     observe_for(Duration::from_millis(1500), || {
         assert!(canvas.texture().as_ref() == Some(&ready) && !progress.is_mapped());
     });
@@ -684,7 +723,10 @@ fn exercise_comparison(
         canvas.texture().as_ref() != Some(&ready) && preview.text() == "b.tiff"
     });
     let warm_ms = started.elapsed().as_secs_f64() * 1000.;
-    assert!(!warm_progress_seen, "the warmed switch stays below the loading bar delay");
+    assert!(
+        !warm_progress_seen,
+        "the warmed switch stays below the loading bar delay"
+    );
     evidence.phase(
         "photo_open_transition",
         json!({"browse_open_ms": browse_open_ms, "browse_progress_seen": progress_seen,
@@ -728,9 +770,14 @@ fn exercise_comparison(
                         return false;
                     }
                     first_ms[*i].get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
-                    facts.text().split_once(" · ").is_some_and(|(zoom, dimensions)| {
-                        zoom == "100%" && dimensions.contains(" × ") && !dimensions.contains(" · ")
-                    })
+                    facts
+                        .text()
+                        .split_once(" · ")
+                        .is_some_and(|(zoom, dimensions)| {
+                            zoom == "100%"
+                                && dimensions.contains(" × ")
+                                && !dimensions.contains(" · ")
+                        })
                 })
                 .count()
                 == 2
@@ -752,21 +799,28 @@ fn exercise_comparison(
         let prior = [&a, &b].map(Canvas::texture);
         let started = Instant::now();
         x11(&["key", "--clearmodifiers", "--delay", "0", key]);
-        until("linked physical zoom keys settle both Comparison panes", WAIT, || {
-            [&a, &b].into_iter().zip(&facts).all(|(canvas, facts)| {
-                let text = facts.text();
-                assert!(canvas.is_mapped() && canvas.texture().is_some());
-                text.split_once(" · ").is_some_and(|(zoom, dimensions)| {
-                    zoom == percent && dimensions.contains(" × ") && !dimensions.contains(" · ")
+        until(
+            "linked physical zoom keys settle both Comparison panes",
+            WAIT,
+            || {
+                [&a, &b].into_iter().zip(&facts).all(|(canvas, facts)| {
+                    let text = facts.text();
+                    assert!(canvas.is_mapped() && canvas.texture().is_some());
+                    text.split_once(" · ").is_some_and(|(zoom, dimensions)| {
+                        zoom == percent && dimensions.contains(" × ") && !dimensions.contains(" · ")
+                    })
                 })
-            })
-        });
+            },
+        );
         let new_textures = [&a, &b]
             .into_iter()
             .zip(prior)
             .filter(|(pane, before)| pane.texture() != *before)
             .count();
-        assert_eq!(new_textures, 0, "linked centered zoom reuses the 100% textures");
+        assert_eq!(
+            new_textures, 0,
+            "linked centered zoom reuses the 100% textures"
+        );
         zoom_steps.push(json!({
             "key": key, "percent": percent, "settled_ms": started.elapsed().as_secs_f64() * 1000.,
             "new_textures": new_textures,
@@ -830,8 +884,9 @@ fn exercise(
     });
     x11(&["key", "--clearmodifiers", "shift+F6"]);
     until("native Shift+F6 returns to the files", WAIT, || {
-        gtk::prelude::GtkWindowExt::focus(window)
-            .is_some_and(|focus| &focus == grid.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&grid))
+        gtk::prelude::GtkWindowExt::focus(window).is_some_and(|focus| {
+            &focus == grid.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&grid)
+        })
     });
 
     let scroll = grid
@@ -992,7 +1047,14 @@ fn exercise(
         .and_downcast::<gtk::SingleSelection>()
         .unwrap();
     x11(&[
-        "key", "--clearmodifiers", "--delay", "0", "Home", "Down", "Down", "Return",
+        "key",
+        "--clearmodifiers",
+        "--delay",
+        "0",
+        "Home",
+        "Down",
+        "Down",
+        "Return",
     ]);
     until("Type sort chosen", WAIT, || {
         sort.selected() == 2 && !popover.is_mapped()
@@ -1103,7 +1165,11 @@ fn exercise(
 
     exercise_comparison(app, window, &grid, &id, &data.compare, evidence);
     activate(window, "browser");
-    until("leave Comparison before opening the next folder", WAIT, || grid.is_mapped());
+    until(
+        "leave Comparison before opening the next folder",
+        WAIT,
+        || grid.is_mapped(),
+    );
     let progress = named(window, "photo-opening-progress");
     let canvas = named(window, "editor-canvas").downcast::<Canvas>().unwrap();
     let previous = canvas.texture();
@@ -1111,16 +1177,23 @@ fn exercise(
     let retry = window.lookup_action("retry").unwrap();
     assert!(!retry.is_enabled());
     app.open(&[gio::File::for_path(&missing)], "");
-    until("missing photo stays in Browse and enables Retry", WAIT, || {
-        assert!(grid.is_mapped());
-        assert_eq!(canvas.texture(), previous);
-        retry.is_enabled()
-    });
+    until(
+        "missing photo stays in Browse and enables Retry",
+        WAIT,
+        || {
+            assert!(grid.is_mapped());
+            assert_eq!(canvas.texture(), previous);
+            retry.is_enabled()
+        },
+    );
     assert!(!progress.is_mapped());
     fs::hard_link(data.compare.join("a.png"), &missing).unwrap();
     let retry_started = Instant::now();
     activate(window, "retry");
-    assert!(grid.is_mapped(), "Retry waits for the photo before showing Viewer");
+    assert!(
+        grid.is_mapped(),
+        "Retry waits for the photo before showing Viewer"
+    );
     until("Retry reveals the newly available photo", WAIT, || {
         canvas.is_mapped() && canvas.texture().is_some() && canvas.texture() != previous
     });
@@ -1129,30 +1202,52 @@ fn exercise(
         "failed_open_kept_browse": true, "retry_first_frame_ms": retry_started.elapsed().as_secs_f64() * 1000.
     }));
     if std::env::var_os("VISUALYSIUM_COMPARE_INPUTS").is_some() {
-        fs::hard_link(data.compare.join("b.tiff"), data.latest.join("preempt-b.tiff")).unwrap();
+        fs::hard_link(
+            data.compare.join("b.tiff"),
+            data.latest.join("preempt-b.tiff"),
+        )
+        .unwrap();
         let previous = canvas.texture();
-        app.open(&[gio::File::for_path(data.latest.join("latest-02.png"))], "");
-        until("small Viewer photo with a large next neighbour", WAIT, || {
-            canvas.is_mapped() && canvas.texture() != previous
-                && window.lookup_action("next-image").unwrap().is_enabled()
-        });
+        app.open(
+            &[gio::File::for_path(data.latest.join("latest-02.png"))],
+            "",
+        );
+        until(
+            "small Viewer photo with a large next neighbour",
+            WAIT,
+            || {
+                canvas.is_mapped()
+                    && canvas.texture() != previous
+                    && window.lookup_action("next-image").unwrap().is_enabled()
+            },
+        );
         let previous = canvas.texture().unwrap();
         observe_for(Duration::from_millis(320), || {
             assert_eq!(canvas.texture().as_ref(), Some(&previous));
         });
         let started = Instant::now();
         eprintln!("open_probe preempt_warm_fit foreground_request");
-        app.open(&[gio::File::for_path(data.latest.join("latest-00.png"))], "");
+        app.open(
+            &[gio::File::for_path(data.latest.join("latest-00.png"))],
+            "",
+        );
         let mut progress_seen = false;
-        until("foreground open replaces the photo during speculative decoding", WAIT, || {
-            assert!(canvas.is_mapped() && canvas.texture().is_some());
-            progress_seen |= progress.is_mapped();
-            canvas.texture().as_ref() != Some(&previous)
-        });
-        evidence.phase("photo_open_preempt_warm_fit", json!({
-            "foreground_first_frame_ms": started.elapsed().as_secs_f64() * 1000.,
-            "progress_seen": progress_seen,
-        }));
+        until(
+            "foreground open replaces the photo during speculative decoding",
+            WAIT,
+            || {
+                assert!(canvas.is_mapped() && canvas.texture().is_some());
+                progress_seen |= progress.is_mapped();
+                canvas.texture().as_ref() != Some(&previous)
+            },
+        );
+        evidence.phase(
+            "photo_open_preempt_warm_fit",
+            json!({
+                "foreground_first_frame_ms": started.elapsed().as_secs_f64() * 1000.,
+                "progress_seen": progress_seen,
+            }),
+        );
     }
     if let Some(fixtures) = std::env::var_os("VISUALYSIUM_COMPARE_INPUTS")
         .map(PathBuf::from)
@@ -1168,11 +1263,17 @@ fn exercise(
         }
         let previous = canvas.texture();
         app.open(&[gio::File::for_path(root.join(names[0]))], "");
-        until("first photo of the six-photo navigation folder", WAIT, || {
-            canvas.is_mapped() && canvas.texture().is_some() && canvas.texture() != previous
-                && location.text() == root.to_str().unwrap()
-                && window.lookup_action("next-image").unwrap().is_enabled()
-        });
+        until(
+            "first photo of the six-photo navigation folder",
+            WAIT,
+            || {
+                canvas.is_mapped()
+                    && canvas.texture().is_some()
+                    && canvas.texture() != previous
+                    && location.text() == root.to_str().unwrap()
+                    && window.lookup_action("next-image").unwrap().is_enabled()
+            },
+        );
         focus(window, &canvas, &id);
         let title = descendants(window.upcast_ref())
             .into_iter()
@@ -1198,11 +1299,15 @@ fn exercise(
             eprintln!("open_probe folder_navigation target={}", names[index]);
             x11(&command);
             let mut progress_seen = false;
-            until(&format!("folder navigation publishes {}", names[index]), WAIT, || {
-                assert!(canvas.is_mapped() && canvas.texture().is_some());
-                progress_seen |= progress.is_mapped();
-                title.title() == names[index] && canvas.texture().as_ref() != Some(&previous)
-            });
+            until(
+                &format!("folder navigation publishes {}", names[index]),
+                WAIT,
+                || {
+                    assert!(canvas.is_mapped() && canvas.texture().is_some());
+                    progress_seen |= progress.is_mapped();
+                    title.title() == names[index] && canvas.texture().as_ref() != Some(&previous)
+                },
+            );
             samples.push(json!({
                 "keys": keys, "target": names[index], "pause_ms": pause_ms,
                 "settled_ms": started.elapsed().as_secs_f64() * 1000.,

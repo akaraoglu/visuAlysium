@@ -695,7 +695,8 @@ impl Workspace {
             "photography" | "curves" => "photo",
             _ => "tool",
         });
-        self.inspector_pages.set_visible_child_name("selected-action");
+        self.inspector_pages
+            .set_visible_child_name("selected-action");
         if id == "curves" {
             self.instruments[0].visible.set(true);
             self.update_instrument_actions();
@@ -740,14 +741,15 @@ impl Workspace {
         self.update_actions();
     }
     pub(super) fn update_tool_presentation(&self) {
-        self.tool_label.set_visible(!self.viewer.get() && self.active_tool.get() == "navigate");
+        self.tool_label
+            .set_visible(!self.viewer.get() && self.active_tool.get() == "navigate");
         for (tool, button) in self.buttons.borrow().iter() {
             if TOOLS.iter().any(|(id, _, _)| id == tool) {
                 let selected = tool == self.active_tool.get();
                 if selected {
-                    button.add_css_class("suggested-action");
+                    button.add_css_class("selected-action");
                 } else {
-                    button.remove_css_class("suggested-action");
+                    button.remove_css_class("selected-action");
                 }
                 button.update_state(&[gtk::accessible::State::Pressed(if selected {
                     gtk::AccessibleTristate::True
@@ -954,12 +956,22 @@ impl Workspace {
         self.geometry_cancel(panel, id);
     }
     fn geometry_cancel(self: &Rc<Self>, panel: &gtk::Box, id: &'static str) {
+        panel.add_css_class("geometry-card");
+        let apply = panel.last_child().and_downcast::<gtk::Button>().unwrap();
+        apply.add_css_class("suggested-action");
+        panel.remove(&apply);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.add_css_class("geometry-footer");
+        footer.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
-        panel.append(&cancel);
+        footer.append(&cancel);
+        footer.append(&apply);
+        panel.append(&footer);
         let weak = Rc::downgrade(self);
         cancel.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.reset_geometry(id);
+                ui.canvas.grab_focus();
             }
         });
     }
@@ -1062,6 +1074,38 @@ impl Workspace {
             }
         }
     }
+    pub(super) fn has_geometry_draft(&self) -> bool {
+        let tool = self.active_tool.get();
+        !self.viewer.get()
+            && ["crop", "rotate", "resize", "transform"].contains(&tool)
+            && !matches!(self.geometry_changed(tool), Ok(false))
+    }
+
+    pub(super) fn apply_geometry_for_replacement(&self) -> bool {
+        let tool = self.active_tool.get();
+        let label = match tool {
+            "crop" => "Apply crop",
+            "rotate" => "Apply straighten",
+            "resize" => "Apply resize",
+            "transform" => "Apply transform",
+            _ => return false,
+        };
+        if !matches!(self.geometry_changed(tool), Ok(true)) {
+            return false;
+        }
+        if let Some(button) = self
+            .geometry_buttons
+            .borrow()
+            .iter()
+            .find(|button| button.label().as_deref() == Some(label) && button.is_sensitive())
+            .cloned()
+        {
+            button.emit_clicked();
+            return true;
+        }
+        false
+    }
+
     fn geometry_changed(&self, id: &'static str) -> Result<bool, CoreError> {
         let panel = self
             .tool_pages
@@ -1620,35 +1664,6 @@ impl Workspace {
             }
         });
         dialog.present();
-    }
-    pub(super) fn switch_document(self: &Rc<Self>, id: TabId) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.switch_document(id);
-                }
-            });
-            return;
-        }
-        if !self.finish_input() {
-            return;
-        }
-        self.cancel_selection();
-        self.holding_before.set(false);
-        self.tabs.borrow_mut().active = Some(id);
-        self.hydrate_text();
-        self.set_mode("editor");
-        self.refresh(true);
-        if self
-            .tabs
-            .borrow()
-            .active()
-            .is_some_and(|t| t.current.is_none() && t.session.is_some())
-        {
-            self.schedule_active();
-        }
-        self.canvas.grab_focus();
     }
     pub(super) fn select_text_target(self: &Rc<Self>, tab: TabId, layer: Option<LayerId>) {
         if self.tabs.borrow().active != Some(tab) {

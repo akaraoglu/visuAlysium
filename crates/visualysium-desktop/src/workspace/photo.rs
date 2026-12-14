@@ -107,6 +107,10 @@ impl Workspace {
                 let reset = gtk::Button::from_icon_name("edit-undo-symbolic");
                 reset.add_css_class("flat");
                 reset.set_tooltip_text(Some("Reset values"));
+                reset.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Reset {}",
+                    editor::ADJUSTMENTS[family as usize]
+                ))]);
                 reset.set_sensitive(editable && instance.is_some());
                 let weak = Rc::downgrade(self);
                 reset.connect_clicked(move |_| {
@@ -170,7 +174,7 @@ impl Workspace {
                             _ => editor::slider_range(&kind, parameter),
                         };
                         let primary = matches!((family, parameter), (12, 0) | (14, 2) | (15, 5));
-                        self.numeric(
+                        let label = self.numeric(
                             if primary { &control } else { &parameters },
                             NumericTarget::Photo {
                                 tab,
@@ -183,17 +187,23 @@ impl Workspace {
                             Some(subset),
                             editable,
                         );
-                        if !grouped && parameter == 0 {
-                            if let Some(row) = parameters
-                                .last_child()
-                                .and_then(|w| w.first_child())
-                                .and_downcast::<gtk::Box>()
-                            {
-                                reset.update_property(&[gtk::accessible::Property::Label(
-                                    &format!("Reset {}", editor::ADJUSTMENTS[family as usize]),
-                                )]);
-                                row.append(&reset);
+                        let click = gtk::GestureClick::new();
+                        click.set_button(gdk::BUTTON_PRIMARY);
+                        let weak_reset = reset.downgrade();
+                        click.connect_pressed(move |gesture, presses, _, _| {
+                            if presses == 2 {
+                                if let Some(reset) =
+                                    weak_reset.upgrade().filter(|button| button.is_sensitive())
+                                {
+                                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                                    reset.emit_clicked();
+                                }
                             }
+                        });
+                        label.add_controller(click);
+                        if !grouped && parameter == 0 {
+                            let row = label.parent().and_downcast::<gtk::Box>().unwrap();
+                            row.insert_child_after(&reset, Some(&label));
                         }
                     }
                     if matches!(family, 4 | 5 | 12 | 14 | 15) {

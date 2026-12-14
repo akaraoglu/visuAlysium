@@ -45,6 +45,12 @@ fn numeric_text(value: f64, opacity: bool) -> String {
         value.to_string()
     }
 }
+fn curve_point_summary(point: usize, count: usize, [input, output]: [f32; 2]) -> String {
+    format!(
+        "Point {} of {count} · input {input} output {output}",
+        point + 1
+    )
+}
 impl NumericTarget {
     fn tab(self) -> TabId {
         match self {
@@ -53,6 +59,25 @@ impl NumericTarget {
             | Self::CurvePoint { tab, .. }
             | Self::Opacity { tab, .. } => tab,
         }
+    }
+    fn curve_point(self, session: &editor::Session) -> Option<([f32; 2], usize)> {
+        let Self::CurvePoint {
+            at,
+            id,
+            scope,
+            channel,
+            point,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let operation = session.curve_operation(at, id)?;
+        let visualysium_core::ops::OperationKind::Curves { scopes } = operation.kind else {
+            return None;
+        };
+        let nodes = &scopes.get(scope)?.get(channel)?.nodes;
+        Some((*nodes.get(point)?, nodes.len()))
     }
     fn command(self, s: &editor::Session, value: f64) -> Result<EditCommand, CoreError> {
         match self {
@@ -966,6 +991,7 @@ impl Workspace {
             });
         }
         let plot = gtk::DrawingArea::new();
+        plot.set_widget_name("curve-plot");
         plot.set_content_width(240);
         plot.set_content_height(184);
         plot.set_hexpand(true);
@@ -1158,19 +1184,19 @@ impl Workspace {
             if let Some((low, high)) = bounds.filter(|(low, high)| low <= high) {
                 ui.numeric_preview(target, x.clamp(low, high));
             }
-            ui.numeric_preview(
-                NumericTarget::CurvePoint {
-                    tab,
-                    layer,
-                    at,
-                    id,
-                    scope,
-                    channel,
-                    point,
-                    coordinate: 1,
-                },
-                y,
-            );
+            let output = NumericTarget::CurvePoint {
+                tab,
+                layer,
+                at,
+                id,
+                scope,
+                channel,
+                point,
+                coordinate: 1,
+            };
+            ui.numeric_preview(output, y);
+            ui.sync_curve_numeric(target);
+            ui.sync_curve_numeric(output);
             plot.queue_draw();
         });
         let weak = Rc::downgrade(self);
@@ -1257,6 +1283,7 @@ impl Workspace {
                             step
                         },
                 );
+                ui.sync_curve_numeric(target);
             }
             glib::Propagation::Stop
         });
@@ -1286,13 +1313,13 @@ impl Workspace {
         });
         plot.add_controller(keys);
         for (point, node) in scopes[scope][channel].nodes.iter().enumerate() {
-            host.append(&body(&format!(
-                "Point {} of {} · input {} output {}",
-                point + 1,
+            let summary = body(&curve_point_summary(
+                point,
                 scopes[scope][channel].nodes.len(),
-                node[0],
-                node[1]
-            )));
+                *node,
+            ));
+            summary.set_widget_name(&format!("curve-point-summary-{point}"));
+            host.append(&summary);
             for (coordinate, value) in node.iter().enumerate() {
                 self.numeric(
                     host,
@@ -1440,16 +1467,39 @@ impl Workspace {
         p: editor::Parameter,
         subset: Option<(f64, f64)>,
         editable: bool,
-    ) {
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    ) -> gtk::Label {
+        let photo = matches!(target, NumericTarget::Photo { .. });
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, if photo { 0 } else { 2 });
         box_.add_css_class("parameter-row");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let label = gtk::Label::new(Some(&p.label));
         label.set_xalign(0.);
-        label.set_wrap(true);
+        label.set_wrap(!photo);
+        if photo {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_tooltip_text(Some(&p.label));
+        }
         label.set_hexpand(true);
         row.append(&label);
         let spin = gtk::SpinButton::with_range(p.low, p.high, p.step);
+        let error_note = (photo || matches!(target, NumericTarget::CurvePoint { .. })).then(|| {
+            let note = body("");
+            note.add_css_class("numeric-error");
+            note.set_visible(false);
+            let note_weak = note.downgrade();
+            spin.connect_css_classes_notify(move |spin| {
+                if let Some(note) = note_weak.upgrade() {
+                    let rejected = spin.has_css_class("error");
+                    note.set_text(if rejected {
+                        "Value was not applied: check the range and related values."
+                    } else {
+                        ""
+                    });
+                    note.set_visible(rejected);
+                }
+            });
+            note
+        });
         spin.set_digits(6);
         spin.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
         let low = p.low;
@@ -1481,8 +1531,18 @@ impl Workspace {
         } = target
         {
             spin.set_widget_name(&format!("photo-value-{family}-{parameter}"));
+        } else if let NumericTarget::CurvePoint {
+            point, coordinate, ..
+        } = target
+        {
+            spin.set_widget_name(&format!("curve-point-{point}-{coordinate}"));
         }
         spin.set_width_chars(7);
+        if photo {
+            spin.set_width_chars(5);
+            spin.set_max_width_chars(5);
+            gtk::prelude::EditableExt::set_alignment(&spin, 1.);
+        }
         spin.connect_output(move |spin| {
             // IfValid still emits output for the previous adjustment after
             // rejected input. Keep that text until corrected or cancelled.
@@ -1511,7 +1571,6 @@ impl Workspace {
         row.append(&spin);
         box_.append(&row);
         let syncing = Rc::new(Cell::new(false));
-        let original = Rc::new(Cell::new(p.value));
         let weak = Rc::downgrade(self);
         let sync = syncing.clone();
         spin.connect_value_changed(move |spin| {
@@ -1523,13 +1582,17 @@ impl Workspace {
             if let Some(ui) = weak.upgrade() {
                 if !ui.numeric_preview(target, spin.value()) {
                     spin.add_css_class("error");
+                    if let Some(value) = ui.numeric_value(target) {
+                        sync.set(true);
+                        spin.set_value(value);
+                        sync.set(false);
+                    }
                 } else {
                     spin.remove_css_class("error");
                 }
             }
         });
         let weak = Rc::downgrade(self);
-        let start = original.clone();
         spin.connect_activate(move |spin| {
             if let Some(ui) = weak.upgrade() {
                 spin.update();
@@ -1537,17 +1600,9 @@ impl Workspace {
                     return;
                 }
                 ui.numeric_finish(target, true, false);
-                start.set(spin.value());
             }
         });
         let focus = gtk::EventControllerFocus::new();
-        let spin_weak = spin.downgrade();
-        let start = original.clone();
-        focus.connect_enter(move |_| {
-            if let Some(spin) = spin_weak.upgrade() {
-                start.set(spin.value());
-            }
-        });
         let weak = Rc::downgrade(self);
         let spin_weak = spin.downgrade();
         focus.connect_leave(move |_| {
@@ -1567,17 +1622,10 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         let spin_weak = spin.downgrade();
         let sync = syncing.clone();
-        let escape_original = original.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Escape {
-                if let Some(ui) = weak.upgrade() {
-                    ui.numeric_finish(target, false, false);
-                }
-                if let Some(spin) = spin_weak.upgrade() {
-                    sync.set(true);
-                    spin.remove_css_class("error");
-                    spin.set_value(escape_original.get());
-                    sync.set(false);
+                if let (Some(ui), Some(spin)) = (weak.upgrade(), spin_weak.upgrade()) {
+                    ui.cancel_numeric_field(target, &spin, &sync);
                 }
                 return glib::Propagation::Stop;
             }
@@ -1595,14 +1643,40 @@ impl Workspace {
             scale.set_draw_value(false);
             scale.set_value(p.value.clamp(lo, hi));
             scale.set_sensitive(editable);
-            scale.set_tooltip_text(Some(&format!(
-                "Quick range {lo} to {hi}; stored {}; numeric range {} to {}",
-                p.value as f32, p.low, p.high
-            )));
-            if !(lo..=hi).contains(&p.value) {
-                scale.add_css_class("outside-quick-range");
-            }
             scale.update_property(&[gtk::accessible::Property::Label(&p.label)]);
+            let range_hint = gtk::Label::new(Some("Outside slider range"));
+            range_hint.add_css_class("quick-range-hint");
+            range_hint.set_visible(false);
+            let quick_range = |spin: &gtk::SpinButton, scale: &gtk::Scale| {
+                let bounds = scale.adjustment();
+                if !(bounds.lower()..=bounds.upper()).contains(&spin.value()) {
+                    scale.add_css_class("outside-quick-range");
+                    scale.set_tooltip_text(Some("Outside slider range"));
+                    scale.update_property(&[gtk::accessible::Property::Description(
+                        "Outside slider range",
+                    )]);
+                } else {
+                    scale.remove_css_class("outside-quick-range");
+                    scale.set_tooltip_text(Some("Quick slider range"));
+                    scale.update_property(&[gtk::accessible::Property::Description(
+                        "Quick slider range",
+                    )]);
+                }
+            };
+            let hint_weak = range_hint.downgrade();
+            scale.connect_css_classes_notify(move |scale| {
+                if let Some(hint) = hint_weak.upgrade() {
+                    hint.set_visible(scale.has_css_class("outside-quick-range"));
+                }
+            });
+            quick_range(&spin, &scale);
+            let spin_weak = spin.downgrade();
+            let scale_weak = scale.downgrade();
+            scale.adjustment().connect_changed(move |_| {
+                if let (Some(spin), Some(scale)) = (spin_weak.upgrade(), scale_weak.upgrade()) {
+                    quick_range(&spin, &scale);
+                }
+            });
             let sync = syncing.clone();
             let spin_weak = spin.downgrade();
             let weak = Rc::downgrade(self);
@@ -1613,10 +1687,13 @@ impl Workspace {
                 if let Some(spin) = spin_weak.upgrade() {
                     // A deliberate slider move recovers this field, including
                     // when its value equals the last accepted adjustment.
-                    spin.remove_css_class("error");
                     if let Some(ui) = weak.upgrade() {
+                        if ui.rebuilding_inspector.get() {
+                            return;
+                        }
                         ui.clear_numeric_error(target);
                     }
+                    spin.remove_css_class("error");
                     spin.set_value(scale.value());
                     spin.emit_by_name::<bool>("output", &[]);
                 }
@@ -1628,27 +1705,17 @@ impl Workspace {
                     return;
                 }
                 if let Some(scale) = scale_weak.upgrade() {
-                    sync.set(true);
+                    let previous = sync.replace(true);
                     let adjustment = scale.adjustment();
                     scale.set_value(spin.value().clamp(adjustment.lower(), adjustment.upper()));
-                    sync.set(false);
+                    quick_range(spin, &scale);
+                    sync.set(previous);
                 }
             });
             let events = gtk::EventControllerLegacy::new();
             events.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = Rc::downgrade(self);
-            let start = original.clone();
             events.connect_event(move |_, event| {
-                if matches!(
-                    event.event_type(),
-                    gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
-                ) {
-                    if let Some(ui) = weak.upgrade() {
-                        if let Some(value) = ui.numeric_value(target) {
-                            start.set(value);
-                        }
-                    }
-                }
                 if matches!(
                     event.event_type(),
                     gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
@@ -1670,44 +1737,13 @@ impl Workspace {
             let keys = gtk::EventControllerKey::new();
             let weak = Rc::downgrade(self);
             let spin_weak = spin.downgrade();
-            let start = original.clone();
             let sync = syncing.clone();
             keys.connect_key_pressed(move |_, key, _, _| {
                 if key == gdk::Key::Escape {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.numeric_finish(target, false, false);
-                    }
-                    if let Some(spin) = spin_weak.upgrade() {
-                        sync.set(true);
-                        spin.set_value(start.get());
-                        sync.set(false);
+                    if let (Some(ui), Some(spin)) = (weak.upgrade(), spin_weak.upgrade()) {
+                        ui.cancel_numeric_field(target, &spin, &sync);
                     }
                     return glib::Propagation::Stop;
-                }
-                if matches!(
-                    key,
-                    gdk::Key::Left
-                        | gdk::Key::Right
-                        | gdk::Key::Up
-                        | gdk::Key::Down
-                        | gdk::Key::Home
-                        | gdk::Key::End
-                        | gdk::Key::Page_Up
-                        | gdk::Key::Page_Down
-                ) {
-                    if let Some(ui) = weak.upgrade() {
-                        let drafting = ui
-                            .tabs
-                            .borrow()
-                            .active()
-                            .and_then(|t| t.session.as_ref())
-                            .is_some_and(|s| s.has_draft());
-                        if !drafting {
-                            if let Some(value) = ui.numeric_value(target) {
-                                start.set(value);
-                            }
-                        }
-                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -1730,9 +1766,67 @@ impl Workspace {
                 }
             });
             scale.add_controller(keys);
-            box_.append(&scale);
+            let slider_lane = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            scale.set_hexpand(true);
+            slider_lane.append(&scale);
+            slider_lane.append(&range_hint);
+            box_.append(&slider_lane);
+        }
+        if let Some(note) = error_note {
+            box_.append(&note);
         }
         host.append(&box_);
+        label
+    }
+    fn cancel_numeric_field(
+        self: &Rc<Self>,
+        target: NumericTarget,
+        spin: &gtk::SpinButton,
+        syncing: &Cell<bool>,
+    ) {
+        self.numeric_finish(target, false, false);
+        if let Some(value) = self.numeric_value(target) {
+            let previous = syncing.replace(true);
+            spin.remove_css_class("error");
+            spin.set_value(value);
+            spin.emit_by_name::<bool>("output", &[]);
+            syncing.set(previous);
+        }
+    }
+    fn sync_curve_numeric(&self, target: NumericTarget) {
+        let NumericTarget::CurvePoint {
+            point, coordinate, ..
+        } = target
+        else {
+            return;
+        };
+        let current_point = self
+            .tabs
+            .borrow()
+            .active()
+            .filter(|tab| tab.id == target.tab())
+            .and_then(|tab| target.curve_point(tab.session.as_ref()?));
+        let Some((node, count)) = current_point else {
+            return;
+        };
+        let name = format!("curve-point-{point}-{coordinate}");
+        let summary_name = format!("curve-point-summary-{point}");
+        for widget in widgets(self.curve_host.upcast_ref()) {
+            let widget_name = widget.widget_name();
+            if widget_name == name {
+                if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
+                    let previous = self.rebuilding_inspector.replace(true);
+                    spin.remove_css_class("error");
+                    spin.set_value(f64::from(node[coordinate]));
+                    spin.emit_by_name::<bool>("output", &[]);
+                    self.rebuilding_inspector.set(previous);
+                }
+            } else if widget_name == summary_name {
+                if let Some(summary) = widget.downcast_ref::<gtk::Label>() {
+                    summary.set_text(&curve_point_summary(point, count, node));
+                }
+            }
+        }
     }
     fn clear_numeric_error(&self, target: NumericTarget) {
         if self.numeric_error.get() == Some(target) {
@@ -1740,9 +1834,13 @@ impl Workspace {
             self.notice_bar.set_visible(false);
         }
     }
-    pub(super) fn photo_slider_ranges(&self, target: NumericTarget) {
+    fn photo_slider_ranges(&self, target: NumericTarget, restore: bool) {
         let NumericTarget::Photo {
-            family, instance, ..
+            tab,
+            layer,
+            family,
+            instance,
+            ..
         } = target
         else {
             return;
@@ -1754,22 +1852,51 @@ impl Workspace {
             .tabs
             .borrow()
             .active()
+            .filter(|active| active.id == tab)
             .and_then(|t| t.session.as_ref())
+            .filter(|session| session.selected == Some(layer))
             .and_then(|s| s.photo_operation(family, instance).ok())
             .map(|(_, op)| op.kind);
         let Some(kind) = kind else { return };
+        let previous = self.rebuilding_inspector.replace(true);
+        let scale_prefix = format!("photo-scale-{family}-");
+        let spin_prefix = format!("photo-value-{family}-");
+        let parameters = editor::parameters(&kind);
         for widget in widgets(self.inspector.upcast_ref()) {
             if let Some(scale) = widget.downcast_ref::<gtk::Scale>() {
                 if let Some(index) = scale
                     .widget_name()
-                    .strip_prefix(&format!("photo-scale-{family}-"))
+                    .strip_prefix(&scale_prefix)
                     .and_then(|s| s.parse::<usize>().ok())
                 {
                     let (lo, hi) = editor::slider_range(&kind, index);
                     scale.set_range(lo, hi);
+                    if restore {
+                        scale.set_value(parameters[index].value);
+                    }
+                }
+            } else if restore {
+                if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
+                    if let Some(index) = spin
+                        .widget_name()
+                        .strip_prefix(&spin_prefix)
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        spin.remove_css_class("error");
+                        spin.set_value(parameters[index].value);
+                        spin.emit_by_name::<bool>("output", &[]);
+                        self.clear_numeric_error(NumericTarget::Photo {
+                            tab,
+                            layer,
+                            family,
+                            instance,
+                            parameter: index,
+                        });
+                    }
                 }
             }
         }
+        self.rebuilding_inspector.set(previous);
     }
     fn numeric_preview(self: &Rc<Self>, target: NumericTarget, value: f64) -> bool {
         if self.rebuilding_inspector.get() {
@@ -1809,7 +1936,11 @@ impl Workspace {
                     }
                     let (_, mut op) = s.photo_operation(family, instance)?;
                     editor::set_parameter(&mut op.kind, parameter, value as f32)?;
-                    return s.preview_photo(family, instance, op.kind);
+                    let committed = s.document.snapshot().state_id;
+                    let was_draft = s.has_draft();
+                    let was_neutral = s.snapshot().state_id == committed;
+                    s.preview_photo(family, instance, op.kind)?;
+                    return Ok(!was_draft || was_neutral != (s.snapshot().state_id == committed));
                 }
                 let command = target.command(s, value)?;
                 if let (
@@ -1828,24 +1959,28 @@ impl Workspace {
                             _ => false,
                         });
                     if !present {
-                        return s.preview_photo(11, None, operation.kind.clone());
+                        return s
+                            .preview_photo(11, None, operation.kind.clone())
+                            .map(|()| true);
                     }
                 }
                 s.begin(match target {
                     NumericTarget::Opacity { .. } => "Layer opacity",
                     _ => "Adjustment",
                 })?;
-                s.update(command)
+                s.update(command).map(|()| true)
             })
         };
         match result {
-            Some(Ok(())) => {
+            Some(Ok(refresh)) => {
                 self.clear_numeric_error(target);
-                self.photo_slider_ranges(target);
+                self.photo_slider_ranges(target, false);
                 self.draft_opacity
                     .set(matches!(target, NumericTarget::Opacity { .. }));
                 self.schedule_active();
-                self.refresh(false);
+                if refresh {
+                    self.refresh(false);
+                }
                 self.inspector.queue_draw();
                 for widget in super::instruments::curve_plots(&self.curve_host) {
                     widget.queue_draw();
@@ -1884,29 +2019,9 @@ impl Workspace {
                 .selected_layer()
                 .filter(|l| l.id == layer)
                 .map(|l| f64::from(l.opacity) * 100.),
-            NumericTarget::CurvePoint {
-                at,
-                id,
-                scope,
-                channel,
-                point,
-                coordinate,
-                ..
-            } => {
-                let operation = s.curve_operation(at, id)?;
-                if operation.id != id {
-                    return None;
-                }
-                let visualysium_core::ops::OperationKind::Curves { scopes } = operation.kind else {
-                    return None;
-                };
-                scopes
-                    .get(scope)?
-                    .get(channel)?
-                    .nodes
-                    .get(point)
-                    .map(|p| f64::from(p[coordinate]))
-            }
+            NumericTarget::CurvePoint { coordinate, .. } => target
+                .curve_point(s)
+                .map(|(node, _)| f64::from(node[coordinate])),
             NumericTarget::Operation {
                 at, id, parameter, ..
             } => s
@@ -1938,7 +2053,7 @@ impl Workspace {
         }
         if !commit {
             self.clear_numeric_error(target);
-            self.photo_slider_ranges(target);
+            self.photo_slider_ranges(target, true);
         }
     }
 }

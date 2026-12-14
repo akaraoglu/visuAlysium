@@ -392,8 +392,7 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
     activate(&window, "deselect");
     selected(&window, &contiguous);
     assert!(saved(&window, &path).is_none());
-    // A cancelled preparation and a completion captured from another tab must
-    // never affect the newly opened session or its saved mask.
+    // Cancelled and stale selection work must not affect a replacement image.
     activate(&window, "contiguous");
     button(&contiguous, "Preview modification").emit_clicked();
     if window
@@ -409,27 +408,33 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
     ));
     std::fs::copy(&path, &other).unwrap();
     button(&contiguous, "Preview modification").emit_clicked();
-    gtk::prelude::WidgetExt::activate_action(
-        &window,
-        "win.open-file",
-        Some(&gio::File::for_path(&other).uri().to_variant()),
-    )
-    .unwrap();
-    until("other tab opened", || {
-        window.lookup_action("save").unwrap().is_enabled()
-    });
+    let title = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<adw::WindowTitle>().ok())
+        .unwrap();
+    let open = |source: &Path| {
+        gtk::prelude::WidgetExt::activate_action(
+            &window,
+            "win.open-file",
+            Some(&gio::File::for_path(source).uri().to_variant()),
+        )
+        .unwrap();
+        let filename = source.file_name().unwrap().to_string_lossy();
+        until(&format!("replacement {filename} ready"), || {
+            title.title().as_str() == filename && window.lookup_action("save").unwrap().is_enabled()
+        });
+    };
+    open(&other);
     assert!(!window
         .lookup_action("selection-apply")
         .unwrap()
         .is_enabled());
     assert!(saved(&window, &other).is_none());
-    activate(&window, "next");
-    until("source tab selection remains clear", || {
-        window.lookup_action("save").unwrap().is_enabled()
-    });
+    open(&path);
     assert!(saved(&window, &path).is_none());
     std::fs::remove_file(other).unwrap();
     let unsupported_before = std::fs::read(&path).unwrap();
+    activate(&window, "edit-image");
     activate(&window, "brush");
     let brush = named(&window, "panel-brush");
     assert!(descendants(&brush)
