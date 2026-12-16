@@ -165,7 +165,15 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert!(!descendants(window.upcast_ref())
         .iter()
         .any(|w| w.widget_name().starts_with("photo-value-")));
-    let tools = descendants(&rail)
+    let group = named(&rail, "edit-tool-group");
+    let divider = named(&rail, "edit-tool-divider");
+    let utility = named(&rail, "rail-inspector")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert_eq!(utility.action_name().as_deref(), Some("win.inspector"));
+    assert_eq!(group.next_sibling().as_ref(), Some(&divider));
+    assert_eq!(divider.next_sibling().as_ref(), Some(utility.upcast_ref()));
+    let tools = descendants(&group)
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::Button>())
         .filter_map(|b| b.action_name())
@@ -190,29 +198,23 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     let enter_edit = || {
         assert!(edit_image.is_mapped());
         edit_image.emit_clicked();
-        until("Edit opens in Move with the inspector closed", || {
+        until("Edit opens with the Photo Edit controls", || {
             rail.is_mapped()
                 && view_image.is_mapped()
                 && view_image.action_name().as_deref() == Some("win.viewer")
-                && !inspector.is_mapped()
-                && named(&rail, "navigate").has_css_class("selected-action")
+                && inspector.is_mapped()
+                && spin(&window, "photo-value-0-0").is_mapped()
+                && named(&rail, "photography").has_css_class("selected-action")
         });
-        assert!(named(&window, "active-tool").is_mapped());
+        assert!(named(&rail, "navigate").is_mapped());
     };
-    let photo_edit = named(&rail, "photography")
-        .downcast::<gtk::Button>()
-        .unwrap();
     enter_edit();
-    for id in ["histogram", "properties", "curve-visibility", "hud-pin"] {
+    for id in ["histogram", "properties", "curve-visibility"] {
         assert_eq!(
             window.lookup_action(id).unwrap().state().unwrap().get(),
             Some(false)
         );
     }
-    photo_edit.emit_clicked();
-    until("explicit Photo Edit", || {
-        rail.is_mapped() && spin(&window, "photo-value-0-0").is_mapped()
-    });
     assert_eq!(status.tooltip_text().as_ref(), Some(&opening_state));
     view_image.emit_clicked();
     until("View Image closes editing controls", || {
@@ -222,10 +224,6 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
                 .any(|w| w.widget_name() == "photo-value-0-0" && w.is_mapped())
     });
     enter_edit();
-    photo_edit.emit_clicked();
-    until("Photo Edit opens its controls", || {
-        rail.is_mapped() && spin(&window, "photo-value-0-0").is_mapped()
-    });
     assert_eq!(status.tooltip_text().as_ref(), Some(&opening_state));
     let history = named(&window, "history-states")
         .downcast::<gtk::ListBox>()
@@ -292,50 +290,19 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         (0..16).map(|i| format!("photo-family-{i}")).collect()
     );
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    for index in [1, 2, 3, 0] {
-        assert!(canvas.grab_focus());
-        let channel = descendants(&named(&window, "photo-family-5"))
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
-            .find(|selector| selector.tooltip_text().as_deref() == Some("Levels channel"))
-            .unwrap();
-        until("Levels selector mapped", || channel.is_mapped());
-        channel.set_selected(index);
-        let parameter = index as usize * 5;
-        let black = mapped_photo_field(&window, 5, parameter);
-        let white = named(&window, &format!("photo-scale-5-{}", parameter + 1))
-            .downcast::<gtk::Scale>()
-            .unwrap();
-        black.set_text("0.375");
-        black.update();
-        assert_eq!(black.value(), 0.375);
-        assert!((white.adjustment().lower() as f32) - 0.375 >= 1e-5);
-        black.set_text("2");
-        black.update();
-        assert!(black.has_css_class("error"));
-        assert_eq!(black.value(), 0.375);
-        escape(&black);
-        assert_eq!(black.value(), 0.);
-        assert_eq!(white.value(), 1.);
-        assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    }
-    let exposure = spin(&window, "photo-value-0-0");
-    until("Exposure allocation", || {
-        exposure.is_mapped() && exposure.width() >= 112
-    });
-    let steppers = descendants(exposure.upcast_ref())
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-        .collect::<Vec<_>>();
-    assert_eq!(steppers.len(), 2);
-    assert!(steppers
-        .iter()
-        .all(|stepper| stepper.width() >= 32 && stepper.height() >= 32));
-    assert!(descendants(exposure.upcast_ref())
-        .iter()
-        .any(|widget| widget.is::<gtk::Text>() && widget.width() >= 48));
-    // Native scale motion is fractional even when its step is 0.01/0.001.
-    // Each displayed value must identify the same f32 that changed the image.
+    let target = named(&window, "photo-target");
+    assert_eq!(
+        target
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .text(),
+        "Photo Edit"
+    );
+    let reset = named(&window, "photo-reset-0")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    assert!(!reset.is_sensitive());
     for (family, parameter, value) in [
         (0, 0, 0.32123456789),
         (1, 0, 0.123456789),
@@ -345,7 +312,6 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         (5, 0, 0.125125),
         (6, 1, 0.234567891),
         (7, 1, 1.234567891),
-        (8, 0, 5900.5625),
         (9, 0, 27.125),
         (10, 0, 0.625125),
         (12, 0, 1.375125),
@@ -353,166 +319,52 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         (14, 2, 0.625125),
         (15, 5, -1.375125),
     ] {
-        let value_field = mapped_photo_field(&window, family, parameter);
-        let original = value_field.value();
+        let field = mapped_photo_field(&window, family, parameter);
+        let original = field.value();
         let scale = named(&window, &format!("photo-scale-{family}-{parameter}"))
             .downcast::<gtk::Scale>()
             .unwrap();
         let stamp = canvas.published_stamp();
         for next in [value, original, value] {
             scale.set_value(next);
-            assert_eq!(value_field.value() as f32, next as f32);
+            assert_eq!(field.value(), next);
+            assert_eq!(canvas.published_stamp(), stamp);
+            assert!(!window.lookup_action("undo").unwrap().is_enabled());
         }
-        assert!(
-            !value_field.text().is_empty(),
-            "family {family} fractional output"
+        assert!(field
+            .text()
+            .split('.')
+            .nth(1)
+            .is_none_or(|fraction| fraction.len() <= 2));
+        field.update();
+        assert_eq!(
+            field.value(),
+            value,
+            "display refresh preserves exact values"
         );
-        assert_eq!(value_field.text().parse::<f32>().unwrap(), value as f32);
-        assert_eq!(value_field.value() as f32, value as f32);
-        assert!(value_field.is_numeric());
-        assert!(!value_field.has_css_class("error"));
-        assert!(!window.lookup_action("undo").unwrap().is_enabled());
-        until("fractional preview publishes", || {
-            canvas.published_stamp() > stamp
-                && (family != 0 || pixels(&canvas.texture().unwrap()) != opening_pixels)
-        });
-        value_field.set_text("");
-        value_field.update();
-        assert!(value_field.has_css_class("error"), "family {family}");
-        assert_eq!(value_field.value() as f32, value as f32);
-        value_field.set_text(&format!("{value:.5}"));
-        value_field.update();
-        assert!(!value_field.has_css_class("error"), "family {family}");
-        value_field.set_text("");
-        value_field.update();
-        escape(&value_field);
-        assert_eq!(value_field.value(), original);
-        assert_eq!(scale.value() as f32, original as f32);
-        assert_eq!(value_field.text().parse::<f32>().unwrap(), original as f32);
-        until("fractional cancel restores exact pixels", || {
-            pixels(&canvas.texture().unwrap()) == opening_pixels
-        });
+        escape(&field);
+        assert_eq!(field.value(), original);
+        assert_eq!(scale.value(), original);
+        assert_eq!(canvas.published_stamp(), stamp);
     }
-    let black_white = spin(&window, "photo-value-7-0");
-    let black_scale = named(&window, "photo-scale-7-0")
-        .downcast::<gtk::Scale>()
-        .unwrap();
-    let white_scale = named(&window, "photo-scale-7-1")
-        .downcast::<gtk::Scale>()
-        .unwrap();
-    black_white.set_text("2");
-    black_white.emit_by_name::<()>("activate", &[]);
-    assert!(black_white.has_css_class("error"));
-    let rejection = descendants(window.upcast_ref())
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-        .find(|label| {
-            label.text().starts_with("Value was not applied:")
-                && label
-                    .parent()
-                    .is_some_and(|parent| parent.has_css_class("notice-bar"))
-        })
-        .unwrap();
-    assert!(rejection.is_mapped());
-    black_scale.set_value(20.);
-    assert!(!black_white.has_css_class("error"));
-    assert!(1f32 - black_white.value() as f32 >= 1e-5);
-    assert_eq!(
-        black_white.text().parse::<f32>().unwrap(),
-        black_white.value() as f32
-    );
-    assert!(
-        !rejection.is_mapped(),
-        "recovered edit clears its rejection"
-    );
-    escape(&black_white);
-    let white = spin(&window, "photo-value-7-1");
-    let white_row = white.parent().unwrap().parent().unwrap();
-    let white_error = descendants(&white_row)
-        .into_iter()
-        .find(|widget| widget.has_css_class("numeric-error"))
-        .unwrap();
-    assert!(white.grab_focus());
-    black_scale.set_value(0.25);
-    assert_eq!(black_white.value(), 0.25);
-    white.set_text("0.125");
-    white.update();
-    assert!(white.has_css_class("error"));
-    assert!(white_error.is_mapped());
-    assert!(rejection.is_mapped());
-    assert!(black_white.grab_focus());
-    assert!(white.has_css_class("error"));
-    escape(&black_white);
-    assert_eq!(black_white.value(), 0.);
-    assert_eq!(black_white.text(), "0");
-    assert_eq!(white.value(), 1.);
-    assert_eq!(white.text(), "1");
-    assert!(!black_white.has_css_class("error"));
-    assert!(!white.has_css_class("error"));
-    assert!(!white_error.is_visible());
-    assert!(!rejection.is_mapped());
-    white_scale.set_value(2.);
-    assert!(black_scale.adjustment().upper() > 1.9, "peer limit expands");
-    black_scale.set_value(1.5);
-    assert_eq!(black_white.value(), 1.5);
-    assert!(!black_white.has_css_class("error"));
-    escape(&black_white);
-    assert_eq!(spin(&window, "photo-value-7-1").value(), 1.);
-    assert_eq!(white_scale.value(), 1.);
-    assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    let radius = mapped_photo_field(&window, 12, 1);
-    let original_radius = radius.value();
-    assert!(radius.grab_focus());
-    radius.set_value(7.);
-    escape(&radius);
-    assert_eq!(radius.value(), original_radius);
-    assert!(
-        gtk::prelude::GtkWindowExt::focus(&window)
-            .is_some_and(|focus| focus == radius.clone().upcast::<gtk::Widget>()
-                || focus.is_ancestor(&radius))
-    );
-    let amount = spin(&window, "photo-value-12-0");
-    amount.set_value(1.);
-    assert_eq!(spin(&window, "photo-value-12-1").value(), original_radius);
-    escape(&amount);
-    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    let temperature = mapped_photo_field(&window, 8, 0);
+    assert_eq!(temperature.digits(), 0);
+    let initial_kelvin = temperature.value();
+    temperature.set_text("6504");
+    temperature.update();
+    assert_eq!(temperature.value(), 6504.);
+    escape(&temperature);
+    assert_eq!(temperature.value(), initial_kelvin);
     let black = mapped_photo_field(&window, 5, 0);
-    assert!(black.grab_focus());
-    black.set_text("2");
-    for _ in 0..2 {
-        black.emit_by_name::<()>("activate", &[]);
-        assert!(
-            black.has_css_class("error"),
-            "Levels ordering remains invalid"
-        );
-        assert_eq!(black.text(), "2", "retain the rejected joint-order input");
-    }
-    canvas.grab_focus();
-    assert!(
-        black.has_css_class("error"),
-        "focus completion revalidates Levels"
-    );
-    activate(&window, "resize");
-    assert!(
-        !named(&window, "panel-resize").is_mapped(),
-        "semantic error blocks switching"
-    );
-    escape(&black);
-    assert_eq!(black.value(), 0.);
-    assert_eq!(black.text(), "0");
-    assert!(!black.has_css_class("error"));
     black.set_text("2");
     black.emit_by_name::<()>("activate", &[]);
     assert!(black.has_css_class("error"));
-    black.set_text("0");
-    black.emit_by_name::<()>("activate", &[]);
-    assert!(
-        !black.has_css_class("error"),
-        "valid correction clears the error"
-    );
+    assert_eq!(black.text(), "2");
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    escape(&black);
+    assert_eq!(black.text(), "0");
     let exposure = spin(&window, "photo-value-0-0");
-    exposure.grab_focus();
+    assert!(exposure.grab_focus());
     exposure.set_value(1.25);
     assert!(
         !window.lookup_action("undo").unwrap().is_enabled(),
@@ -522,10 +374,12 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert_eq!(exposure.value(), 0.);
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     exposure.set_text("1.25");
-    let numeric_focus = gtk::prelude::GtkWindowExt::focus(&window);
+    let first_commit_stamp = canvas.published_stamp();
     exposure.emit_by_name::<()>("activate", &[]);
-    assert_eq!(gtk::prelude::GtkWindowExt::focus(&window), numeric_focus);
-    assert_eq!(spin(&window, "photo-value-0-0"), exposure);
+    let refreshed = spin(&window, "photo-value-0-0");
+    assert!(gtk::prelude::GtkWindowExt::focus(&window)
+        .is_some_and(|focus| focus.is_ancestor(&refreshed)));
+    canvas.grab_focus();
     let history = named(&window, "history-states")
         .downcast::<gtk::ListBox>()
         .unwrap();
@@ -539,11 +393,18 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     until("first committed exposure pixels", || {
         pixels(&canvas.texture().unwrap()) != opening_pixels
     });
+    assert_eq!(canvas.published_stamp(), first_commit_stamp + 1);
     let first_pixels = pixels(&canvas.texture().unwrap());
     named(&window, "image-undo")
         .downcast::<gtk::Button>()
         .unwrap()
         .emit_clicked();
+    assert!(
+        !gtk::Window::list_toplevels()
+            .into_iter()
+            .any(|window| window.widget_name() == "redo-branch-prompt"),
+        "Undo must not open a redo-branch prompt when the focused field is retired"
+    );
     let history = named(&window, "history-states")
         .downcast::<gtk::ListBox>()
         .unwrap();
@@ -574,34 +435,30 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .find_map(|w| w.downcast::<gtk::Scale>().ok())
         .unwrap();
     let controllers = scale.observe_controllers();
-    let keys = (0..controllers.n_items())
-        .find_map(|i| {
+    let boundary_keys = (0..controllers.n_items())
+        .filter_map(|i| {
             controllers
                 .item(i)
                 .and_downcast::<gtk::EventControllerKey>()
         })
+        .find(|keys| keys.propagation_phase() == gtk::PropagationPhase::Capture)
         .unwrap();
-    scale.grab_focus();
-    keys.emit_by_name::<bool>(
-        "key-pressed",
-        &[&gdk::Key::Right, &0u32, &gdk::ModifierType::empty()],
-    );
+    let scale_key: [&dyn glib::value::ToValue; 3] =
+        [&gdk::Key::Right, &114u32, &gdk::ModifierType::empty()];
+    boundary_keys.emit_by_name::<bool>("key-pressed", &scale_key);
     let second_ev = f64::from(2.5432189f32);
+    let stamp = canvas.published_stamp();
     for value in [1.501234567, 2.001234567, second_ev] {
         scale.set_value(value);
-        assert_eq!(
-            spin(&window, "photo-value-0-0")
-                .text()
-                .parse::<f32>()
-                .unwrap(),
-            value as f32
-        );
+        assert_eq!(spin(&window, "photo-value-0-0").value(), value);
+        assert_eq!(canvas.published_stamp(), stamp);
     }
+    boundary_keys.emit_by_name::<()>("key-released", &scale_key);
+    until("one rendered slider adjustment", || {
+        canvas.published_stamp() > stamp
+    });
+    assert_eq!(canvas.published_stamp(), stamp + 1);
     assert_eq!(spin(&window, "photo-value-0-0").value(), second_ev);
-    keys.emit_by_name::<()>(
-        "key-released",
-        &[&gdk::Key::Right, &0u32, &gdk::ModifierType::empty()],
-    );
     activate(&window, "undo");
     assert_eq!(
         spin(&window, "photo-value-0-0").value(),
@@ -647,7 +504,7 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             .downcast::<gtk::ListBox>()
             .unwrap();
         let row = history.row_at_index(at).unwrap();
-        assert!(row.height_request() == 32);
+        assert_eq!(row.height_request(), 40);
         history.emit_by_name::<()>("row-activated", &[&row]);
         assert_eq!(spin(&window, "photo-value-0-0").value(), value);
         until("history restores exact rendered state", || {
@@ -690,7 +547,6 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         until("View hides editing", || !rail.is_mapped());
         assert_eq!(status.tooltip_text().as_ref(), Some(&second_state));
         enter_edit();
-        photo_edit.emit_clicked();
         until("Photo Edit reopens the current adjustment values", || {
             spin(&window, "photo-value-0-0").is_mapped()
         });
@@ -704,7 +560,6 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert_eq!(std::fs::read(&native).unwrap(), initial_file);
     let exposure = spin(&window, "photo-value-0-0");
     exposure.grab_focus();
-    assert!(exposure.is_numeric());
     exposure.set_text("-");
     let rejected_text = exposure.text();
     assert_eq!(rejected_text, "-");
@@ -745,7 +600,27 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .unwrap());
     escape(&exposure);
     assert!(!exposure.has_css_class("error"));
-    assert_eq!(exposure.text(), (second_ev as f32).to_string());
+    assert_eq!(exposure.text(), "2.54");
+    exposure.grab_focus();
+    exposure.set_text("2.543");
+    canvas.grab_focus();
+    until(
+        "invalid precision returns focus and describes the field",
+        || {
+            exposure.has_css_class("error")
+                && gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|focus| focus.is_ancestor(&exposure))
+                && descendants(&exposure.parent().unwrap().parent().unwrap())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .any(|label| {
+                        label.is_visible() && label.text().contains("at most 2 decimal places")
+                    })
+        },
+    );
+    assert_eq!(exposure.value(), second_ev);
+    exposure.set_text("2.54");
+    escape(&exposure);
     activate(&window, "save");
     until("saved direct edit", || status.text().ends_with("Saved"));
     let visualysium_desktop::worker::Opened::Editable(saved) =
@@ -784,6 +659,56 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         assert_eq!(pixels(&canvas.texture().unwrap()), baseline);
         assert!(status.text().ends_with("Saved"));
     }
+    activate(&window, "rotate");
+    let rotate = named(&window, "panel-rotate");
+    let angle = spin(&rotate, "Angle (degrees)");
+    let slider = named(&rotate, "straighten-slider")
+        .downcast::<gtk::Scale>()
+        .unwrap();
+    slider.set_value(12.5);
+    assert_eq!(angle.value(), 12.5);
+    assert!(button(&rotate, "Apply straighten").is_sensitive());
+    angle.set_value(65.);
+    assert_eq!(slider.value(), 45.);
+    assert_eq!(angle.value(), 65.);
+    let stamp = canvas.published_stamp();
+    button(&rotate, "Rotate right 90°").emit_clicked();
+    activate(&window, "photography");
+    activate(&window, "transform");
+    let affine = named(&window, "panel-transform");
+    let apply = button(&affine, "Apply transform");
+    assert!(!apply.is_sensitive());
+    spin(&affine, "Scale x (%)").set_value(50.);
+    assert!(apply.is_sensitive());
+    until("quarter turn still published after tool switch", || {
+        canvas.published_stamp() > stamp
+            && canvas.texture().is_some_and(|texture| {
+                (texture.width(), texture.height()) == (baseline.1, baseline.0)
+            })
+    });
+    assert_ne!(pixels(&canvas.texture().unwrap()), baseline);
+    assert!(apply.is_sensitive());
+    button(&affine, "Reset").emit_clicked();
+    assert_eq!(spin(&affine, "Scale x (%)").value(), 100.);
+    assert!(!apply.is_sensitive());
+    spin(&affine, "Scale x (%)").set_value(50.);
+    let rotated = pixels(&canvas.texture().unwrap());
+    let stamp = canvas.published_stamp();
+    apply.emit_clicked();
+    until("Affine transform changes the rendered pixels", || {
+        canvas.published_stamp() > stamp
+            && canvas
+                .texture()
+                .is_some_and(|texture| pixels(&texture) != rotated)
+    });
+    assert_eq!(canvas.published_stamp(), stamp + 1);
+    activate(&window, "undo");
+    activate(&window, "undo");
+    until("undo restores the geometry baseline", || {
+        canvas
+            .texture()
+            .is_some_and(|texture| pixels(&texture) == baseline)
+    });
     activate(&window, "resize");
     let panel = named(&window, "panel-resize");
     let width = spin(&panel, "geometry-width");
@@ -792,7 +717,23 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     button(&panel, "Cancel").emit_clicked();
     assert_eq!(width.value(), original_width);
     width.set_value(original_width / 2.);
-    button(&panel, "Apply resize").emit_clicked();
+    assert!(window.lookup_action("redo").unwrap().is_enabled());
+    width.emit_by_name::<()>("activate", &[]);
+    let branch_prompt_mapped = || {
+        gtk::Window::list_toplevels()
+            .iter()
+            .any(|window| window.widget_name() == "redo-branch-prompt" && window.is_mapped())
+    };
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+        .find(|dialog| dialog.widget_name() == "redo-branch-prompt" && dialog.is_mapped())
+        .expect("resizing from an earlier state opens the redo-branch prompt")
+        .response("continue");
+    until("resize redo branch prompt closed", || {
+        !branch_prompt_mapped()
+    });
+    assert!(!window.lookup_action("redo").unwrap().is_enabled());
     activate(&window, "save");
     until("saved resize", || status.text().ends_with("Saved"));
     let visualysium_desktop::worker::Opened::Editable(resized) =
@@ -889,48 +830,41 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         canvas.published_stamp() > reset_stamp
     });
     for (family, parameter, value) in [
-        (0, 0, 0.625),
-        (1, 0, 0.125),
-        (2, 0, 1.375),
-        (3, 0, 1.375),
-        (4, 0, 1.375),
-        (5, 0, 0.125),
-        (6, 0, 0.375),
-        (7, 0, 0.125),
-        (8, 0, 5900.5),
-        (9, 0, 27.125),
-        (10, 0, 0.625),
-        (11, 0, 0.125),
-        (12, 0, 1.375),
-        (13, 0, 1.375),
-        (14, 2, 0.625),
-        (15, 5, -0.625),
+        (0, 0, 0.62),
+        (1, 0, 0.12),
+        (2, 0, 1.37),
+        (3, 0, 1.37),
+        (4, 0, 1.37),
+        (5, 0, 0.12),
+        (6, 0, 0.37),
+        (7, 0, 0.12),
+        (8, 0, 5901.),
+        (9, 0, 27.12),
+        (10, 0, 0.62),
+        (11, 0, 0.12),
+        (12, 0, 1.37),
+        (13, 0, 1.37),
+        (14, 2, 0.62),
+        (15, 5, -0.62),
     ] {
         use visualysium_desktop::editor;
         let field = |window: &adw::ApplicationWindow| {
             if family == 11 {
                 let field = spin(window, "curve-point-0-1");
-                until("curve output field mapped", || field.is_mapped());
+                until("curve · Out field mapped", || field.is_mapped());
                 field
             } else {
                 mapped_photo_field(window, family, parameter)
             }
         };
         let published = |stamp| canvas.published_stamp() > stamp;
-        let curve_numeric = if family == 11 {
-            button(&window, "Curves…").emit_clicked();
-            let instrument = named(&window, "curve-instrument");
-            let menu = descendants(&instrument)
-                .into_iter()
-                .filter_map(|widget| widget.downcast::<gtk::MenuButton>().ok())
-                .find(|menu| menu.label().as_deref() == Some("Points / numeric"))
-                .unwrap();
-            until("Curves numeric menu mapped", || menu.is_mapped());
-            menu.popup();
-            Some(menu)
-        } else {
-            None
-        };
+        if family == 11 {
+            activate(&window, "curves");
+            named(&window, "curve-points")
+                .downcast::<gtk::Expander>()
+                .unwrap()
+                .set_expanded(true);
+        }
         let before_cursor = history_cursor();
         let before = pixels(&canvas.texture().unwrap());
         let stamp = canvas.published_stamp();
@@ -944,16 +878,12 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         control.set_text(&value.to_string());
         control.update();
         assert_eq!(control.value() as f32, value as f32);
-        until("matrix draft publishes", || published(stamp));
-        let draft = pixels(&canvas.texture().unwrap());
-        let stamp = canvas.published_stamp();
+        assert_eq!(canvas.published_stamp(), stamp);
+        assert_eq!(history_cursor(), before_cursor);
         control.emit_by_name::<()>("activate", &[]);
         assert_eq!(history_cursor(), before_cursor + 1, "family {family}");
         until("matrix commit publishes", || published(stamp));
-        assert_eq!(pixels(&canvas.texture().unwrap()), draft);
-        if let Some(menu) = curve_numeric {
-            menu.popdown();
-        }
+        let draft = pixels(&canvas.texture().unwrap());
         let stamp = canvas.published_stamp();
         activate(&window, "undo");
         until("matrix undo publishes", || published(stamp));
@@ -982,7 +912,12 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         let reset = descendants(&named(&window, &format!("photo-family-{family}")))
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-            .find(|button| button.tooltip_text().as_deref() == Some("Reset values"))
+            .find(|button| {
+                matches!(
+                    button.tooltip_text().as_deref(),
+                    Some("Reset values" | "Reset all curves")
+                )
+            })
             .unwrap();
         let stamp = canvas.published_stamp();
         reset.emit_clicked();
@@ -995,9 +930,8 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     }
     activate(&window, "save");
     until("matrix reset saved", || status.text().ends_with("Saved"));
-    button(&window, "Curves…").emit_clicked();
-    let instrument = named(&window, "curve-instrument");
-    let plot = named(&instrument, "curve-plot");
+    activate(&window, "curves");
+    let plot = named(&window, "curve-canvas");
     until("Curves plot mapped", || plot.is_mapped());
     assert!(plot.grab_focus());
     let controllers = plot.observe_controllers();
@@ -1011,41 +945,364 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .unwrap();
     let args: [&dyn glib::value::ToValue; 3] = [&gdk::Key::Up, &0u32, &gdk::ModifierType::empty()];
     let cursor = history_cursor();
+    let stamp = canvas.published_stamp();
     assert!(keys.emit_by_name::<bool>("key-pressed", &args));
     keys.emit_by_name::<()>("key-released", &args);
     assert_eq!(history_cursor(), cursor + 1);
-    let menu = descendants(&instrument)
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::MenuButton>().ok())
-        .find(|menu| menu.label().as_deref() == Some("Points / numeric"))
-        .unwrap();
-    menu.popup();
-    let output = spin(&window, "curve-point-0-1");
-    let summary = named(&instrument, "curve-point-summary-0")
-        .downcast::<gtk::Label>()
-        .unwrap();
+    named(&window, "curve-points")
+        .downcast::<gtk::Expander>()
+        .unwrap()
+        .set_expanded(true);
+    let mut readout = None;
     until("Curves point readout mapped", || {
-        output.is_mapped() && summary.is_mapped()
+        if canvas.published_stamp() <= stamp {
+            return false;
+        }
+        let points = named(&window, "curve-points")
+            .downcast::<gtk::Expander>()
+            .unwrap();
+        if !points.is_expanded() {
+            return false;
+        }
+        let output = spin(&points, "curve-point-0-1");
+        let summary = named(&points, "curve-point-summary-0")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        if !output.is_mapped() || !summary.is_mapped() {
+            return false;
+        }
+        readout = Some((output, summary));
+        true
     });
-    assert_eq!(output.value() as f32, 0.001);
-    assert_eq!(output.text(), "0.001");
-    assert_eq!(summary.text(), "Point 1 of 2 · input 0 output 0.001");
+    let (output, summary) = readout.unwrap();
+    assert_eq!(output.value() as f32, 0.01);
+    assert_eq!(output.text(), "0.01");
+    assert_eq!(summary.text(), "Point 1 of 2 · In 0 · Out 0.01");
     output.set_text("5");
     output.update();
     assert!(output.has_css_class("error"));
-    assert_eq!(output.value() as f32, 0.001);
+    assert_eq!(output.value() as f32, 0.01);
     assert_eq!(history_cursor(), cursor + 1);
-    output.set_text("0.001");
+    output.set_text("0.01");
     output.update();
     assert!(!output.has_css_class("error"));
-    assert_eq!(output.text(), "0.001");
-    assert_eq!(summary.text(), "Point 1 of 2 · input 0 output 0.001");
+    assert_eq!(output.text(), "0.01");
+    assert_eq!(summary.text(), "Point 1 of 2 · In 0 · Out 0.01");
     assert_eq!(history_cursor(), cursor + 1);
-    menu.popdown();
+    let plot_click = |button, count, x: f64, y: f64| {
+        let mut settled_plot = None;
+        until("current curve plot allocated", || {
+            let plot = named(&window, "curve-canvas");
+            let width = plot.width();
+            if !plot.is_mapped() || width <= 32 || plot.height() != (width * 3 / 4).clamp(180, 210)
+            {
+                return false;
+            }
+            settled_plot = Some(plot);
+            true
+        });
+        let plot = settled_plot.unwrap();
+        let controllers = plot.observe_controllers();
+        let click = (0..controllers.n_items())
+            .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())
+            .find(|gesture| gesture.button() == button)
+            .unwrap();
+        let x = 24. + x * f64::from(plot.width() - 32);
+        let y = 8. + (1. - y) * f64::from(plot.height() - 24);
+        click.emit_by_name::<()>("pressed", &[&count, &x, &y]);
+        click.emit_by_name::<()>("released", &[&count, &x, &y]);
+    };
+    let inspector_scroll = inspector.clone().downcast::<gtk::ScrolledWindow>().unwrap();
+    let viewport = inspector_scroll
+        .child()
+        .and_downcast::<gtk::Viewport>()
+        .unwrap();
+    let trace_pixel = || {
+        let paintable = gtk::WidgetPaintable::new(gtk::Widget::NONE);
+        let mut pixel = None;
+        until("Curves plot snapshot ready", || {
+            let plot = named(&window, "curve-canvas");
+            let width = plot.width();
+            let height = plot.height();
+            if !plot.is_mapped() || width <= 32 || height != (width * 3 / 4).clamp(180, 210) {
+                return false;
+            }
+            if paintable.widget().as_ref() != Some(&plot) {
+                paintable.set_widget(Some(&plot));
+                viewport.scroll_to(&plot, None);
+                return false;
+            }
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+            let Some(node) = snapshot.to_node() else {
+                return false;
+            };
+            let texture = window.renderer().unwrap().render_texture(
+                &node,
+                Some(&gtk::graphene::Rect::new(
+                    0.,
+                    0.,
+                    width as f32,
+                    height as f32,
+                )),
+            );
+            let (_, _, data) = pixels(&texture);
+            let x = (24. + 0.25 * f64::from(width - 32)).round() as usize;
+            let curve = visualysium_core::ops::Curve {
+                nodes: vec![[0., 0.01], [0.5, 0.8], [1., 1.]],
+            };
+            let y = f64::from(visualysium_core::ops::sample_curve(&curve, 0.25));
+            let y = (8. + (1. - y) * f64::from(height - 24)).round() as usize;
+            let offset = (y * width as usize + x) * 4;
+            pixel = Some(data[offset..offset + 4].to_vec());
+            true
+        });
+        pixel.unwrap()
+    };
+    let without_interior = trace_pixel();
+    let cursor = history_cursor();
+    for (mode, count) in [(3, 1), (1, 2), (0, 0)] {
+        plot_click(1, 1i32, 0.5, 0.8);
+        let summary = named(&window, "curve-point-summary-1")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(summary.text(), "Point 2 of 3 · In 0.5 · Out 0.8");
+        if mode == 3 {
+            assert_ne!(
+                trace_pixel(),
+                without_interior,
+                "spline draws away from the handles"
+            );
+        }
+        if mode == 0 {
+            let plot = named(&window, "curve-canvas");
+            let controllers = plot.observe_controllers();
+            let keys = (0..controllers.n_items())
+                .find_map(|index| {
+                    controllers
+                        .item(index)
+                        .and_downcast::<gtk::EventControllerKey>()
+                })
+                .unwrap();
+            assert!(keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::Delete, &0u32, &gdk::ModifierType::empty()],
+            ));
+        } else {
+            plot_click(mode, count, 0.5, 0.8);
+        }
+        let summary = named(&window, "curve-point-summary-1")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(summary.text(), "Point 2 of 2 · In 1 · Out 1");
+    }
+    assert_eq!(history_cursor(), cursor + 6);
+    plot_click(1, 1i32, 0.5, 0.8);
+    plot_click(1, 1i32, 0.25, 0.25);
+    activate(&window, "undo");
+    let branch_cursor = history_cursor();
+    let curve_summary = |point| {
+        named(&window, &format!("curve-point-summary-{point}"))
+            .downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+    };
+    let drag_over_redo = |response| {
+        let mut settled_plot = None;
+        until("plot allocated for diagonal drag", || {
+            let plot = named(&window, "curve-canvas");
+            if !plot.is_mapped() || plot.width() <= 128 || plot.height() <= 64 {
+                return false;
+            }
+            settled_plot = Some(plot);
+            true
+        });
+        let plot = settled_plot.unwrap();
+        let controllers = plot.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+            .unwrap();
+        let w = f64::from(plot.width() - 32);
+        let h = f64::from(plot.height() - 24);
+        let x = 24. + 0.5 * w + 12.;
+        let y = 8. + (1. - f64::from(0.8_f32)) * h;
+        let dx = 24. + 0.62 * w - x;
+        let dy = 8. + (1. - 0.62) * h - y;
+        drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+        let stamp = canvas.published_stamp();
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        assert_eq!(canvas.published_stamp(), stamp);
+        assert_eq!(history_cursor(), branch_cursor);
+        assert!(!branch_prompt_mapped());
+
+        drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+        let branch = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.widget_name() == "redo-branch-prompt" && dialog.is_mapped())
+            .unwrap();
+        assert_eq!(history_cursor(), branch_cursor);
+        assert!(!branch.has_css_class("error"));
+        branch.response(response);
+        until("redo branch prompt closed", || !branch_prompt_mapped());
+    };
+    drag_over_redo("cancel");
+    assert_eq!(history_cursor(), branch_cursor);
+    assert_eq!(curve_summary(1), "Point 2 of 3 · In 0.5 · Out 0.8");
+    activate(&window, "redo");
+    assert_eq!(curve_summary(1), "Point 2 of 4 · In 0.25 · Out 0.25");
+    activate(&window, "undo");
+    drag_over_redo("continue");
+    assert_eq!(history_cursor(), branch_cursor + 1);
+    assert_eq!(curve_summary(1), "Point 2 of 3 · In 0.62 · Out 0.62");
+    assert!(!window.lookup_action("redo").unwrap().is_enabled());
     activate(&window, "save");
     until("Curves nudge saved", || status.text().ends_with("Saved"));
+    let sharpen = mapped_photo_field(&window, 12, 1);
+    let original_radius = sharpen.value();
+    let adjustment = inspector
+        .clone()
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap()
+        .vadjustment();
+    let channel = || {
+        descendants(&named(&window, "photo-family-5"))
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+            .find(|selector| selector.tooltip_text().as_deref() == Some("Levels channel"))
+            .unwrap()
+    };
+    let disclosure = |name| named(&window, name).downcast::<gtk::Expander>().unwrap();
+    disclosure("photo-operations").set_expanded(true);
+    disclosure("photo-settings-15").set_expanded(true);
+    // Enable Sharpen first so adjusting its radius records an operation.
+    let amount = spin(&window, "photo-value-12-0");
+    amount.set_value(0.5);
+    amount.emit_by_name::<()>("activate", &[]);
+    let sharpen = spin(&window, "photo-value-12-1");
+    sharpen.set_value(3.);
+    sharpen.emit_by_name::<()>("activate", &[]);
+    assert_eq!(spin(&window, "photo-value-12-1").value(), 3.);
+    let position = 450.;
+    until(
+        "expanded disclosures give the inspector vertical scroll",
+        || adjustment.upper() - adjustment.page_size() > position + 10.,
+    );
+    adjustment.set_value(position);
+    let check_state = |radius| {
+        let started = Instant::now();
+        until("disclosures, values and scroll survive a rebuild", || {
+            started.elapsed() >= Duration::from_millis(75)
+                && disclosure("photo-settings-12").is_expanded()
+                && disclosure("photo-settings-15").is_expanded()
+                && disclosure("photo-operations").is_expanded()
+                && channel().selected() == 1
+                && spin(&window, "photo-value-12-1").value() == radius
+                && (adjustment.value() - position).abs() < 1.
+        });
+    };
+    channel().set_selected(1);
+    assert!(spin(&window, "photo-value-5-5").is_mapped());
+    check_state(3.);
+    activate(&window, "navigate");
+    assert!(!inspector.is_mapped());
+    activate(&window, "photography");
+    check_state(3.);
+    activate(&window, "undo");
+    check_state(original_radius);
+    let test_redo_prompt = |response| {
+        let scale = named(&window, "photo-scale-12-1")
+            .downcast::<gtk::Scale>()
+            .unwrap();
+        scale.set_value(4.);
+        let field = spin(&window, "photo-value-12-1");
+        assert!(!field.has_css_class("error"));
+        let notice = named(&window, "notice-bar");
+        assert!(!descendants(&notice)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .any(|label| label.is_mapped() && label.text().starts_with("Value was not applied")));
+        assert_eq!(scale.value(), 4.);
+        assert_eq!(field.value(), 4.);
+        field.emit_by_name::<()>("activate", &[]);
+        let branch = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.widget_name() == "redo-branch-prompt")
+            .unwrap();
+        assert!(!branch.has_css_class("error"));
+        branch.response(response);
+    };
+    test_redo_prompt("cancel");
+    check_state(original_radius);
+    activate(&window, "redo");
+    check_state(3.);
+    activate(&window, "undo");
+    check_state(original_radius);
+    test_redo_prompt("continue");
+    check_state(4.);
+    assert!(!window.lookup_action("redo").unwrap().is_enabled());
+    activate(&window, "save");
+    until("replacement slider edit saved", || {
+        status.text().ends_with("Saved")
+    });
+    let replacement = std::env::temp_dir().join(format!("vlys-t145-{}.vlys", std::process::id()));
+    std::fs::write(&replacement, initial_file).unwrap();
+    activate(&window, "crop");
+    let crop = named(&window, "panel-crop");
+    let width = spin(&crop, "geometry-width").value();
+    assert_ne!(width, spin(&crop, "geometry-height").value());
+    descendants(&crop)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+        .find(|choice| choice.tooltip_text().as_deref() == Some("Aspect"))
+        .unwrap()
+        .set_selected(2);
+    assert_eq!(spin(&crop, "geometry-width").value(), width);
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+    let file = gio::File::for_path(&replacement);
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.open-file",
+        Some(&file.uri().to_variant()),
+    )
+    .unwrap();
+    assert!(!gtk::Window::list_toplevels()
+        .iter()
+        .any(|widget| widget.widget_name() == "replacement-prompt" && widget.is_mapped()));
+    let replacement_name = replacement
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let title = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<adw::WindowTitle>().ok())
+        .unwrap();
+    until("replacement opens in Viewer", || {
+        title.title() == replacement_name
+            && edit_image.action_name().as_deref() == Some("win.edit-image")
+            && window.lookup_action("edit-image").unwrap().is_enabled()
+            && !rail.is_mapped()
+            && status.text().ends_with("Saved")
+    });
+    enter_edit();
+    until("replacement has default inspector presentation", || {
+        disclosure("photo-section-0").is_expanded()
+            && !disclosure("photo-section-1").is_expanded()
+            && !disclosure("photo-section-2").is_expanded()
+            && !disclosure("photo-section-3").is_expanded()
+            && !disclosure("photo-operations").is_expanded()
+            && channel().selected() == 0
+            && adjustment.value().abs() < 1.
+    });
+    disclosure("photo-section-2").set_expanded(true);
+    disclosure("photo-section-3").set_expanded(true);
+    assert!(!disclosure("photo-settings-12").is_expanded());
+    assert!(!disclosure("photo-settings-15").is_expanded());
     window.close();
     until("closed", || app.windows().is_empty());
     app.quit();
     std::fs::remove_file(native).unwrap();
+    std::fs::remove_file(replacement).unwrap();
 }

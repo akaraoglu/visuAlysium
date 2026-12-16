@@ -240,3 +240,4 @@ pub mod raw;
 pub use export::*;
 pub use icc::compile_colour;
 pub use import::*;
+pub use raster::{decode_thumbnail_jpeg, encode_thumbnail_jpeg};

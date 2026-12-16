@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod blend;
 mod numerics;
+mod pointwise;
 pub(crate) mod spatial;
 pub(crate) use numerics::Prepared;
+pub use pointwise::sample_curve;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LevelChannel {
@@ -28,6 +30,16 @@ impl Default for LevelChannel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Curve {
     pub nodes: Vec<[f32; 2]>,
+}
+impl Curve {
+    fn is_valid(&self) -> bool {
+        (2..=64).contains(&self.nodes.len())
+            && self
+                .nodes
+                .iter()
+                .all(|p| range(p[0], 0., 1.) && range(p[1], -4., 4.))
+            && self.nodes.windows(2).all(|p| p[0][0] < p[1][0])
+    }
 }
 impl Default for Curve {
     fn default() -> Self {
@@ -187,13 +199,7 @@ impl OperationKind {
                     && c.input_white - c.input_black >= 1e-5
                     && range(c.gamma, 0.05, 10.)
             }),
-            Self::Curves { scopes } => scopes.iter().flatten().all(|c| {
-                (2..=64).contains(&c.nodes.len())
-                    && c.nodes
-                        .iter()
-                        .all(|p| range(p[0], 0., 1.) && range(p[1], -4., 4.))
-                    && c.nodes.windows(2).all(|p| p[0][0] < p[1][0])
-            }),
+            Self::Curves { scopes } => scopes.iter().flatten().all(Curve::is_valid),
             Self::GaussianBlur { sigma_px } => range(*sigma_px, 0., 128.),
             Self::Unsharp {
                 amount,

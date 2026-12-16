@@ -29,6 +29,9 @@ impl Workspace {
         if let Some(r) = a.unavailable {
             return Some(r.into());
         }
+        if id == "filmstrip" {
+            return self.filmstrip_unavailable().map(str::to_owned);
+        }
         let mode = self.pages.visible_child_name();
         if id.starts_with("compare-pane-") {
             return (mode.as_deref() != Some("compare"))
@@ -54,7 +57,7 @@ impl Workspace {
         if self.viewer.get() && ["undo", "redo", "curve-visibility"].contains(&id) {
             return Some("Open Edit Image to use this action.".into());
         }
-        if self.replacement_busy()
+        if self.replacement_in_progress()
             && [
                 "open",
                 "new",
@@ -64,11 +67,17 @@ impl Workspace {
                 "close",
             ]
             .contains(&id)
+            && (!matches!(id, "previous-image" | "next-image") || self.replacement_busy())
         {
             return Some("Wait for the current image replacement.".into());
         }
         if id == "cancel-work" && self.replacement_load.get().is_some() {
             return None;
+        }
+        if self.replacement_origin.borrow().is_some()
+            && matches!(id, "edit-image" | "save" | "save-as" | "export" | "viewer")
+        {
+            return Some("Wait for the photograph to finish opening.".into());
         }
         if mode.as_deref() != Some("editor")
             && [
@@ -90,8 +99,6 @@ impl Workspace {
             "histogram",
             "properties",
             "curve-visibility",
-            "hud-pin",
-            "reset-layout",
         ]
         .contains(&id)
         {
@@ -121,7 +128,6 @@ impl Workspace {
             "comparison",
             "browser-nav",
             "browser-metadata",
-            "filmstrip",
             "quit",
             "search",
             "help",
@@ -181,8 +187,8 @@ impl Workspace {
             if self.pages.visible_child_name().as_deref() == Some("browser") {
                 return Some("Switch to Viewer or Edit to navigate images.".into());
             }
-            return t
-                .source
+            return self
+                .navigation_path()
                 .as_ref()
                 .and_then(|path| self.browser.adjacent_path(path, id == "next-image"))
                 .is_none()
@@ -351,6 +357,10 @@ impl Workspace {
             self.message(&reason);
             return;
         }
+        if id == "guides" {
+            self.show_guide_controls();
+            return;
+        }
         if self.pages.visible_child_name().as_deref() == Some("compare")
             && ["close", "fullscreen"].contains(&id)
         {
@@ -382,9 +392,8 @@ impl Workspace {
                 "open-folder",
                 "histogram",
                 "properties",
+                "filmstrip",
                 "curve-visibility",
-                "hud-pin",
-                "reset-layout",
             ]
             .contains(&id)
         {
@@ -428,13 +437,8 @@ impl Workspace {
                 self.set_viewer(true);
                 self.resume_prepared_action();
             }
-            "viewer" | "edit-image" | "histogram" | "properties" | "curve-visibility"
-            | "hud-pin" | "reset-layout" => self.instrument_command(id),
-            "guides" => {
-                self.select_tool("navigate");
-                if self.active_tool.get() == "navigate" {
-                    self.show_guide_controls();
-                }
+            "viewer" | "edit-image" | "histogram" | "properties" | "curve-visibility" => {
+                self.instrument_command(id)
             }
             "comparison" => self.set_mode("compare"),
             "open-folder" => self.folder_dialog(),
@@ -450,12 +454,10 @@ impl Workspace {
             "previous-image" => self.adjacent_image(false),
             "next-image" => self.adjacent_image(true),
             "filmstrip" => {
-                self.browser.filmstrip_touched.set(true);
-                let shown = !self.browser.filmstrip_requested.get();
-                self.browser.filmstrip_requested.set(shown);
-                self.browser.filmstrip.set_visible(
-                    shown && self.pages.visible_child_name().as_deref() == Some("editor"),
-                );
+                self.browser
+                    .filmstrip_requested
+                    .set(!self.browser.filmstrip_requested.get());
+                self.sync_filmstrip();
             }
             "new" => self.new_dialog(),
             "open" => self.open_dialog(),
@@ -522,7 +524,10 @@ impl Workspace {
                     return;
                 }
                 self.show_inspector(!self.inspector_shown());
-                if !self.inspector_shown() {
+                if !self.split.is_collapsed()
+                    && !self.inspector_shown()
+                    && !self.image_inspector.has_focus()
+                {
                     self.canvas.grab_focus();
                 }
             }
@@ -724,7 +729,7 @@ impl Workspace {
             self.open_folder(path);
             return;
         }
-        if self.replacement_busy() {
+        if self.replacement_in_progress() {
             return;
         }
         if self
@@ -740,7 +745,23 @@ impl Workspace {
     }
 
     pub(super) fn replacement_busy(&self) -> bool {
+        self.replacement_in_progress()
+            && (self.replacement_edge.get().is_none()
+                || !self.viewer.get()
+                || self.replacement_needs_confirmation())
+    }
+
+    fn replacement_in_progress(&self) -> bool {
         self.replacement_pending.get() || self.replacement_load.get().is_some()
+    }
+
+    pub(super) fn navigation_path(&self) -> Option<PathBuf> {
+        let tabs = self.tabs.borrow();
+        self.replacement_load
+            .get()
+            .and_then(|id| tabs.items.iter().find(|tab| tab.id == id))
+            .or_else(|| tabs.active())
+            .and_then(|tab| tab.source.clone())
     }
 
     pub(super) fn replacement_has_draft(&self) -> bool {
@@ -789,6 +810,30 @@ impl Workspace {
     }
 
     pub(super) fn start_replacement(self: &Rc<Self>, target: Replacement) {
+        self.stage_replacement(target, None);
+    }
+
+    fn stage_replacement(
+        self: &Rc<Self>,
+        target: Replacement,
+        origin: Option<progressive_canvas::Origin>,
+    ) {
+        if self.replacement_load.get().is_some() {
+            return;
+        }
+        if matches!(target, Replacement::Canvas(..)) {
+            self.clear_viewer_arrow_hold();
+        }
+        let started = Instant::now();
+        let notice_focused = gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_some_and(|widget| widget.is_ancestor(&self.notice_bar));
+        self.reset_notice();
+        self.coordinates.set_visible(false);
+        if notice_focused && self.canvas.is_mapped() {
+            self.canvas.grab_focus();
+        }
+        self.replacement_notice_generation
+            .set(self.notice_generation.get());
         self.replacement_source.replace(self.replacement_source());
         let (title, path, task) = match target {
             Replacement::Photo(path) => (
@@ -803,6 +848,26 @@ impl Workspace {
                 ("Untitled".into(), None, Task::New(width, height))
             }
         };
+        let edge = match &task {
+            Task::ViewOpen { edge, .. } => Some(*edge),
+            _ => None,
+        };
+        let warm = path
+            .as_deref()
+            .filter(|_| edge.is_some() && !self.replacement_needs_confirmation())
+            .and_then(|path| self.browser.warm_texture(path));
+        let prior = origin.or_else(|| {
+            warm.as_ref().map(|_| progressive_canvas::Origin {
+                page: self
+                    .pages
+                    .visible_child_name()
+                    .unwrap_or_else(|| "browser".into()),
+                viewer: self.viewer.get(),
+                focus: gtk::prelude::GtkWindowExt::focus(&self.window)
+                    .map(|widget| widget.downgrade()),
+            })
+        });
+        self.replacement_origin.replace(prior);
         let (id, cancel, initial) = {
             let mut tabs = self.tabs.borrow_mut();
             let previous = tabs.active;
@@ -814,8 +879,18 @@ impl Workspace {
             (id, cancel, previous.is_none())
         };
         self.replacement_load.set(Some(id));
+        self.replacement_edge.set(edge.map(|edge| (id, edge)));
         self.begin_photo_open(id);
-        if initial {
+        if let Some((signature, (texture, dimensions, _))) = warm {
+            self.provisional.show(id, signature, texture, dimensions);
+            self.stack.set_visible_child_name("canvas");
+            self.apply_viewer(true);
+            if self.pages.visible_child_name().as_deref() != Some("editor") {
+                self.set_mode("editor");
+            }
+            crate::worker::loading_stage("viewer_provisional_installed", started);
+        } else if initial {
+            self.stack.set_visible_child_name("welcome");
             self.apply_viewer(true);
         }
         let result = self.worker.borrow_mut().enqueue(Job {
@@ -827,29 +902,132 @@ impl Workspace {
         if let Err(error) = result {
             self.reject_replacement(id, &error);
         } else {
+            if edge.is_some() {
+                self.warm_adjacent_photos();
+            }
             self.update_status();
+            self.update_actions();
+            self.refresh_image_info();
+        }
+    }
+
+    pub(super) fn retire_replacement(&self, ticket: TabId) -> Option<progressive_canvas::Origin> {
+        self.deferred_viewer_arrow.set(None);
+        self.cancel_viewer_hold_timer();
+        self.worker.borrow_mut().cancel_tab(ticket);
+        self.tabs.borrow_mut().remove(ticket);
+        self.replacement_load.set(None);
+        self.replacement_edge.set(None);
+        self.replacement_source.take();
+        self.opening_photo.set(None);
+        self.provisional.clear(ticket);
+        self.replacement_origin.take()
+    }
+
+    pub(super) fn supersede_photo_open(self: &Rc<Self>, ticket: TabId, path: PathBuf) {
+        let origin = self.retire_replacement(ticket);
+        if self
+            .tabs
+            .borrow()
+            .active()
+            .is_some_and(|tab| tab.source.as_ref() == Some(&path))
+        {
+            self.restore_replacement_origin(origin);
+            return;
+        }
+        self.stage_replacement(Replacement::Photo(path), origin);
+    }
+
+    pub(super) fn reissue_pending_fit(self: &Rc<Self>) {
+        let Some((id, edge)) = self.replacement_edge.get() else {
+            return;
+        };
+        let new_edge = self.view_fit_edge();
+        if edge == new_edge || self.provisional.ticket() != Some(id) {
+            return;
+        }
+        let (ticket, cancel, path) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(id).filter(|tab| tab.opening) else {
+                return;
+            };
+            let Some(path) = tab.source.clone() else {
+                return;
+            };
+            tab.job_cancel.cancel();
+            tab.job_cancel = CancelToken::default();
+            tab.serial += 1;
+            (tab.serial, tab.job_cancel.clone(), path)
+        };
+        self.replacement_edge.set(Some((id, new_edge)));
+        self.worker.borrow_mut().cancel_tab(id);
+        let result = self.worker.borrow_mut().enqueue(Job {
+            tab: id,
+            ticket,
+            cancel,
+            task: Task::ViewOpen {
+                path,
+                edge: new_edge,
+                use_warm_fit: true,
+            },
+        });
+        if let Err(error) = result {
+            self.reject_replacement(id, &error);
+        } else {
+            self.warm_adjacent_photos();
         }
     }
 
     fn reject_replacement(self: &Rc<Self>, id: TabId, error: &str) {
+        self.clear_viewer_arrow_hold();
+        self.provisional.clear(id);
+        let origin = self.replacement_origin.take();
+        self.replacement_edge.set(None);
         self.replacement_load.set(None);
         self.replacement_source.take();
         self.opening_photo.set(None);
-        if self.tabs.borrow().active == Some(id) {
-            self.fail_tab(id, error);
+        if let Some(origin) = origin {
+            self.tabs.borrow_mut().remove(id);
+            self.restore_replacement_origin(Some(origin));
+        } else if self.tabs.borrow().active == Some(id) {
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(id) {
+                tab.opening = false;
+                tab.pending_since = None;
+                tab.error = Some(error.into());
+            }
             self.refresh(false);
         } else {
             self.tabs.borrow_mut().remove(id);
             self.update_status();
             self.update_actions();
+            self.refresh_image_info();
         }
-        self.message(error);
+        if self.notice_generation.get() == self.replacement_notice_generation.get() {
+            self.message(error);
+        }
+    }
+
+    fn restore_replacement_origin(self: &Rc<Self>, origin: Option<progressive_canvas::Origin>) {
+        if let Some(origin) = origin {
+            self.apply_viewer(origin.viewer);
+            self.refresh(false);
+            self.set_mode(&origin.page);
+            if let Some(focus) = origin
+                .focus
+                .and_then(|focus| focus.upgrade())
+                .filter(|focus| focus.is_mapped())
+            {
+                focus.grab_focus();
+            }
+        } else {
+            self.refresh(false);
+        }
     }
 
     fn finish_replacement(
         self: &Rc<Self>,
         id: TabId,
-        histogram: Option<(u64, crate::canvas::DisplayFrame)>,
+        histogram: Option<instruments::ReadoutFrame>,
         draft_confirmed: bool,
     ) {
         let active = self.tabs.borrow().active;
@@ -869,7 +1047,7 @@ impl Workspace {
         } else if !draft_confirmed && active != Some(id) && self.replacement_has_draft() {
             self.confirm_ready_draft_replacement(id, histogram);
         } else {
-            self.histogram.borrow_mut().frame = histogram.map(|(stamp, frame)| (id, stamp, frame));
+            self.histogram.borrow_mut().frame = histogram;
             self.accept_replacement(id);
         }
     }
@@ -877,12 +1055,14 @@ impl Workspace {
     fn confirm_ready_draft_replacement(
         self: &Rc<Self>,
         id: TabId,
-        histogram: Option<(u64, crate::canvas::DisplayFrame)>,
+        histogram: Option<instruments::ReadoutFrame>,
     ) {
         let dialog = adw::MessageDialog::new(
             Some(&self.window),
             Some("Discard the current draft?"),
-            Some("The next image is ready. Confirm that you want to discard the current draft and switch."),
+            Some(
+                "The next image is ready. Confirm that you want to discard the current draft and switch.",
+            ),
         );
         dialog.set_modal(true);
         dialog.add_responses(&[
@@ -921,6 +1101,9 @@ impl Workspace {
         let viewer = tabs.active().is_some_and(|tab| tab.source.is_some());
         drop(tabs);
         self.replacement_load.set(None);
+        self.replacement_edge.set(None);
+        self.provisional.clear(id);
+        self.replacement_origin.take();
         self.replacement_source.take();
         let reveal = self.opening_photo.get().is_some();
         self.opening_photo.set(None);
@@ -946,11 +1129,12 @@ impl Workspace {
             .and_then(|tab| tab.source.clone());
         if let Some(path) = path {
             if self.pages.visible_child_name().as_deref() == Some("editor") {
-                self.index_image_folder(&path);
+                self.index_image_folder_after_paint(path);
+            } else if let Some(parent) = path.parent() {
+                self.remember_location(parent);
             }
-            self.remember_location(path);
         }
-        self.refresh(true);
+        self.refresh(!viewer);
         if self
             .tabs
             .borrow()
@@ -962,6 +1146,11 @@ impl Workspace {
         }
         if self.quit_pending.get() && !self.close_prompt.get() {
             self.continue_quit();
+        }
+        self.warm_adjacent_photos();
+        self.update_pointer_coordinates();
+        if viewer {
+            self.note_viewer_image_committed(id);
         }
     }
 
@@ -1064,7 +1253,11 @@ impl Workspace {
             let Some(view) = tab.viewing.as_mut() else {
                 return;
             };
-            if view.preparing.is_some() || tab.opening || tab.session.is_some() {
+            if view.source.camera_preview
+                || view.preparing.is_some()
+                || tab.opening
+                || tab.session.is_some()
+            {
                 return;
             }
             let dimensions = view.source.dimensions;
@@ -1130,7 +1323,12 @@ impl Workspace {
             t.pending_since = None;
             t.error = Some(error.into());
         }
-        self.message(error);
+        if self.pages.visible_child_name().as_deref() == Some("editor")
+            && self.tabs.borrow().active == Some(id)
+            && !self.replacement_in_progress()
+        {
+            self.message(error);
+        }
     }
     pub(super) fn schedule_active(self: &Rc<Self>) {
         self.request_active_render(false);
@@ -1161,12 +1359,7 @@ impl Workspace {
                 let c = current.state.canvas();
                 [c.width, c.height]
             };
-            let viewport = if self.canvas.is_mapped() {
-                [self.canvas.width(), self.canvas.height()]
-            } else {
-                [self.pages.width(), self.pages.height()]
-            }
-            .map(|extent| f64::from(extent.max(1)));
+            let viewport = self.render_viewport();
             let scale = self.window.scale_factor();
             s.view.reconcile(d, viewport, scale);
             let region = s.view.render_region(d, viewport, scale);
@@ -1208,11 +1401,11 @@ impl Workspace {
                 }
             }
             t.pending_since = Some(Instant::now());
-            let opening = if t.before.is_none() || t.before_region != Some(region) {
-                Some(s.opening.clone())
-            } else {
-                None
-            };
+            let original = s.opening.state.canvas();
+            let before_region =
+                crate::worker::opening_region(d, [original.width, original.height], region);
+            let opening = (t.before.is_none() || t.before_region != Some(before_region))
+                .then(|| s.opening.clone());
             Job {
                 tab: id,
                 ticket: t.serial,
@@ -1275,14 +1468,28 @@ impl Workspace {
             self.export_cancel.borrow_mut().take();
             let message = match result {
                 Ok(receipt) => export::receipt_text(&receipt),
-                Err(visualysium_formats::export::FileExportError::PublishedDurabilityUnknown { receipt, .. }) =>
-                    format!("File written. We couldn’t confirm it was saved to disk. Check the file before retrying.\n{}", receipt.destination.display()),
+                Err(visualysium_formats::export::FileExportError::PublishedDurabilityUnknown {
+                    receipt,
+                    ..
+                }) => format!(
+                    "File written. We couldn’t confirm it was saved to disk. Check the file before retrying.\n{}",
+                    receipt.destination.display()
+                ),
                 Err(visualysium_formats::export::FileExportError::Conflict { destination }) => {
-                    let name = destination.file_name().unwrap_or_default().to_string_lossy();
-                    format!("Export failed: ‘{name}’ already exists or changed. Choose a new name or try again.")
+                    let name = destination
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    format!(
+                        "Export failed: ‘{name}’ already exists or changed. Choose a new name or try again."
+                    )
                 }
-                Err(visualysium_formats::export::FileExportError::Cancelled) => "Export cancelled. No file written.".into(),
-                Err(visualysium_formats::export::FileExportError::BeforePublication(error)) => format!("Export failed: {error}"),
+                Err(visualysium_formats::export::FileExportError::Cancelled) => {
+                    "Export cancelled. No file written.".into()
+                }
+                Err(visualysium_formats::export::FileExportError::BeforePublication(error)) => {
+                    format!("Export failed: {error}")
+                }
             };
             *self.export_result.borrow_mut() = message.clone();
             self.message(if message.starts_with("Export complete:") {
@@ -1305,6 +1512,7 @@ impl Workspace {
         }
         let active = self.tabs.borrow().active == Some(done.tab);
         let staged = self.replacement_load.get() == Some(done.tab);
+        let previous_error;
         let mut staged_histogram = None;
         let mut replacement_save = None;
         let mut render = false;
@@ -1317,6 +1525,7 @@ impl Workspace {
             let Some(t) = tabs.get_mut(done.tab) else {
                 return;
             };
+            previous_error = t.error.clone();
             match done.completion {
                 Completion::Open(result) => {
                     if !t.accepts_open(done.ticket) {
@@ -1325,8 +1534,34 @@ impl Workspace {
                     t.opening = false;
                     opened = true;
                     t.pending_since = None;
+                    let result = result.and_then(|opened| {
+                        let matches = match &opened {
+                            Opened::Viewing(photo) => {
+                                t.source.as_ref() == Some(&photo.source.path)
+                                    && self.provisional.matches(t.id, &photo.source)
+                            }
+                            Opened::Editable(session) if self.provisional.ticket() == Some(t.id) => {
+                                t.source.as_ref().zip(session.opened_file).is_some_and(|(path, stamp)| {
+                                    let snapshot = session.snapshot();
+                                    let canvas = snapshot.state.canvas();
+                                    let source = viewing::ViewSource {
+                                        path: path.clone(), dimensions: [canvas.width, canvas.height],
+                                        stamp, camera_preview: false,
+                                    };
+                                    viewing::FileStamp::read(path) == Some(stamp)
+                                        && self.provisional.matches(t.id, &source)
+                                })
+                            }
+                            _ => true,
+                        };
+                        if !matches {
+                            return Err("The photo changed during opening. Reopen it to view its latest contents.".into());
+                        }
+                        Ok(opened)
+                    });
                     match result {
                         Ok(Opened::Editable(s)) => {
+                            t.opened_file = s.opened_file;
                             t.viewing = None;
                             t.session = Some(s);
                             t.error = None;
@@ -1334,20 +1569,29 @@ impl Workspace {
                         }
                         Ok(Opened::Viewing(photo)) => {
                             let viewing::ViewedPhoto { source, fit, .. } = *photo;
+                            t.opened_file = Some(source.stamp);
                             if staged {
-                                staged_histogram = Some((done.ticket + 1, fit.clone()));
+                                staged_histogram = Some((
+                                    instruments::ReadoutKey::Preview(t.id, done.ticket),
+                                    fit.clone(),
+                                ));
                             } else {
-                                self.histogram.borrow_mut().frame =
-                                    Some((t.id, done.ticket + 1, fit.clone()));
+                                self.histogram.borrow_mut().frame = Some((
+                                    instruments::ReadoutKey::Preview(t.id, done.ticket),
+                                    fit.clone(),
+                                ));
                             }
+                            let fit_frame = fit.clone();
                             let fit: gdk::Texture = fit.texture().upcast();
                             t.current = Some(fit.clone());
+                            t.current_frame = Some(fit_frame.clone());
                             t.current_stamp = done.ticket + 1;
                             t.current_region = None;
                             t.readonly = None;
                             t.viewing = Some(ViewingTab {
                                 source,
                                 fit,
+                                fit_frame,
                                 requested: None,
                                 preparing: None,
                             });
@@ -1364,15 +1608,23 @@ impl Workspace {
                             frame,
                             dimensions,
                             reason,
+                            opened_file,
                         }) => {
+                            t.opened_file = opened_file;
                             if staged {
-                                staged_histogram = Some((done.ticket + 1, frame.clone()));
+                                staged_histogram = Some((
+                                    instruments::ReadoutKey::Preview(t.id, done.ticket),
+                                    frame.clone(),
+                                ));
                             } else {
-                                self.histogram.borrow_mut().frame =
-                                    Some((t.id, done.ticket + 1, frame.clone()));
+                                self.histogram.borrow_mut().frame = Some((
+                                    instruments::ReadoutKey::Preview(t.id, done.ticket),
+                                    frame.clone(),
+                                ));
                             }
                             t.viewing = None;
                             t.readonly = Some((dimensions, reason));
+                            t.current_frame = Some(frame.clone());
                             t.current = Some(frame.texture().upcast());
                             t.current_region = Some(crate::view::RenderRegion::full(dimensions));
                             t.error = None;
@@ -1394,6 +1646,7 @@ impl Workspace {
                     t.pending_since = None;
                     match result {
                         Ok(frame) => {
+                            t.current_frame = Some(frame.clone());
                             t.current = Some(frame.texture().upcast());
                             t.current_stamp = done.ticket + 1;
                             t.current_region = Some(region);
@@ -1437,7 +1690,7 @@ impl Workspace {
                     if !t.accepts(&identity) {
                         return;
                     }
-                    first_render = self.replacement_load.get() == Some(done.tab);
+                    first_render = staged || t.current.is_none();
                     if frames.is_ok() {
                         if let Some(session) = t.session.as_ref() {
                             let snapshot = session.snapshot();
@@ -1452,26 +1705,39 @@ impl Workspace {
                     t.pending_since = None;
                     match frames {
                         Ok((current, before)) => {
-                            if t.dimensions().is_some_and(|dimensions| {
+                            let dimensions = t.dimensions();
+                            if dimensions.is_some_and(|dimensions| {
                                 identity.region.roi
                                     == crate::view::RenderRegion::full(dimensions).roi
                             }) {
                                 if staged {
-                                    staged_histogram = Some((identity.serial, current.clone()));
+                                    staged_histogram = Some((
+                                        instruments::ReadoutKey::from(&identity),
+                                        current.clone(),
+                                    ));
                                 } else {
-                                    self.histogram.borrow_mut().frame =
-                                        Some((t.id, identity.serial, current.clone()));
+                                    self.histogram.borrow_mut().frame = Some((
+                                        instruments::ReadoutKey::from(&identity),
+                                        current.clone(),
+                                    ));
                                 }
-                            } else if !staged && identity.preview.is_some() {
-                                self.histogram.borrow_mut().frame = None;
                             }
                             t.viewing = None;
+                            t.current_frame = Some(current.clone());
                             t.current = Some(current.texture().upcast());
                             t.current_stamp = identity.serial;
                             t.current_region = Some(identity.region);
                             if let Some(before) = before {
                                 t.before = Some(before.texture().upcast());
-                                t.before_region = Some(identity.region);
+                                t.before_region =
+                                    dimensions.zip(t.session.as_ref()).map(|(d, session)| {
+                                        let original = session.opening.state.canvas();
+                                        crate::worker::opening_region(
+                                            d,
+                                            [original.width, original.height],
+                                            identity.region,
+                                        )
+                                    });
                             }
                             if active && t.view().fit && identity.preview.is_none() {
                                 self.fit_frame.replace(FitFrame::capture(&identity, t));
@@ -1479,7 +1745,9 @@ impl Workspace {
                             t.error = None;
                         }
                         Err(e) => {
-                            t.error = Some(format!("Preview failed: {e}. Last valid pixels are retained. Retry the preview or undo the edit."));
+                            t.error = Some(format!(
+                                "Preview failed: {e}. Last valid pixels are retained. Retry the preview or undo the edit."
+                            ));
                         }
                     }
                 }
@@ -1512,12 +1780,16 @@ impl Workspace {
                                     self.quit_pending.set(false);
                                 }
                                 Err(e) => {
-                                    t.error=Some(format!("Save acknowledgement failed: {e}. Unsaved work is retained."));
+                                    t.error = Some(format!(
+                                        "Save acknowledgement failed: {e}. Unsaved work is retained."
+                                    ));
                                     self.quit_pending.set(false);
                                 }
                             },
                             Err(e) => {
-                                t.error=Some(format!("Native save failed or durability is unknown: {e}. Unsaved work is retained. Retry Save or choose Save As."));
+                                t.error = Some(format!(
+                                    "Native save failed or durability is unknown: {e}. Unsaved work is retained. Retry Save or choose Save As."
+                                ));
                                 self.quit_pending.set(false);
                             }
                         }
@@ -1560,7 +1832,7 @@ impl Workspace {
             self.finish_replacement(done.tab, staged_histogram, false);
             return;
         }
-        if opened {
+        if opened || first_render {
             let path = self
                 .tabs
                 .borrow()
@@ -1570,9 +1842,14 @@ impl Workspace {
                 .and_then(|t| t.source.clone());
             if let Some(path) = path {
                 if active && self.pages.visible_child_name().as_deref() == Some("editor") {
-                    self.index_image_folder(&path);
+                    if !render {
+                        self.index_image_folder_after_paint(path);
+                    }
+                } else if opened {
+                    if let Some(parent) = path.parent() {
+                        self.remember_location(parent);
+                    }
                 }
-                self.remember_location(path);
             }
         }
         if closed {
@@ -1581,6 +1858,13 @@ impl Workspace {
         }
         if active || closed {
             self.refresh(opened || closed);
+            if opened
+                && active
+                && self.viewer.get()
+                && self.pages.visible_child_name().as_deref() == Some("editor")
+            {
+                self.note_viewer_image_committed(done.tab);
+            }
             if opened
                 && self
                     .tabs
@@ -1592,8 +1876,14 @@ impl Workspace {
                 self.canvas.grab_focus();
             }
             let error = self.tabs.borrow().active().and_then(|t| t.error.clone());
-            if let Some(e) = error {
-                self.message(&e);
+            if active
+                && self.pages.visible_child_name().as_deref() == Some("editor")
+                && self.replacement_load.get().is_none()
+                && error != previous_error
+            {
+                if let Some(error) = error {
+                    self.message(&error);
+                }
             }
         }
         if render && active {
@@ -1671,5 +1961,50 @@ impl Workspace {
             t.error=Some("Operation cancelled. The last valid document and pixels are retained. Use Retry, Save As or Open.".into());
         }
         self.refresh(false);
+    }
+    pub(super) fn render_viewport(&self) -> [f64; 2] {
+        render_viewport_extent(
+            self.canvas.is_mapped(),
+            [self.canvas.width(), self.canvas.height()],
+            [self.pages.width(), self.pages.height()],
+            [self.window.default_width(), self.window.default_height()],
+        )
+    }
+}
+
+fn render_viewport_extent(
+    canvas_mapped: bool,
+    canvas: [i32; 2],
+    pages: [i32; 2],
+    default: [i32; 2],
+) -> [f64; 2] {
+    let extent = if canvas_mapped && canvas[0] > 0 && canvas[1] > 0 {
+        canvas
+    } else if pages[0] > 0 && pages[1] > 0 {
+        pages
+    } else {
+        default
+    };
+    extent.map(|size| f64::from(size.max(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_viewport_extent;
+
+    #[test]
+    fn unallocated_canvas_falls_back_to_pages_then_window_default() {
+        assert_eq!(
+            render_viewport_extent(true, [816, 561], [1280, 800], [1280, 800]),
+            [816., 561.]
+        );
+        assert_eq!(
+            render_viewport_extent(true, [0, 0], [1280, 800], [1280, 800]),
+            [1280., 800.]
+        );
+        assert_eq!(
+            render_viewport_extent(false, [0, 0], [0, 0], [1280, 800]),
+            [1280., 800.]
+        );
     }
 }

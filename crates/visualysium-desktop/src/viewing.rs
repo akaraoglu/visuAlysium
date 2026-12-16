@@ -7,19 +7,91 @@ use std::{
     fs::{File, Metadata},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
-use visualysium_core::{limits, CancelToken, LinearFrame, ResourceLimits};
-use visualysium_formats::{decode_for_viewing, ViewingRaster};
+use visualysium_core::{limits, CancelToken, CoreError, LimitKind, LinearFrame, ResourceLimits};
+use visualysium_formats::{decode_for_viewing, FormatError, ViewingRaster};
 
+pub(super) const VIEW_UI_BYTES: usize = 320 << 20;
+
+#[derive(Debug)]
+pub(crate) enum ViewError {
+    BufferBytes,
+    Other(String),
+}
+
+impl From<CoreError> for ViewError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::ResourceLimit(LimitKind::BufferBytes) => Self::BufferBytes,
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl From<FormatError> for ViewError {
+    fn from(error: FormatError) -> Self {
+        match error {
+            FormatError::Core(error) => error.into(),
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl From<String> for ViewError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for ViewError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+const MAX_RETAINED_ENTRIES: usize = 16;
 const MAX_RETAINED_BYTES: usize = 192 * 1024 * 1024;
 const MIN_GPU_PIXELS: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     identity: [u64; 3],
     times: [i64; 4],
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        metadata.is_file().then(|| Self::from(metadata))
+    }
+
+    pub(crate) fn matches_listing(
+        self,
+        bytes: u64,
+        modified: Option<std::time::SystemTime>,
+    ) -> bool {
+        use std::time::{Duration, UNIX_EPOCH};
+        let (seconds, nanos) = (self.times[0], self.times[1] as u64);
+        let stamp = if seconds >= 0 {
+            UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))
+        }
+        .and_then(|time| time.checked_add(Duration::from_nanos(nanos)));
+        bytes == self.identity[2] && modified.is_some() && modified == stamp
+    }
+
+    pub(crate) fn validate(self, path: &Path, file: &File) -> Result<(), String> {
+        let opened = Self::from(file.metadata().map_err(|e| e.to_string())?);
+        if opened != self || Self::read(path) != Some(self) {
+            return Err(
+                "The photo changed on disk. Reopen the file to view its latest contents.".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl From<Metadata> for FileStamp {
@@ -40,7 +112,8 @@ impl From<Metadata> for FileStamp {
 pub struct ViewSource {
     pub path: PathBuf,
     pub dimensions: [u32; 2],
-    stamp: FileStamp,
+    pub(crate) stamp: FileStamp,
+    pub(crate) camera_preview: bool,
 }
 
 impl ViewSource {
@@ -51,14 +124,7 @@ impl ViewSource {
     }
 
     pub fn validate(&self, file: &File) -> Result<(), String> {
-        let opened = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
-        let current = FileStamp::from(std::fs::metadata(&self.path).map_err(|e| e.to_string())?);
-        if opened != self.stamp || current != self.stamp {
-            return Err(
-                "The photo changed on disk. Reopen the file to view its latest contents.".into(),
-            );
-        }
-        Ok(())
+        self.stamp.validate(&self.path, file)
     }
 }
 
@@ -74,6 +140,7 @@ pub(crate) struct FitRenderer {
 }
 
 impl FitRenderer {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             try_gpu: std::env::var_os("VISUALYSIUM_WGPU_VIEW").is_some_and(|value| value == "1"),
@@ -155,9 +222,70 @@ fn report_gpu_fallback(error: &str) {
 pub(crate) struct WarmFits(VecDeque<(u32, ViewedPhoto)>);
 
 impl WarmFits {
-    const CACHE_BYTES: usize = 48 * 1024 * 1024;
-    const CACHE_ENTRIES: usize = 8;
+    const CACHE_BYTES: usize = 192 << 20;
+    const CACHE_ENTRIES: usize = 24;
 
+    pub(crate) fn pooled_open(
+        cache: &Mutex<Self>,
+        path: &Path,
+        edge: u32,
+        remember: bool,
+        limits: &ResourceLimits,
+        cancel: &CancelToken,
+    ) -> Result<Result<ViewedPhoto, FileStamp>, ViewError> {
+        cancel.check()?;
+        let started = Instant::now();
+        let stamp = FileStamp::read(path);
+        let needed = (edge as usize)
+            .saturating_mul(edge as usize)
+            .saturating_mul(4)
+            .min(MAX_DISPLAY_BYTES);
+        let ui = &limits.resources().ui;
+        let cached = {
+            let mut cache = cache.lock().expect("Fit cache");
+            let cached = cache.take_stamp(path, edge, stamp);
+            if cached.is_none() {
+                cache.evict_for_ui_headroom(needed, Some(ui));
+            }
+            cached
+        };
+        if let Some(photo) = cached {
+            photo.source.open()?;
+            cancel.check()?;
+            cache.lock().expect("Fit cache").remember(
+                edge,
+                photo.source.clone(),
+                photo.fit.clone(),
+            );
+            super::loading_stage("viewer_warm_fit_hit", started);
+            return Ok(Ok(photo));
+        }
+        let mut result = open_with_limits(path, edge, limits, None, cancel);
+        if matches!(result, Err(ViewError::BufferBytes))
+            && VIEW_UI_BYTES.saturating_sub(ui.used()) < needed
+        {
+            let evicted = {
+                let mut cache = cache.lock().expect("Fit cache");
+                let evicted = !cache.0.is_empty();
+                cache.0.clear();
+                evicted
+            };
+            if evicted {
+                result = open_with_limits(path, edge, limits, None, cancel);
+            }
+        }
+        let result = result?;
+        if let Ok(photo) = &result {
+            if remember {
+                let mut cache = cache.lock().expect("Fit cache");
+                cancel.check()?;
+                cache.remember(edge, photo.source.clone(), photo.fit.clone());
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub(crate) fn open(
         &mut self,
         path: &Path,
@@ -165,11 +293,11 @@ impl WarmFits {
         viewer_open: bool,
         renderer: &mut FitRenderer,
         cancel: &CancelToken,
-    ) -> Result<Option<ViewedPhoto>, String> {
-        cancel.check().map_err(|e| e.to_string())?;
+    ) -> Result<Option<ViewedPhoto>, ViewError> {
+        cancel.check()?;
         let started = Instant::now();
         if let Some(cached) = self.take_current(path, edge) {
-            cancel.check().map_err(|e| e.to_string())?;
+            cancel.check()?;
             if viewer_open {
                 self.0
                     .retain(|(_, photo)| photo.source.path.parent() == path.parent());
@@ -184,9 +312,10 @@ impl WarmFits {
             &ResourceLimits::default(),
             Some(renderer),
             cancel,
-        )?;
+        )?
+        .ok();
         if let Some(photo) = photo.as_ref().filter(|_| viewer_open) {
-            cancel.check().map_err(|e| e.to_string())?;
+            cancel.check()?;
             self.0
                 .retain(|(_, cached)| cached.source.path.parent() == path.parent());
             self.remember(edge, photo.source.clone(), photo.fit.clone());
@@ -194,32 +323,19 @@ impl WarmFits {
         Ok(photo)
     }
 
-    pub(crate) fn warm(&mut self, path: &Path, edge: u32, cancel: &CancelToken) {
-        if cancel.check().is_err() {
-            return;
-        }
-        self.0.retain(|(cached_edge, photo)| {
-            *cached_edge == edge && photo.source.path.parent() == path.parent()
-        });
-        if let Some(cached) = self.take_current(path, edge) {
-            self.0.push_back((edge, cached));
-            return;
-        }
-        let mut resources = limits::Resources::default();
-        resources.cpu = limits::ResourcePool::bounded_by(320 << 20, resources.cpu)
-            .expect("adjacent photo CPU budget");
-        // The TIFF and JPEG decoders validate the possible RGBA float size
-        // before allocating native samples. The actual CPU charge is capped above.
-        let limits = ResourceLimits::new(32_000_000, 512 << 20, 96 << 20)
-            .expect("adjacent photo decode limits")
-            .with_resources(resources);
-        let started = Instant::now();
-        let Ok(Some(photo)) = open_with_limits(path, edge, &limits, None, cancel) else {
-            return;
-        };
-        if cancel.check().is_ok() {
-            self.remember(edge, photo.source, photo.fit);
-            super::loading_stage("viewer_warm_fit", started);
+    fn total_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(_, photo)| photo.fit.as_ref().len())
+            .sum()
+    }
+
+    fn evict_for_ui_headroom(&mut self, bytes: usize, ui: Option<&limits::ResourcePool>) {
+        while !self.0.is_empty()
+            && (self.total_bytes() + bytes > Self::CACHE_BYTES
+                || ui.is_some_and(|ui| VIEW_UI_BYTES.saturating_sub(ui.used()) < bytes))
+        {
+            self.0.pop_front();
         }
     }
 
@@ -228,15 +344,11 @@ impl WarmFits {
         if bytes > Self::CACHE_BYTES {
             return;
         }
-        while self.0.len() >= Self::CACHE_ENTRIES
-            || self
-                .0
-                .iter()
-                .map(|(_, entry)| entry.fit.as_ref().len())
-                .sum::<usize>()
-                + bytes
-                > Self::CACHE_BYTES
-        {
+        self.0.retain(|(cached_edge, photo)| {
+            *cached_edge != edge || photo.source.path != source.path
+        });
+        self.evict_for_ui_headroom(bytes, None);
+        if self.0.len() >= Self::CACHE_ENTRIES {
             self.0.pop_front();
         }
         self.0.push_back((
@@ -249,14 +361,30 @@ impl WarmFits {
         ));
     }
 
-    fn take_current(&mut self, path: &Path, edge: u32) -> Option<ViewedPhoto> {
+    fn take_stamp(
+        &mut self,
+        path: &Path,
+        edge: u32,
+        stamp: Option<FileStamp>,
+    ) -> Option<ViewedPhoto> {
         let index = self
             .0
             .iter()
             .position(|(cached_edge, photo)| *cached_edge == edge && photo.source.path == path)?;
         let (_, photo) = self.0.remove(index)?;
-        photo.source.open().ok()?;
-        Some(photo)
+        (Some(photo.source.stamp) == stamp).then_some(photo)
+    }
+
+    #[cfg(test)]
+    fn take_current(&mut self, path: &Path, edge: u32) -> Option<ViewedPhoto> {
+        self.take_stamp(path, edge, FileStamp::read(path))
+    }
+
+    #[cfg(test)]
+    fn warm(&mut self, path: &Path, edge: u32, cancel: &CancelToken) {
+        if let Ok(Some(photo)) = open(path, edge, cancel) {
+            self.remember(edge, photo.source, photo.fit);
+        }
     }
 }
 
@@ -278,7 +406,7 @@ impl DecodedPhotos {
             return;
         }
         self.remove(&source.path);
-        while self.0.len() >= WarmFits::CACHE_ENTRIES
+        while self.0.len() >= MAX_RETAINED_ENTRIES
             || self
                 .0
                 .iter()
@@ -306,15 +434,17 @@ pub(crate) fn supports(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff"]
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
+            [
+                "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "nef", "raf",
+            ]
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
         })
 }
 
 #[cfg(test)]
-fn open(path: &Path, edge: u32, cancel: &CancelToken) -> Result<Option<ViewedPhoto>, String> {
-    open_with_limits(path, edge, &ResourceLimits::default(), None, cancel)
+fn open(path: &Path, edge: u32, cancel: &CancelToken) -> Result<Option<ViewedPhoto>, ViewError> {
+    open_with_limits(path, edge, &ResourceLimits::default(), None, cancel).map(Result::ok)
 }
 
 fn open_with_limits(
@@ -323,30 +453,28 @@ fn open_with_limits(
     limits: &ResourceLimits,
     renderer: Option<&mut FitRenderer>,
     cancel: &CancelToken,
-) -> Result<Option<ViewedPhoto>, String> {
-    if !supports(path) {
-        return Ok(None);
-    }
-    cancel.check().map_err(|e| e.to_string())?;
+) -> Result<Result<ViewedPhoto, FileStamp>, ViewError> {
+    cancel.check()?;
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let stamp = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
     let started = Instant::now();
-    let Some(decoded) =
-        decode_for_viewing(&mut file, Some(edge), limits, cancel).map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
+    let Some(decoded) = decode_for_viewing(&mut file, Some(edge), limits, cancel)? else {
+        cancel.check()?;
+        stamp.validate(path, &file)?;
+        return Ok(Err(stamp));
     };
     super::loading_stage("viewer_decode", started);
     let source = ViewSource {
         path: path.to_owned(),
         dimensions: decoded.dimensions,
         stamp,
+        camera_preview: decoded.preview_detail().is_some(),
     };
     let display = fit_display(&decoded, edge, limits, renderer, cancel)?;
-    cancel.check().map_err(|e| e.to_string())?;
+    cancel.check()?;
     source.validate(&file)?;
     let decoded = keep(decoded);
-    Ok(Some(ViewedPhoto {
+    Ok(Ok(ViewedPhoto {
         source,
         fit: display,
         decoded,
@@ -359,17 +487,14 @@ fn fit_display(
     limits: &ResourceLimits,
     renderer: Option<&mut FitRenderer>,
     cancel: &CancelToken,
-) -> Result<DisplayFrame, String> {
-    cancel.check().map_err(|e| e.to_string())?;
+) -> Result<DisplayFrame, ViewError> {
+    cancel.check()?;
     let renderer =
         renderer.and_then(|renderer| renderer.ready(decoded.dimensions, edge).then_some(renderer));
-    cancel.check().map_err(|e| e.to_string())?;
+    cancel.check()?;
     if renderer.is_none() {
         let started = Instant::now();
-        if let Some(packed) = decoded
-            .fit_srgb8(edge, limits, cancel)
-            .map_err(|e| e.to_string())?
-        {
+        if let Some(packed) = decoded.fit_srgb8(edge, limits, cancel)? {
             let [width, height] = packed.dimensions;
             let display = DisplayFrame::reserved(
                 width,
@@ -383,9 +508,7 @@ fn fit_display(
         }
     }
     let started = Instant::now();
-    let fit = decoded
-        .fit(edge, limits, cancel)
-        .map_err(|e| e.to_string())?;
+    let fit = decoded.fit(edge, limits, cancel)?;
     super::loading_stage("viewer_reduce_fit", started);
     let started = Instant::now();
     let display = match renderer.and_then(|renderer| renderer.pack(&fit, cancel)) {
@@ -393,6 +516,7 @@ fn fit_display(
         None => display_region(
             &fit,
             RenderRegion::full([fit.width(), fit.height()]),
+            limits,
             cancel,
         )?,
     };
@@ -409,22 +533,25 @@ pub(crate) fn detail(
     source: &ViewSource,
     region: RenderRegion,
     cached: Option<Arc<ViewingRaster>>,
+    limits: &ResourceLimits,
     cancel: &CancelToken,
-) -> Result<Detail, String> {
+) -> Result<Detail, ViewError> {
+    if source.camera_preview {
+        return Err("Sensor-resolution detail is unavailable in the camera JPEG preview.".into());
+    }
     let mut file = source.open()?;
     if let Some(frame) = cached {
-        let rendered = encode_detail(&frame, region, cancel)?;
+        let rendered = encode_detail(&frame, region, limits, cancel)?;
         source.validate(&file)?;
         return Ok(Detail {
             frame: rendered,
             decoded: Some(frame),
         });
     }
-    let decoded = decode_for_viewing(&mut file, None, &ResourceLimits::default(), cancel)
-        .map_err(|e| e.to_string())?
+    let decoded = decode_for_viewing(&mut file, None, limits, cancel)?
         .filter(|image| image.dimensions == source.dimensions)
         .ok_or("The photo no longer matches the displayed source.")?;
-    let frame = encode_detail(&decoded, region, cancel)?;
+    let frame = encode_detail(&decoded, region, limits, cancel)?;
     source.validate(&file)?;
     Ok(Detail {
         frame,
@@ -440,9 +567,9 @@ fn keep(frame: ViewingRaster) -> Option<Arc<ViewingRaster>> {
 fn encode_detail(
     source: &ViewingRaster,
     region: RenderRegion,
+    limits: &ResourceLimits,
     cancel: &CancelToken,
-) -> Result<DisplayFrame, String> {
-    let limits = ResourceLimits::default();
+) -> Result<DisplayFrame, ViewError> {
     if region.mip == 0 && source.supports_srgb8_detail() {
         let roi = region.roi;
         let stride = roi.width as usize * 4;
@@ -450,30 +577,29 @@ fn encode_detail(
             .checked_mul(roi.height as usize)
             .filter(|n| *n <= MAX_DISPLAY_BYTES)
             .ok_or("Display frame budget exceeded.")?;
-        let reservation = limits
-            .resources()
-            .ui
-            .reserve(size)
-            .map_err(|e| e.to_string())?;
+        let reservation = limits.resources().ui.reserve(size)?;
         let mut bytes = vec![0; size];
-        source
-            .copy_srgb8_detail(roi, &mut bytes, &limits, cancel)
-            .map_err(|e| e.to_string())?;
-        return DisplayFrame::reserved(roi.width, roi.height, stride, bytes, reservation);
+        source.copy_srgb8_detail(roi, &mut bytes, limits, cancel)?;
+        return Ok(DisplayFrame::reserved(
+            roi.width,
+            roi.height,
+            stride,
+            bytes,
+            reservation,
+        )?);
     }
-    let frame = source
-        .region(region.roi, &limits, cancel)
-        .map_err(|e| e.to_string())?;
+    let frame = source.region(region.roi, limits, cancel)?;
     let mut local = RenderRegion::full([frame.width(), frame.height()]);
     local.mip = region.mip;
-    display_region(&frame, local, cancel)
+    display_region(&frame, local, limits, cancel)
 }
 
 fn display_region(
     source: &LinearFrame,
     region: RenderRegion,
+    limits: &ResourceLimits,
     cancel: &CancelToken,
-) -> Result<DisplayFrame, String> {
+) -> Result<DisplayFrame, ViewError> {
     let roi = region.roi;
     let x0 = u32::try_from(roi.x).map_err(|_| "Invalid view region")?;
     let y0 = u32::try_from(roi.y).map_err(|_| "Invalid view region")?;
@@ -490,35 +616,38 @@ fn display_region(
         .checked_mul(height as usize)
         .filter(|n| *n <= MAX_DISPLAY_BYTES)
         .ok_or("Display frame budget exceeded.")?;
-    let reservation = limits::Resources::default()
-        .ui
-        .reserve(size)
-        .map_err(|e| e.to_string())?;
+    let reservation = limits.resources().ui.reserve(size)?;
     let mut bytes = Vec::with_capacity(size);
     if step == 1 {
         let source_stride = source.width() as usize * 4;
         for y in y0..y1 {
-            cancel.check().map_err(|e| e.to_string())?;
+            cancel.check()?;
             let start = y as usize * source_stride + x0 as usize * 4;
             for pixel in source.pixels()[start..start + stride].chunks_exact(4) {
                 bytes.extend(display_pixel(pixel));
             }
         }
-        return DisplayFrame::reserved(width, height, stride, bytes, reservation);
+        return Ok(DisplayFrame::reserved(
+            width,
+            height,
+            stride,
+            bytes,
+            reservation,
+        )?);
     }
     let pixel = |x: u32, y: u32| {
         let at = (y as usize * source.width() as usize + x as usize) * 4;
         &source.pixels()[at..at + 4]
     };
     for y in (y0..y1).step_by(step as usize) {
-        cancel.check().map_err(|e| e.to_string())?;
+        cancel.check()?;
         for x in (x0..x1).step_by(step as usize) {
             let end_x = (x + step).min(x1);
             let end_y = (y + step).min(y1);
             let mut sum = [0.0; 4];
             for sy in y..end_y {
                 if sy % 16 == 0 {
-                    cancel.check().map_err(|e| e.to_string())?;
+                    cancel.check()?;
                 }
                 for sx in x..end_x {
                     let p = pixel(sx, sy);
@@ -537,11 +666,87 @@ fn display_region(
             bytes.extend(display_pixel(&sum));
         }
     }
-    DisplayFrame::reserved(width, height, stride, bytes, reservation)
+    Ok(DisplayFrame::reserved(
+        width,
+        height,
+        stride,
+        bytes,
+        reservation,
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn twelve_large_viewer_fits_open_within_the_cache_budget() {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+
+        const EDGE: u32 = 2560;
+        let root = std::env::temp_dir().join(format!("vlys-fit-cache-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let original = root.join("original.png");
+        let pixels = Pixbuf::new(Colorspace::Rgb, false, 8, EDGE as i32, EDGE as i32).unwrap();
+        pixels.fill(0x305080ff);
+        pixels.savev(&original, "png", &[]).unwrap();
+        drop(pixels);
+
+        let resources = limits::Resources::new(768 << 20, 640 << 20, 1, VIEW_UI_BYTES).unwrap();
+        let resource_limits = ResourceLimits::default().with_resources(resources.clone());
+        let cache = Mutex::new(WarmFits::default());
+        let cancel = CancelToken::default();
+        for index in 0..12 {
+            let path = root.join(format!("{index}.png"));
+            std::fs::copy(&original, &path).unwrap();
+            let photo = WarmFits::pooled_open(&cache, &path, EDGE, true, &resource_limits, &cancel)
+                .unwrap_or_else(|error| panic!("Fit {index} failed: {error:?}"))
+                .unwrap();
+            assert_eq!(photo.source.path, path);
+            assert_eq!(photo.fit.as_ref().len(), 25 << 20);
+            assert!(cache.lock().unwrap().total_bytes() <= WarmFits::CACHE_BYTES);
+        }
+        assert_eq!(cache.lock().unwrap().total_bytes(), 175 << 20);
+
+        // A live display allocation can leave less headroom than the cache cap.
+        let _display = resources.ui.reserve(140 << 20).unwrap();
+        let path = root.join("under-pressure.png");
+        std::fs::copy(&original, &path).unwrap();
+        WarmFits::pooled_open(&cache, &path, EDGE, true, &resource_limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(cache.lock().unwrap().total_bytes() <= WarmFits::CACHE_BYTES);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pooled_raw_fit_reuses_preview_and_edit_develops_authoritative_pixels() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw/nikon-d70s-bayer.nef");
+        let cache = Mutex::new(WarmFits::default());
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let photo = WarmFits::pooled_open(&cache, &path, 1440, true, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(photo.source.camera_preview);
+        let reused = WarmFits::pooled_open(&cache, &path, 1440, true, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.source, photo.source);
+        assert_eq!(reused.fit.as_ref().as_ptr(), photo.fit.as_ref().as_ptr());
+        assert!(detail(
+            &photo.source,
+            RenderRegion::full(photo.source.dimensions),
+            None,
+            &limits,
+            &cancel
+        )
+        .is_err());
+        let session = super::super::prepare_viewing(&photo.source, &cancel).unwrap();
+        let shape = session.snapshot();
+        let canvas = shape.state.canvas();
+        assert_eq!([canvas.width, canvas.height], photo.source.dimensions);
+    }
+
     use super::*;
 
     #[test]
@@ -605,8 +810,22 @@ mod tests {
                 "{fixture}"
             );
             let region = RenderRegion::full(dimensions);
-            let fresh = detail(&cold.source, region, None, &cancel).unwrap();
-            let cached = detail(&cold.source, region, cold.decoded, &cancel).unwrap();
+            let fresh = detail(
+                &cold.source,
+                region,
+                None,
+                &ResourceLimits::default(),
+                &cancel,
+            )
+            .unwrap();
+            let cached = detail(
+                &cold.source,
+                region,
+                cold.decoded,
+                &ResourceLimits::default(),
+                &cancel,
+            )
+            .unwrap();
             assert_eq!(fresh.frame.as_ref(), reference.as_ref(), "detail {fixture}");
             assert_eq!(
                 cached.frame.as_ref(),
@@ -642,8 +861,13 @@ mod tests {
                 assert_eq!(packed.is_some(), direct, "{fixture}");
                 let reference = source.fit(edge, &limits, &cancel).unwrap();
                 let dimensions = [reference.width(), reference.height()];
-                let reference =
-                    display_region(&reference, RenderRegion::full(dimensions), &cancel).unwrap();
+                let reference = display_region(
+                    &reference,
+                    RenderRegion::full(dimensions),
+                    &ResourceLimits::default(),
+                    &cancel,
+                )
+                .unwrap();
                 if let Some(packed) = packed {
                     assert_eq!(packed.dimensions, dimensions, "{fixture}");
                     assert_eq!(packed.rgba.len(), reference.as_ref().len(), "{fixture}");
@@ -690,8 +914,12 @@ mod tests {
             let region = RenderRegion::full(source.dimensions);
             let expected = source.region(region.roi, &limits, &cancel).unwrap();
             assert_eq!(
-                encode_detail(&source, region, &cancel).unwrap().as_ref(),
-                display_region(&expected, region, &cancel).unwrap().as_ref(),
+                encode_detail(&source, region, &ResourceLimits::default(), &cancel)
+                    .unwrap()
+                    .as_ref(),
+                display_region(&expected, region, &ResourceLimits::default(), &cancel)
+                    .unwrap()
+                    .as_ref(),
                 "{fixture}"
             );
         }
@@ -747,9 +975,10 @@ mod tests {
             &source,
             RenderRegion::full(source.dimensions),
             viewed.decoded,
+            &ResourceLimits::default(),
             &cancel,
         );
-        assert!(zoom.is_err_and(|error| error.contains("changed on disk")));
+        assert!(matches!(zoom, Err(ViewError::Other(error)) if error.contains("changed on disk")));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert!(result.contains("changed on disk"));
@@ -783,7 +1012,7 @@ mod tests {
             .1
             .source
             .path
-            .ends_with("photo-8.jpg"));
+            .ends_with(format!("photo-{}.jpg", WarmFits::CACHE_ENTRIES)));
     }
 
     #[test]

@@ -12,20 +12,38 @@
 .selection-bar button:not(.suggested-action) { background: transparent; box-shadow: none; }
 .workspace-modes button { min-width: 64px; }
 .tool-options button, .tool-options dropdown { min-height: 32px; }
-.tool-rail { min-width: 128px; padding: 8px 0; }
-.tool-rail button { min-width: 0; min-height: 36px; padding: 0 6px; border-width: 0; font-size: inherit; font-weight: 400; }
-.tool-rail button.selected-action:dir(ltr) { box-shadow: inset 3px 0 @v_selected_rule; }
-.tool-rail button.selected-action:dir(rtl) { box-shadow: inset -3px 0 @v_selected_rule; }
-.inspector { padding: 12px; }
-.inspector-tabs { padding: 0 12px; }
-.editor .inspector-tabs button { min-width: 0; min-height: 34px; border-left-width: 0; border-right-width: 0; border-top-width: 0; }
-.inspector-tabs button { padding: 0 8px; background: transparent; box-shadow: none; border-radius: 0; border-bottom: 2px solid transparent; }
+.tool-rail { min-width: 56px; }
+.tool-rail button { min-width: 40px; min-height: 40px; padding: 0; border: 0; border-radius: 8px; box-shadow: none; }
+.tool-rail .rail-accent { min-width: 3px; min-height: 24px; border-radius: 2px; }
+.tool-rail button.selected-action .rail-accent { background: @v_selected_rule; }
+#edit-tool-divider { background: @v_line; }
+#inspector-pane { background: @v_dock; color: @v_dock_ink; box-shadow: inset 1px 0 @v_line; }
+#inspector-pane:dir(rtl) { box-shadow: inset -1px 0 @v_line; }
+.inspector { padding: 0; }
+#inspector-scroll scrollbar.vertical, #history-scroll scrollbar.vertical { margin: 0; }
+.inspector-tab-band { padding: 6px 8px; }
+.inspector-tabs { border-radius: 9px; box-shadow: inset 0 0 0 1px @v_line; }
+.editor .inspector-tabs button { min-width: 0; min-height: 36px; border: 0; border-radius: 9px; padding: 0 8px; }
+.editor .inspector-tabs button:not(:checked) { color: @v_quiet; }
+.editor .inspector-tabs button:checked { font-weight: 600; }
 .inspector .heading { margin-top: 4px; }
 .inspector list { background: transparent; }
 .inspector list row { min-height: 34px; border-radius: 6px; }
-.inspector .history-list row { min-height: 32px; padding: 0 8px; }
-.history-list row.current { box-shadow: inset 2px 0 @v_rule; }
-.history-list .history-current { font-size: .85em; }
+.inspector .history-list row, .history-list row { min-height: 40px; padding: 0 8px; }
+.history-list row.current { background: @v_selected; color: @v_selected_ink; }
+.history-list row.current:dir(ltr) { box-shadow: inset 3px 0 @v_selected_rule; }
+.history-list row.current:dir(rtl) { box-shadow: inset -3px 0 @v_selected_rule; }
+.history-list row.undone, .history-list .history-metadata { color: @v_quiet; }
+.history-list row.current .history-metadata { color: @v_selected_ink; }
+.history-list .history-metadata { font-size: 12px; }
+.history-index { min-width: 32px; font-feature-settings: "tnum"; background-image: linear-gradient(@v_line, @v_line); background-size: 1px 100%; background-position: right; background-repeat: no-repeat; }
+.history-index:dir(rtl) { background-position: left; }
+.undone .history-index { outline: 1px solid @v_edge; outline-offset: -8px; border-radius: 50%; }
+#history-footer { min-height: 48px; padding: 0 8px; box-shadow: inset 0 1px @v_line; }
+#history-footer button { min-width: 32px; min-height: 32px; padding: 0; margin: 8px 0; }
+overlay-split-view > dimming { background: rgba(0, 0, 0, .36); }
+.high-contrast overlay-split-view > dimming { background: black; }
+overlay-split-view > sidebar { box-shadow: none; }
 .geometry-card { padding: 12px; border-radius: 8px; background: @v_card; box-shadow: none; }
 .geometry-footer button { min-height: 32px; padding: 0 8px; }
 .inspector .adjustment-list row { padding: 4px 8px; }
@@ -34,28 +52,43 @@
     min-height: 3px;
     border-radius: 3px;
 }
-.recent-locations { padding: 12px; border: 1px solid @v_line; border-radius: 8px; background: @v_card; color: @v_ink; }
-.recent-locations button { min-height: 32px; min-width: 32px; }
+.recents-heading { min-height: 16px; font-size: 12px; font-weight: 600; }
+.recents-card { box-shadow: inset 0 0 0 1px @v_line; border-radius: 10px; background: @v_card; color: @v_ink; }
+.recent-location { min-height: 36px; padding: 0 8px; }
+.editor .recent-locations button { min-height: 32px; min-width: 32px; padding: 0; border: 0; border-radius: 8px; box-shadow: none; }
+.recent-leaf { font-size: 13px; font-weight: 600; }
+.recent-parent { font-size: 12px; color: @v_quiet; }
+.recents-card scrollbar.vertical slider { min-width: 4px; }
 .numeric, spinbutton text { font-feature-settings: "tnum"; }
 .direct-photo { padding: 4px 0 8px; }
 .direct-photo spinbutton { min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo spinbutton text { min-width: 48px; padding: 0 2px; }
+.direct-photo spinbutton text { min-width: 64px; padding: 0 4px; }
 .direct-photo spinbutton button { min-width: 32px; min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo scale { margin: 0; padding: 6px 0; }
+.direct-photo scale { margin: 0; }
 .direct-photo scale.outside-quick-range { box-shadow: inset -2px 0 @v_rule; }
 .direct-photo .quick-range-hint { font-size: .85em; }
 .direct-photo .parameter-row { padding: 0; }
 .direct-photo .parameter-row > box { min-height: 32px; }
 .direct-photo .parameter-row scale { min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo .parameter-row scale trough { min-height: 3px; border-width: 0; }
+.direct-photo .parameter-row scale trough { min-height: 2px; border: 1px solid @v_edge; border-radius: 2px; background: @v_card; }
+.direct-photo .parameter-row scale highlight { background: @v_rule; }
+.direct-photo .parameter-row scale slider { min-width: 14px; min-height: 14px; border: 0; border-radius: 50%; background: @v_ink; box-shadow: 0 0 0 2px @v_card; }
+.direct-photo .parameter-row scale:not(:disabled):hover slider,
+.direct-photo .parameter-row scale:focus-visible slider { background: @v_rule; }
+.direct-photo .pending-edit scale slider, .direct-photo scale.pending-edit slider { box-shadow: 0 0 0 1px @v_card, 0 0 0 2px @v_rule; }
+.photo-dirty-dot { min-width: 5px; min-height: 5px; border-radius: 50%; background: transparent; }
+.photo-modified .photo-dirty-dot { background: @v_rule; }
+.photo-settings { box-shadow: inset 0 1px @v_line; }
+.photo-settings > title { min-height: 32px; }
+.photo-settings > box { margin-top: 6px; }
+#photo-operations { border: 1px solid @v_line; border-radius: 10px; background: @v_card; padding: 0 9px; box-shadow: none; }
 .direct-photo button.flat { min-width: 32px; min-height: 32px; padding: 0; border-width: 0; }
-#photo-target { min-height: 32px; }
-#photo-target button { min-height: 32px; padding: 0 4px; }
 .export-form { padding: 8px; }
 .editor paned > separator { min-width: 6px; background: @v_window; box-shadow: inset -1px 0 @v_line; }
+.editor #image-bench > separator { background-color: @v_window; background-image: linear-gradient(@v_line, @v_line); background-position: center; background-size: 1px 100%; background-repeat: no-repeat; box-shadow: none; }
 .notice-bar { padding: 8px 12px; background: @v_card; border-top: 1px solid @v_line; }
 .action-result { min-height: 40px; padding: 0 8px; }
-.zoom-hud, .floating-instrument {
+.zoom-hud {
   background: @v_card;
   color: @v_ink;
   border: 1px solid @v_edge;
@@ -76,6 +109,20 @@
 .browser-location button, .browser-location menubutton > button { min-width: 32px; min-height: 32px; padding: 0 6px; }
 .browser-tools { min-height: 36px; padding: 0 12px; }
 #browser-view-modes { margin-right: 4px; }
+#browser-search {
+  min-width: 168px;
+  min-height: 32px;
+  border-radius: 8px;
+  transition: min-width 180ms ease, box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
+}
+#browser-search.compact { min-width: 112px; }
+#browser-search:focus-within, #browser-search.search-active {
+  min-width: 300px;
+  box-shadow: 0 0 0 2px @v_focus, 0 4px 12px alpha(black, 0.14);
+}
+#browser-search.compact:focus-within, #browser-search.compact.search-active {
+  min-width: 200px;
+}
 #browser-places button, #browser-folder-tree .current-folder { min-height: 32px; border-radius: 6px; }
 #browser-places button.current-folder, #browser-folder-tree .current-folder, #browser-breadcrumbs button.active {
   background: @v_selected;
@@ -83,13 +130,14 @@
   box-shadow: inset 3px 0 @v_selected_rule;
 }
 .browser-photo-inset { background: @v_card; border-radius: 6px; }
-@keyframes thumbnail-reveal { from { opacity: 0; } to { opacity: 1; } }
-.thumbnail-reveal { animation: thumbnail-reveal 120ms ease-out; }
 .browser-location > .browser-tools { padding: 0; }
 .browser-menu-options { min-width: 132px; background: transparent; }
 .browser-menu-options > row { min-height: 32px; padding: 0 8px; border-radius: 6px; }
 .browser-menu-options > row:selected { box-shadow: inset 3px 0 @v_selected_rule; }
-.browser-navigation { padding: 8px 12px; }
+.browser-navigation { padding: 8px 0; }
+.browser-disclosure > title { min-height: 32px; padding: 0 8px; }
+#browser-places, #browser-folder-tree { margin: 0 12px; }
+.browser-split-collapsed > separator { min-height: 0; padding: 0; margin: 0; border: 0; }
 #browser-tree-preview > separator {
   min-height: 6px;
   box-shadow: inset 0 1px @v_line;
@@ -124,9 +172,17 @@
 .browser-tile picture, .film-tile picture { border-radius: 6px; }
 .selection-bar { min-height: 39px; padding: 0 12px; border-radius: 0; border-top: 1px solid @v_line; }
 .selection-bar button { min-height: 32px; padding: 0 8px; }
-.film-tile { padding: 6px 8px; }
-.film-tile label { min-height: 20px; }
-.comparison-policy { padding: 2px 6px; border-radius: 6px; background: @v_card; color: @v_ink; }
+.filmstrip { background: @v_stage; color: @v_stage_ink; box-shadow: inset 0 1px @v_line; }
+#browser-filmstrip { padding: 7px 8px 8px; background: transparent; }
+#browser-filmstrip > row { padding: 0; margin: 0 3px; background: transparent; border-radius: 6px; }
+#browser-filmstrip > row:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
+.film-tile { min-width: 80px; min-height: 56px; border-radius: 6px; }
+.film-tile.film-active { box-shadow: inset 0 0 0 2px @v_rule; }
+.film-tick { min-width: 12px; min-height: 2px; }
+.film-active .film-tick { background: @v_rule; }
+.editor #image-filmstrip-toggle { min-width: 16px; min-height: 32px; padding: 0 8px; border: 0; border-radius: 6px; }
+.editor #image-filmstrip-toggle.compact-toggle { min-width: 32px; padding: 0; }
+.editor #image-filmstrip-toggle:checked { background: @v_selected; color: @v_selected_ink; box-shadow: inset 0 -2px @v_selected_rule; }
 .utility-footer { border-top: 1px solid @v_line; padding: 12px; }
 .utility-footer button { min-height: 32px; padding: 0 8px; }
 .utility-footer button:not(.suggested-action) { background: transparent; box-shadow: none; }
@@ -136,8 +192,10 @@
 .comparison-hud button { min-width: 32px; min-height: 32px; padding: 0; border-radius: 6px; }
 .secondary-action-bar button, .comparison-hud button { padding: 0 4px; border: 0; background: transparent; box-shadow: none; }
 .secondary-action-bar > button { padding: 0; }
-.secondary-action-bar #comparison-policy, #comparison-overlay-opacity-value, .comparison-hud { font-feature-settings: "tnum"; }
-.secondary-action-bar #comparison-policy, #comparison-overlay-opacity-value { font-size: .92em; }
+.secondary-action-bar #comparison-return { padding: 0 4px; }
+.secondary-action-bar #comparison-settings > button { padding: 0; }
+#comparison-overlay-opacity-value, .comparison-hud { font-feature-settings: "tnum"; }
+#comparison-overlay-opacity-value { font-size: .92em; }
 .comparison-hud { margin: 0 8px 4px; padding: 4px 8px; background: @v_card; color: @v_ink; border: 1px solid @v_edge; border-radius: 21px; }
 .comparison-hud spinbutton text { min-width: 42px; padding: 0 4px; }
 .secondary-action-bar button:checked, .comparison-hud button.checked-preset { box-shadow: inset 0 -2px @v_selected_rule; }
@@ -151,8 +209,8 @@
 .editor .secondary-action-bar scale:focus-visible,
 .editor .comparison-hud button:focus-visible, .editor .comparison-hud spinbutton:focus-within { outline: 2px solid currentColor; outline-offset: -2px; }
 .editor.high-contrast .secondary-action-bar { border-color: @v_dock_ink; }
+.editor.high-contrast .secondary-action-bar separator { background: @v_dock_ink; }
 .editor.high-contrast .comparison-hud { background: @v_dock; color: @v_dock_ink; border-color: @v_dock_ink; box-shadow: none; }
-.editor.high-contrast .secondary-action-bar #comparison-policy,
 .editor.high-contrast .comparison-hud spinbutton,
 .editor.high-contrast .comparison-hud spinbutton text { background: @v_dock; color: @v_dock_ink; }
 .editor.high-contrast .secondary-action-bar button:not(:disabled),
@@ -163,18 +221,35 @@
 .editor.high-contrast .comparison-hud button:not(:disabled):hover { box-shadow: inset 0 0 0 1px @v_dock_ink; }
 .editor.high-contrast .secondary-action-bar button:not(:disabled):checked,
 .editor.high-contrast .secondary-action-bar button:not(:disabled):active,
+.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled):active,
 .editor.high-contrast .comparison-hud button:not(:disabled).checked-preset,
 .editor.high-contrast .comparison-hud button:not(:disabled):active { background: @v_dock_ink; color: @v_dock; box-shadow: inset 0 -3px @v_dock; }
+.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled) check {
+  color: @v_dock_ink; background: @v_dock; border: 1px solid @v_dock_ink; box-shadow: none;
+}
+.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled):active check {
+  color: @v_dock; background: @v_dock_ink; border-color: @v_dock;
+}
 .editor.legacy-high-contrast .secondary-action-bar label,
 .editor.legacy-high-contrast .secondary-action-bar button image,
 .editor.legacy-high-contrast .comparison-hud label,
 .editor.legacy-high-contrast .comparison-hud button image { color: inherit; }
-.comparison-pane { border: 2px solid @v_line; }
+.comparison-pane { border: 1px solid @v_line; }
+.comparison-pane:not(.active):hover { border-color: @v_edge; }
 .comparison-pane.active { border-color: @v_rule; }
-.comparison-label, .comparison-facts { border-radius: 6px; background: @v_dock; color: @v_dock_ink; }
-.comparison-label { padding: 2px 6px; }
-.comparison-facts { min-height: 28px; padding: 0 12px; font-size: .92em; }
-.comparison-heading button, .comparison-heading menubutton > button { min-width: 32px; min-height: 32px; padding: 0 4px; background: transparent; box-shadow: none; }
+.comparison-facts, .info-detail, #comparison-pane-state { font-size: .92em; }
+.comparison-pane overlay > :focus-visible { outline: 2px solid @v_focus; outline-offset: -4px; box-shadow: inset 0 0 0 2px @v_dock; }
+.info-card { padding: 6px; border: 1px solid #aab6c4; border-radius: 6px; background: rgba(18,21,26,.65); color: #f7f9fc; }
+.info-card.info-compact { padding: 4px; }
+.info-title { font-weight: 600; }
+.info-histogram { background: #12151a; }
+.editor.high-contrast .info-card, .editor.legacy-high-contrast .info-card,
+.editor.high-contrast .info-histogram, .editor.legacy-high-contrast .info-histogram { background: @v_dock; color: @v_dock_ink; border-color: @v_dock_ink; }
+.editor.high-contrast .comparison-pane, .editor.legacy-high-contrast .comparison-pane,
+.editor.high-contrast .comparison-pane:not(.active):hover,
+.editor.legacy-high-contrast .comparison-pane:not(.active):hover { border: 2px solid @v_dock_ink; }
+.editor.high-contrast .comparison-pane.active > .comparison-heading,
+.editor.legacy-high-contrast .comparison-pane.active > .comparison-heading { box-shadow: inset 2px 0 @v_dock_ink, inset -2px 0 @v_dock_ink; }
 
 /* Ordered editing controls use native focus, checked and expanded states. */
 .adjustment-list row { border-bottom: 1px solid @v_line; border-left: 2px solid transparent; }
@@ -203,21 +278,33 @@
   background: @v_dock;
   color: @v_dock_ink;
 }
+#curve-canvas { background-color: @v_stage; box-shadow: inset 0 0 0 1px @v_edge; }
+#photo-target { min-height: 36px; margin-bottom: 8px; }
+#photo-target .photo-target-title { font-size: 16px; font-weight: 600; }
+#photo-target .photo-target-subtitle { font-size: 12px; color: @v_quiet; }
+.photo-section { background: @v_card; border: 1px solid @v_line; border-radius: 10px; margin-bottom: 8px; padding: 0 9px 8px; }
+.photo-section > title { min-height: 36px; font-weight: 600; }
+#curve-channel button { min-width: 0; min-height: 32px; padding: 0 4px; }
+#curve-channel button:checked { box-shadow: inset 0 -2px @v_rule; }
+.pending-edit text { text-decoration-line: underline; }
+scale.pending-edit slider, .direct-photo .pending-edit scale slider {
+  border-color: @v_rule;
+  box-shadow: 0 0 0 2px @v_rule;
+}
+#curve-canvas:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
 .muted, .status-bar { color: @v_quiet; }
 .editor.theme-system .status-bar, .editor.theme-system .tool-options .muted { color: @v_dock_ink; }
-.inspector { border-left: 1px solid @v_line; }
 .workspace-header { box-shadow: inset 0 -1px @v_line; }
 .status-bar { box-shadow: inset 0 1px @v_line; }
 .adjustment-parameters, .browser-preview picture { background: @v_card; color: @v_ink; }
-.comparison-heading { min-height: 36px; padding: 0 6px; background: @v_dock; color: @v_dock_ink; }
-.comparison-pane:not(.active):hover { border-color: @v_edge; }
+.comparison-heading { min-height: 28px; padding: 0 8px; background: @v_dock; color: @v_dock_ink; box-shadow: inset 0 -1px @v_line; }
 .workspace-welcome button.suggested-action { background: @v_primary; color: @v_primary_ink; }
 .workspace-welcome button, .tool-options button,
 .selection-bar button {
   min-width: 32px; min-height: 32px; padding-top: 0; padding-bottom: 0; border-radius: 6px;
 }
 .workspace-header button, .zoom-hud button { border-radius: 6px; }
-.comparison-facts, .browser-metadata, .browser-file-row, .status-bar { font-feature-settings: "tnum"; }
+.browser-metadata, .browser-file-row, .status-bar { font-feature-settings: "tnum"; }
 #zoom-hud .zoom-hud { border-radius: 21px; font-feature-settings: "tnum"; }
 #zoom-hud .zoom-hud > button { padding: 0; }
 .editor.high-contrast #zoom-hud .zoom-hud {
@@ -337,3 +424,20 @@
 .editor.legacy-high-contrast .workspace-header windowcontrols > button image {
   color: inherit;
 }
+
+#inspector-pane button:disabled, .rail button:disabled, #image-filmstrip-toggle:disabled {
+  color: @v_quiet; opacity: 1;
+}
+.high-contrast #inspector-pane button:disabled, .high-contrast .rail button:disabled,
+.high-contrast #image-filmstrip-toggle:disabled {
+  outline: 1px dashed @v_edge; outline-offset: -2px;
+}
+.high-contrast #image-filmstrip-toggle:checked:disabled {
+  outline: 1px dashed @v_selected_ink; outline-offset: -2px;
+}
+.editor .rail button.selected-action:hover,
+.editor .inspector-tabs button:checked:hover,
+.editor #image-filmstrip-toggle:checked:hover {
+  background-image: none; outline: 1px solid @v_selected_rule; outline-offset: -2px;
+}
+.history-list row.current:focus-visible { outline: 2px solid @v_selected_focus; outline-offset: -2px; }

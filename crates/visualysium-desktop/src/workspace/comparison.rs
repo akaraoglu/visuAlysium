@@ -1,25 +1,12 @@
 //! Route-local inspection of two to four pinned candidates on the bounded worker.
+use super::info_overlay::{Data, ExifFacts, HistogramReadout, InfoModel, InfoOverlay};
 use super::*;
-use crate::view::{RenderRegion, View};
+use crate::{
+    view::{RenderRegion, View},
+    worker::viewing::FileStamp,
+};
 
 const IDS: [u64; 4] = [u64::MAX - 3, u64::MAX - 4, u64::MAX - 5, u64::MAX - 6];
-type HistogramBins = [u32; 64];
-
-fn preview_histogram(bytes: &[u8], stride: usize, width: usize, height: usize) -> HistogramBins {
-    let mut bins = [0; 64];
-    for row in bytes.chunks(stride).take(height) {
-        for pixel in row.chunks_exact(4).take(width) {
-            if pixel[3] != 0 {
-                let luma = (54 * usize::from(pixel[0])
-                    + 183 * usize::from(pixel[1])
-                    + 19 * usize::from(pixel[2]))
-                    >> 10;
-                bins[luma] += 1;
-            }
-        }
-    }
-    bins
-}
 pub(super) fn is_comparison(id: u64) -> bool {
     IDS.contains(&id)
 }
@@ -69,6 +56,9 @@ struct PaneState {
     path: Option<PathBuf>,
     source: Option<SourceStamp>,
     serial: u64,
+    source_generation: u64,
+    shown_generation: u64,
+    opened_file: Option<FileStamp>,
     cancel: CancelToken,
     snapshot: Option<DocumentSnapshot>,
     viewing: Option<ViewingTab>,
@@ -78,10 +68,11 @@ struct PaneState {
     inspection: Inspection,
     initial_fit: bool,
     texture: Option<gdk::Texture>,
-    histogram_cache: Option<(gdk::Texture, HistogramBins)>,
+    whole_frame: Option<crate::canvas::DisplayFrame>,
+    readout: Data<Rc<HistogramReadout>>,
+    exif: Data<ExifFacts>,
     dimensions: Option<[u32; 2]>,
     region: Option<RenderRegion>,
-    shown: String,
     shown_view: View,
     showing_previous_choice: bool,
     opening: bool,
@@ -90,34 +81,52 @@ struct PaneState {
     error: Option<String>,
 }
 impl PaneState {
-    fn histogram(&mut self) -> Option<HistogramBins> {
-        if self.showing_previous_choice || self.error.is_some() || self.opening {
-            return None;
+    fn begin_source(&mut self, path: PathBuf) {
+        self.source_generation += 1;
+        self.path = Some(path);
+        self.whole_frame = None;
+        self.readout = Data::Idle;
+        self.exif = Data::Idle;
+    }
+
+    fn restart_render(&mut self) {
+        self.cancel.cancel();
+        self.cancel = CancelToken::default();
+        self.serial += 1;
+    }
+
+    fn finish_histogram(&mut self, generation: u64, result: Data<Rc<HistogramReadout>>) -> bool {
+        if generation != self.source_generation {
+            return false;
         }
-        let texture = if let Some(view) = &self.viewing {
-            &view.fit
-        } else {
-            let dimensions = self.dimensions?;
-            if self.region?.roi != RenderRegion::full(dimensions).roi {
-                return None;
-            }
-            self.texture.as_ref()?
-        };
-        if let Some((cached, bins)) = &self.histogram_cache {
-            if cached == texture {
-                return Some(*bins);
-            }
+        self.readout = result;
+        true
+    }
+
+    fn finish_exif(&mut self, generation: u64, result: Data<ExifFacts>) -> bool {
+        if generation != self.source_generation {
+            return false;
         }
-        let (width, height) = (texture.width() as usize, texture.height() as usize);
-        if width.saturating_mul(height) > 4_194_304 {
-            return None;
+        self.exif = result;
+        true
+    }
+
+    fn caption(&self) -> &'static str {
+        match (
+            self.path.is_some(),
+            self.showing_previous_choice && self.texture.is_some(),
+            self.error.is_some(),
+            self.opening,
+            self.pending,
+        ) {
+            (false, ..) => "Drop an image",
+            (_, true, true, ..) => "Previous image · Open failed",
+            (_, _, true, ..) => "Couldn’t open image",
+            (_, true, ..) => "Previous image · Opening…",
+            (_, _, _, true, _) => "Opening…",
+            (_, _, _, _, true) => "Preview updating…",
+            _ => "",
         }
-        let mut download = gdk::TextureDownloader::new(texture);
-        download.set_format(gdk::MemoryFormat::R8g8b8a8);
-        let (bytes, stride) = download.download_bytes();
-        let bins = preview_histogram(&bytes, stride, width, height);
-        self.histogram_cache = Some((texture.clone(), bins));
-        Some(bins)
     }
 
     fn display_view(&self) -> View {
@@ -138,7 +147,9 @@ pub(super) struct Pane {
     pub canvas: Canvas,
     root: gtk::Box,
     label: gtk::Label,
-    active_cue: gtk::Label,
+    heading: gtk::Box,
+    caption: gtk::Label,
+    info: InfoOverlay,
     facts: gtk::Label,
     state: RefCell<PaneState>,
     size: Cell<(i32, i32, i32)>,
@@ -354,36 +365,63 @@ pub(super) fn scrollable_row(row: &gtk::Box, name: &str) -> gtk::Box {
     adjustment.connect_value_changed(update_edges.clone());
     let row = row.downgrade();
     let bar_ref = bar.downgrade();
+    let layout_pending = Rc::new(Cell::new(false));
     adjustment.connect_changed(move |adjustment| {
-        if let (Some(bar), Some(row)) = (bar_ref.upgrade(), row.upgrade()) {
-            let (_, natural, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
-            let overflow = natural > bar.width() && bar.width() > 0;
-            if let (Some(back), Some(forward)) = (bar.first_child(), bar.last_child()) {
-                back.set_visible(overflow);
-                forward.set_visible(overflow);
-            }
-            let row = row.downgrade();
-            let adjustment = adjustment.downgrade();
-            glib::idle_add_local_once(move || {
-                let (Some(row), Some(adjustment)) = (row.upgrade(), adjustment.upgrade()) else {
-                    return;
-                };
-                let Some(focus) = row
-                    .root()
-                    .and_then(|root| root.focus())
-                    .filter(|focus| focus.is_mapped() && focus.is_ancestor(&row))
-                else {
-                    return;
-                };
-                if let Some(bounds) = focus.compute_bounds(&row) {
-                    let left = f64::from(bounds.x());
-                    adjustment.clamp_page(left, left + f64::from(bounds.width()));
-                }
-            });
-        }
         update_edges(adjustment);
+        if layout_pending.replace(true) {
+            return;
+        }
+        let (bar, row, adjustment) = (bar_ref.clone(), row.clone(), adjustment.downgrade());
+        let layout_pending = layout_pending.clone();
+        glib::idle_add_local_once(move || {
+            layout_pending.set(false);
+            let (Some(bar), Some(row), Some(adjustment)) =
+                (bar.upgrade(), row.upgrade(), adjustment.upgrade())
+            else {
+                return;
+            };
+            let (_, natural, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
+            if let (Some(back), Some(forward)) = (bar.first_child(), bar.last_child()) {
+                let arrows: i32 = [&back, &forward]
+                    .into_iter()
+                    .filter(|arrow| arrow.is_visible())
+                    .map(|arrow| arrow.measure(gtk::Orientation::Horizontal, -1).1)
+                    .sum();
+                let overflow =
+                    row_overflows(adjustment.page_size(), adjustment.upper(), natural, arrows);
+                for arrow in [back, forward] {
+                    if arrow.is_visible() != overflow {
+                        arrow.set_visible(overflow);
+                    }
+                }
+            }
+            let Some(focus) = row
+                .root()
+                .and_then(|root| root.focus())
+                .filter(|focus| focus.is_mapped() && focus.is_ancestor(&row))
+            else {
+                return;
+            };
+            if let Some(bounds) = focus.compute_bounds(&row) {
+                let left = f64::from(bounds.x());
+                adjustment.clamp_page(left, left + f64::from(bounds.width()));
+            }
+        });
     });
     bar
+}
+
+fn row_overflows(page: f64, upper: f64, natural: i32, visible_chevrons: i32) -> bool {
+    let full_page = page + f64::from(visible_chevrons);
+    page > 0. && upper.max(f64::from(natural)) > full_page + 0.5
+}
+
+pub(super) fn action_spacer() -> gtk::Box {
+    gtk::Box::builder().hexpand(true).build()
+}
+
+fn show_back_caption(strip: i32, caption: i32, link: i32) -> bool {
+    strip >= caption + link + 3 * 32 + 8
 }
 pub(super) struct Comparison {
     pub root: gtk::Box,
@@ -393,16 +431,11 @@ pub(super) struct Comparison {
     back: gtk::Button,
     targets: gtk::Box,
     hud: gtk::Box,
-    policy: gtk::Label,
-    linked: gtk::ToggleButton,
+    linked: gtk::CheckButton,
     names: gtk::CheckButton,
     smoothing: gtk::CheckButton,
     details: gtk::CheckButton,
     histogram: gtk::CheckButton,
-    histogram_plot: gtk::DrawingArea,
-    histogram_bins: Rc<Cell<HistogramBins>>,
-    info: gtk::Label,
-    info_scroll: gtk::ScrolledWindow,
     pub(super) percent: gtk::SpinButton,
     syncing: Cell<bool>,
     temporary_single: Cell<bool>,
@@ -412,7 +445,6 @@ pub(super) struct Comparison {
     overlay_group: gtk::Box,
     opacity: gtk::Scale,
     opacity_value: gtk::Label,
-    frozen: RefCell<Vec<PathBuf>>,
     count: Cell<usize>,
     pub(super) fullscreen: Cell<bool>,
     layout: Cell<(usize, bool, usize)>,
@@ -439,45 +471,35 @@ impl Comparison {
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let back = gtk::Button::with_label("Back to Browser");
+        let back = gtk::Button::new();
         let back_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         back_content.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
-        back_content.append(&gtk::Label::new(Some("Back to Browser")));
+        let back_label = gtk::Label::new(Some("Back to Browser"));
+        back_content.append(&back_label);
         back.set_child(Some(&back_content));
         back.update_property(&[gtk::accessible::Property::Label("Back to Browser")]);
+        back.set_tooltip_text(Some("Back to Browser"));
         back.set_widget_name("comparison-return");
-        tools.append(&back);
-        let linked = gtk::ToggleButton::new();
-        let link_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        link_content.append(&gtk::Image::from_icon_name("insert-link-symbolic"));
-        link_content.append(&gtk::Label::new(Some("Link views")));
-        linked.set_child(Some(&link_content));
+        tools.append(&action_spacer());
+        let linked = gtk::CheckButton::with_label("Link views");
         linked.set_active(true);
         linked.set_widget_name("comparison-linked");
         tools.append(&linked);
-        linked.set_tooltip_text(Some(
-            "Link zoom and pan · hold Ctrl to operate on one image",
-        ));
         linked.update_property(&[gtk::accessible::Property::Label("Link views")]);
-        let policy = gtk::Label::new(Some("Linked"));
-        policy.set_widget_name("comparison-policy");
-        policy.add_css_class("comparison-policy");
-        policy.set_width_chars("Ctrl · This pane".chars().count() as i32);
-        let help = "Hold Ctrl to zoom or pan one image. Linked view does not do pixel alignment.";
-        policy.set_tooltip_text(Some(help));
-        policy.update_property(&[gtk::accessible::Property::Description(help)]);
-        tools.append(&policy);
+        let help = "Link zoom and pan · hold Ctrl to operate on one image · View only; does not do pixel alignment";
+        linked.set_tooltip_text(Some(help));
+        linked.update_property(&[gtk::accessible::Property::Description(help)]);
         let targets = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        for slot in 0..4 {
-            let b = gtk::Button::with_label(&(slot + 1).to_string());
-            b.set_widget_name(&format!("comparison-slot-{}", slot + 1));
-            b.set_tooltip_text(Some(&format!("Select image {}", slot + 1)));
-            targets.append(&b);
+        for slot in 1..=4 {
+            let button = gtk::Button::with_label(&slot.to_string());
+            button.set_widget_name(&format!("comparison-slot-{slot}"));
+            button.set_tooltip_text(Some(&format!("Select image {slot}")));
+            targets.append(&button);
         }
         let names = gtk::CheckButton::with_label("Filenames");
         names.set_active(true);
         let details = gtk::CheckButton::with_label("EXIF");
-        details.set_tooltip_text(Some("Properties and EXIF for the active image"));
+        details.set_tooltip_text(Some("Show EXIF and image facts"));
         let histogram = gtk::CheckButton::with_label("Histogram");
         let smoothing = gtk::CheckButton::with_label("Smoothing");
         smoothing.set_tooltip_text(Some("Smooth preview interpolation"));
@@ -534,14 +556,33 @@ impl Comparison {
         tools.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         for (name, check) in [
             ("comparison-filenames", &names),
-            ("comparison-exif", &details),
             ("comparison-histogram", &histogram),
+            ("comparison-exif", &details),
             ("comparison-smoothing", &smoothing),
         ] {
             check.set_widget_name(name);
             tools.append(check);
         }
-        let topbar = scrollable_row(&tools, "comparison-topbar");
+        let settings = scrollable_row(&tools, "comparison-topbar");
+        settings.set_widget_name("comparison-settings");
+        let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        topbar.set_widget_name("comparison-topbar");
+        topbar.append(&back);
+        topbar.append(&settings);
+        let scroll = settings.first_child().unwrap().next_sibling().unwrap();
+        let scroll = scroll.downcast::<gtk::ScrolledWindow>().unwrap();
+        let strip = topbar.downgrade();
+        let link = linked.downgrade();
+        scroll.hadjustment().connect_changed(move |_| {
+            if let (Some(strip), Some(link)) = (strip.upgrade(), link.upgrade()) {
+                let caption = back_label
+                    .create_pango_layout(Some(&back_label.text()))
+                    .pixel_size()
+                    .0;
+                let (link, _, _, _) = link.measure(gtk::Orientation::Horizontal, -1);
+                back_label.set_visible(show_back_caption(strip.width(), caption, link));
+            }
+        });
         topbar.add_css_class("secondary-action-bar");
         topbar.set_visible(false);
         let grid = gtk::Grid::builder()
@@ -556,7 +597,7 @@ impl Comparison {
             grid.set_property(&format!("margin-{side}"), 12i32);
         }
         let panes = std::array::from_fn(|side| {
-            let pane = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
             pane.set_hexpand(true);
             pane.set_vexpand(true);
             pane.add_css_class("comparison-pane");
@@ -566,12 +607,9 @@ impl Comparison {
             label.set_max_width_chars(36);
             label.set_xalign(0.);
             label.add_css_class("comparison-label");
-            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             heading.add_css_class("comparison-heading");
-            heading.append(&gtk::Label::new(Some(&(side + 1).to_string())));
-            let active_cue = gtk::Label::new(Some("Active"));
-            active_cue.add_css_class("comparison-policy");
-            heading.append(&active_cue);
+            heading.set_widget_name(&format!("comparison-pane-{}-heading", side + 1));
             label.set_hexpand(true);
             heading.append(&label);
             pane.append(&heading);
@@ -587,22 +625,37 @@ impl Comparison {
             canvas.set_focusable(true);
             canvas.set_hexpand(true);
             canvas.set_vexpand(true);
-            pane.append(&canvas);
-            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            footer.add_css_class("comparison-facts");
+            let host = gtk::Overlay::new();
+            host.set_child(Some(&canvas));
+            let caption = gtk::Label::new(None);
+            caption.add_css_class("info-card");
+            caption.set_widget_name("comparison-pane-state");
+            caption.set_can_target(false);
+            caption.set_halign(gtk::Align::Start);
+            caption.set_valign(gtk::Align::End);
+            caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            caption.set_margin_start(8);
+            caption.set_margin_end(8);
+            caption.set_margin_bottom(8);
+            host.add_overlay(&caption);
+            host.set_clip_overlay(&caption, true);
+            let info = InfoOverlay::mount(&host);
+            pane.append(&host);
             let facts = gtk::Label::new(None);
             facts.set_widget_name(&format!("comparison-pane-{}-facts", side + 1));
-            facts.set_xalign(0.);
-            facts.set_hexpand(true);
+            facts.add_css_class("comparison-facts");
+            facts.add_css_class("numeric");
+            facts.set_halign(gtk::Align::End);
             facts.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            footer.append(&facts);
-            pane.append(&footer);
+            heading.append(&facts);
             grid.attach(&pane, side as i32, 0, 1, 1);
             Pane {
                 root: pane,
                 canvas,
                 label,
-                active_cue,
+                heading,
+                caption,
+                info,
                 facts,
                 state: RefCell::new(PaneState::default()),
                 size: Cell::new((0, 0, 0)),
@@ -612,47 +665,6 @@ impl Comparison {
         });
         let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage.append(&grid);
-        let info = gtk::Label::new(None);
-        info.set_wrap(true);
-        info.set_selectable(true);
-        let info_content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        info_content.append(&info);
-        let histogram_plot = gtk::DrawingArea::new();
-        histogram_plot.set_widget_name("comparison-histogram-plot");
-        histogram_plot.set_content_height(56);
-        histogram_plot.set_halign(gtk::Align::Center);
-        histogram_plot.set_content_width(256);
-        histogram_plot.set_visible(false);
-        histogram_plot.update_property(&[gtk::accessible::Property::Label(
-            "Whole-image preview luminance histogram",
-        )]);
-        let histogram_bins = Rc::new(Cell::new([0; 64]));
-        let plotted = histogram_bins.clone();
-        histogram_plot.set_draw_func(move |plot, cairo, width, height| {
-            let bins = plotted.get();
-            let peak = f64::from(bins.iter().copied().max().unwrap_or(0).max(1));
-            let bar = f64::from(width) / bins.len() as f64;
-            let ink = plot.color();
-            cairo.set_source_rgb(
-                f64::from(ink.red()),
-                f64::from(ink.green()),
-                f64::from(ink.blue()),
-            );
-            for (index, count) in bins.into_iter().enumerate() {
-                let extent = f64::from(height) * f64::from(count) / peak;
-                cairo.rectangle(index as f64 * bar, f64::from(height) - extent, bar, extent);
-            }
-            let _ = cairo.fill();
-        });
-        info_content.append(&histogram_plot);
-        let info_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(120)
-            .visible(false)
-            .child(&info_content)
-            .build();
-        stage.append(&info_scroll);
         let overlay_host = gtk::Overlay::new();
         overlay_host.set_vexpand(true);
         overlay_host.set_child(Some(&stage));
@@ -704,16 +716,11 @@ impl Comparison {
             back,
             targets,
             hud: shelf,
-            policy,
             linked,
             names,
             smoothing,
             details,
             histogram,
-            histogram_plot,
-            histogram_bins,
-            info,
-            info_scroll,
             percent,
             syncing: Cell::new(false),
             temporary_single: Cell::new(false),
@@ -723,7 +730,6 @@ impl Comparison {
             overlay_group,
             opacity,
             opacity_value,
-            frozen: RefCell::new(Vec::new()),
             count: Cell::new(2),
             fullscreen: Cell::new(false),
             layout: Cell::new((0, false, 0)),
@@ -754,86 +760,10 @@ impl Workspace {
             let weak = Rc::downgrade(self);
             header.connect_pressed(move |_, _, _, _| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.comparison.active.set(side);
-                    ui.sync_comparison();
+                    ui.comparison.panes[side].canvas.grab_focus();
                 }
             });
-            pane.label.add_controller(header);
-            let heading = pane
-                .label
-                .parent()
-                .and_downcast::<gtk::Box>()
-                .expect("comparison heading");
-            let controls = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            for (id, text) in [
-                ("choose", "Replace…"),
-                ("retry", "Retry"),
-                ("cancel", "Cancel pending load"),
-                ("remove", "Remove from comparison"),
-                ("candidate-prev", "Previous candidate"),
-                ("candidate-next", "Next candidate"),
-                ("delete", "Delete file…"),
-                ("full", "Fullscreen"),
-            ] {
-                let b = gtk::Button::with_label(text);
-                b.set_widget_name(&format!("comparison-pane-{}-{id}", side + 1));
-                if id == "full" {
-                    b.set_icon_name("view-fullscreen-symbolic");
-                }
-                if id == "delete" {
-                    b.set_icon_name("user-trash-symbolic");
-                }
-                b.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "{text} · image {}",
-                    side + 1
-                ))]);
-                b.set_tooltip_text(Some(&format!("{text} · image {}", side + 1)));
-                let weak = Rc::downgrade(self);
-                b.connect_clicked(move |_| {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.comparison.active.set(side);
-                        match id {
-                            "choose" => ui.comparison_choose_dialog(side),
-                            "retry" => {
-                                let path = ui.comparison.panes[side].state.borrow().path.clone();
-                                if let Some(path) = path {
-                                    ui.choose_comparison(side, path);
-                                }
-                            }
-                            "cancel" => {
-                                ui.worker.borrow_mut().cancel_tab(IDS[side]);
-                                let mut state=ui.comparison.panes[side].state.borrow_mut();
-                                state.cancel.cancel();state.serial+=1;state.expected=None;state.opening=false;state.pending=false;
-                                state.error=Some("Cancelled · valid pixels retained; Retry or Replace to continue".into());
-                                drop(state);ui.sync_comparison();
-                            }
-                            "remove" => ui.comparison_remove(side, "Removed from comparison"),
-                            "delete" => ui.comparison_delete(side),
-                            "candidate-prev" | "candidate-next" => {
-                                if let Some(path) =
-                                    ui.comparison_candidate_path(side, id == "candidate-next")
-                                {
-                                    ui.choose_comparison(side, path);
-                                }
-                            }
-                            _ => ui.comparison_fullscreen(true),
-                        }
-                    }
-                });
-                if ["full", "delete"].contains(&id) {
-                    heading.append(&b);
-                } else {
-                    controls.append(&b);
-                }
-            }
-            let menu = gtk::MenuButton::builder()
-                .icon_name("open-menu-symbolic")
-                .build();
-            menu.set_tooltip_text(Some(&format!("Image {} actions", side + 1)));
-            let popover = gtk::Popover::new();
-            popover.set_child(Some(&controls));
-            menu.set_popover(Some(&popover));
-            heading.append(&menu);
+            pane.heading.add_controller(header);
             let motion = gtk::EventControllerMotion::new();
             let weak = Rc::downgrade(self);
             motion.connect_motion(move |_, x, y| {
@@ -1061,6 +991,8 @@ impl Workspace {
                     .collect::<Vec<_>>();
                 if paths.len() != 1 {
                     ui.message("Drop one local image to replace this numbered candidate.");
+                    let generation = ui.comparison.panes[side].state.borrow().shown_generation;
+                    ui.comparison_notice.set(Some((side, generation)));
                     return false;
                 }
                 ui.comparison.active.set(side);
@@ -1203,12 +1135,14 @@ impl Workspace {
             return;
         }
         self.comparison_reset_interaction();
-        self.comparison
-            .frozen
-            .replace(self.browser.comparison_candidates());
         self.comparison.count.set(paths.len());
         self.comparison.active.set(0);
         self.comparison.linked.set_active(true);
+        self.comparison.names.set_active(true);
+        self.comparison.details.set_active(false);
+        self.reset_notice();
+        self.comparison.histogram.set_active(false);
+        self.comparison.smoothing.set_active(true);
         for pane in &self.comparison.panes {
             pane.state.borrow_mut().inspection = Inspection::default();
         }
@@ -1216,48 +1150,11 @@ impl Workspace {
             if let Some(path) = paths.get(side) {
                 self.choose_comparison(side, path.clone());
             } else {
-                self.comparison_remove(side, "Choose a photograph");
+                self.reset_comparison_slot(side);
             }
         }
         self.set_mode("compare");
         self.sync_comparison();
-    }
-    fn comparison_choose_dialog(self: &Rc<Self>, side: usize) {
-        self.comparison_reset_interaction();
-        let dialog = gtk::FileDialog::builder()
-            .title(format!(
-                "{} image {}",
-                if side >= self.comparison.count.get()
-                    || self.comparison.panes[side].state.borrow().path.is_none()
-                {
-                    "Add"
-                } else {
-                    "Replace"
-                },
-                side + 1
-            ))
-            .modal(true)
-            .build();
-        let weak = Rc::downgrade(self);
-        dialog.open(
-            Some(&self.window),
-            None::<&gio::Cancellable>,
-            move |result| {
-                if let Some(ui) = weak.upgrade() {
-                    match result {
-                        Ok(file) => {
-                            if let Some(path) = file.path() {
-                                ui.choose_comparison(side, path);
-                            }
-                        }
-                        Err(e)
-                            if e.matches(gtk::DialogError::Dismissed)
-                                || e.matches(gtk::DialogError::Cancelled) => {}
-                        Err(e) => ui.message(&format!("Comparison chooser: {e}")),
-                    }
-                }
-            },
-        );
     }
     fn choose_comparison(self: &Rc<Self>, side: usize, path: PathBuf) {
         self.reset_comparison_overlay();
@@ -1272,20 +1169,22 @@ impl Workspace {
             .iter()
             .find(|t| t.source.as_ref() == Some(&path))
             .and_then(|t| {
-                t.session
-                    .as_ref()
-                    .map(|s| (s.snapshot(), s.preview.as_ref().map(|p| p.preview)))
+                t.session.as_ref().map(|s| {
+                    (
+                        s.snapshot(),
+                        s.preview.as_ref().map(|p| p.preview),
+                        t.opened_file,
+                    )
+                })
             });
-        let snapshot = pinned.as_ref().map(|(snapshot, _)| snapshot.clone());
+        let snapshot = pinned.as_ref().map(|(snapshot, _, _)| snapshot.clone());
         let view_task = self.view_open_task(path.clone(), false);
         let direct_view = matches!(&view_task, Task::ViewOpen { .. });
         let (ticket, cancel) = {
             let mut state = self.comparison.panes[side].state.borrow_mut();
-            state.cancel.cancel();
-            state.cancel = CancelToken::default();
-            state.serial += 1;
-            state.path = Some(path.clone());
-            state.histogram_cache = None;
+            state.restart_render();
+            state.begin_source(path.clone());
+            state.opened_file = pinned.as_ref().and_then(|(_, _, stamp)| *stamp);
             state.source = if snapshot.is_some() || direct_view {
                 None
             } else {
@@ -1293,7 +1192,7 @@ impl Workspace {
             };
             state.snapshot = snapshot.clone();
             state.viewing = None;
-            state.preview = pinned.and_then(|(_, preview)| preview);
+            state.preview = pinned.and_then(|(_, preview, _)| preview);
             let fitted = state.inspection.fitted;
             state.inspection = Inspection::default();
             state.initial_fit = fitted;
@@ -1321,31 +1220,6 @@ impl Workspace {
             state.error = Some(e);
         }
         self.sync_comparison();
-    }
-    fn comparison_candidate_path(&self, side: usize, forward: bool) -> Option<PathBuf> {
-        let frozen = self.comparison.frozen.borrow();
-        let path = self.comparison.panes[side].state.borrow().path.clone()?;
-        let at = frozen.iter().position(|p| *p == path)?;
-        let mut candidates = frozen
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| if forward { *i > at } else { *i < at })
-            .filter(|(_, path)| {
-                !self
-                    .comparison
-                    .panes
-                    .iter()
-                    .enumerate()
-                    .any(|(other, pane)| {
-                        other != side && pane.state.borrow().path.as_ref() == Some(*path)
-                    })
-            });
-        if forward {
-            candidates.next()
-        } else {
-            candidates.next_back()
-        }
-        .map(|(_, path)| path.clone())
     }
     fn comparison_geometry(&self, side: usize) -> Option<Geometry> {
         let pane = &self.comparison.panes[side];
@@ -1430,6 +1304,18 @@ impl Workspace {
                         state.inspection.clamp(geometry);
                     }
                 }
+                if !state.inspection.fitted {
+                    if let Some(view) = state
+                        .viewing
+                        .as_ref()
+                        .filter(|view| view.source.camera_preview)
+                    {
+                        let limit = f64::from(view.fit.width().max(view.fit.height()))
+                            / f64::from(geometry.image[0].max(geometry.image[1]));
+                        state.inspection.scale = state.inspection.scale.min(limit);
+                        state.inspection.clamp(geometry);
+                    }
+                }
                 state.view = state.inspection.view(geometry, state.view.epoch + 1);
                 if state.snapshot.is_none() {
                     state.shown_view = state.view;
@@ -1452,9 +1338,7 @@ impl Workspace {
             let Some(snapshot) = state.snapshot.clone() else {
                 return;
             };
-            state.cancel.cancel();
-            state.cancel = CancelToken::default();
-            state.serial += 1;
+            state.restart_render();
             let c = snapshot.state.canvas();
             let geometry = Geometry {
                 image: [c.width, c.height],
@@ -1518,7 +1402,7 @@ impl Workspace {
             let available = f64::from(image.fit.width().max(image.fit.height()))
                 / f64::from(dimensions[0].max(dimensions[1]));
             let zoom = view.factor(dimensions, viewport, scale) * f64::from(scale.max(1));
-            if fitted || available >= zoom.min(1.0) {
+            if image.source.camera_preview || fitted || available >= zoom.min(1.0) {
                 if image.requested.take().is_some() {
                     state.cancel.cancel();
                     state.pending = false;
@@ -1536,13 +1420,12 @@ impl Workspace {
             }
             let source = image.source.clone();
             image.requested = needs_detail.then_some(region);
-            state.cancel.cancel();
             state.pending = needs_detail;
-            if !state.pending {
+            if !needs_detail {
+                state.cancel.cancel();
                 return;
             }
-            state.cancel = CancelToken::default();
-            state.serial += 1;
+            state.restart_render();
             state.error = None;
             Job {
                 tab: IDS[side],
@@ -1577,6 +1460,7 @@ impl Workspace {
         }
         let mut render = false;
         let mut opening = false;
+        let replacing = state.showing_previous_choice;
         match done.completion {
             Completion::Open(result) => {
                 if !state.accepts_open(done.ticket) {
@@ -1586,10 +1470,11 @@ impl Workspace {
                 if state.source.is_some()
                     && state.path.as_ref().and_then(|p| SourceStamp::read(p)) != state.source
                 {
-                    state.error = Some("The source changed or vanished while opening. Retained pixels are from the previous choice. Retry to import the new file.".into());
+                    state.error = Some("The source changed or vanished while opening. Drop the file again or return to Browser and compare again.".into());
                 } else {
                     match result {
                         Ok(Opened::Editable(session)) => {
+                            state.opened_file = session.opened_file;
                             state.snapshot = Some(session.snapshot());
                             state.preview = session.preview.as_ref().map(|p| p.preview);
                             state.error = None;
@@ -1597,24 +1482,22 @@ impl Workspace {
                         }
                         Ok(Opened::Viewing(photo)) => {
                             let viewing::ViewedPhoto { source, fit, .. } = *photo;
+                            state.opened_file = Some(source.stamp);
                             let dimensions = source.dimensions;
+                            state.whole_frame = Some(fit.clone());
+                            let fit_frame = fit.clone();
                             let fit: gdk::Texture = fit.texture().upcast();
                             state.texture = Some(fit.clone());
                             state.viewing = Some(ViewingTab {
                                 source,
                                 fit,
+                                fit_frame,
                                 requested: None,
                                 preparing: None,
                             });
                             opening = true;
                             state.dimensions = Some(dimensions);
                             state.region = None;
-                            state.shown = format!(
-                                "{} · {} × {}",
-                                state.path.as_ref().expect("source").display(),
-                                dimensions[0],
-                                dimensions[1]
-                            );
                             let geometry = Geometry {
                                 image: dimensions,
                                 viewport: [
@@ -1635,17 +1518,16 @@ impl Workspace {
                             render = true;
                         }
                         Ok(Opened::ReadOnly {
+                            opened_file,
                             frame,
                             dimensions,
-                            reason,
+                            ..
                         }) => {
+                            state.opened_file = opened_file;
+                            state.whole_frame = Some(frame.clone());
                             state.texture = Some(frame.texture().upcast());
                             state.dimensions = Some(dimensions);
                             state.region = Some(RenderRegion::full(dimensions));
-                            state.shown = format!(
-                                "{} · {reason}",
-                                state.path.as_ref().expect("source").display()
-                            );
                             let geometry = Geometry {
                                 image: dimensions,
                                 viewport: [
@@ -1696,7 +1578,7 @@ impl Workspace {
                 {
                     state.pending = false;
                     state.error =
-                        Some("Source changed or vanished. Retry to import it again.".into());
+                        Some("Source changed or vanished. Drop the file again or return to Browser and compare again.".into());
                     drop(state);
                     self.sync_comparison();
                     return;
@@ -1704,17 +1586,16 @@ impl Workspace {
                 state.pending = false;
                 match frames {
                     Ok((frame, _)) => {
-                        state.texture = Some(frame.texture().upcast());
                         let c = state.snapshot.as_ref().expect("snapshot").state.canvas();
                         let d = [c.width, c.height];
                         state.dimensions = Some(d);
+                        if state.whole_frame.is_none()
+                            && identity.region.roi == RenderRegion::full(d).roi
+                        {
+                            state.whole_frame = Some(frame.clone());
+                        }
+                        state.texture = Some(frame.texture().upcast());
                         state.region = Some(identity.region);
-                        state.shown = format!(
-                            "{} · {} × {} · pinned current snapshot",
-                            state.path.as_ref().expect("source").display(),
-                            d[0],
-                            d[1]
-                        );
                         state.shown_view = state.view;
                         state.showing_previous_choice = false;
                         state.error = None;
@@ -1728,7 +1609,19 @@ impl Workspace {
             }
             _ => {}
         }
+        let outgoing = if replacing && !state.showing_previous_choice {
+            let outgoing = state.shown_generation;
+            state.shown_generation = state.source_generation;
+            Some(outgoing)
+        } else {
+            None
+        };
         drop(state);
+        if outgoing
+            .is_some_and(|generation| self.comparison_notice.get() == Some((side, generation)))
+        {
+            self.clear_notice();
+        }
         if render {
             self.schedule_comparison(side, opening);
         }
@@ -1765,13 +1658,14 @@ impl Workspace {
                 comparison.grid.attach(&pane.root, x, y, w, h);
             }
         }
-        self.sync_comparison_policy();
         let has_pair = comparison.count.get() == 2;
         if !has_pair {
-            self.reset_comparison_overlay();
-            if comparison.overlay_group.focus_child().is_some() {
+            if gtk::prelude::GtkWindowExt::focus(&self.window)
+                .is_some_and(|focus| focus.is_ancestor(&comparison.overlay_group))
+            {
                 comparison.linked.grab_focus();
             }
+            self.reset_comparison_overlay();
         }
         comparison.overlay_group.set_visible(has_pair);
         comparison.overlay_group.set_sensitive(has_pair);
@@ -1787,105 +1681,96 @@ impl Workspace {
                         .to_string_lossy()
                         .into_owned()
                 })
-                .unwrap_or_else(|| "Choose a photograph".into());
-            let status = state.error.as_deref().unwrap_or(if state.opening {
-                "Opening…"
-            } else if state.pending {
-                "Preview pending…"
+                .unwrap_or_default();
+            let status = state.caption();
+            let active = if i == side { " · Active image" } else { "" };
+            let dimensions = state
+                .dimensions
+                .map_or_else(|| "—".into(), |d| format!("{} × {}", d[0], d[1]));
+            let zoom = if state.texture.is_some() {
+                format!("{:.0}%", state.display_view().zoom * 100.)
+            } else {
+                "—".into()
+            };
+            let camera = if state
+                .viewing
+                .as_ref()
+                .is_some_and(|view| view.source.camera_preview)
+            {
+                " · Camera JPEG preview"
             } else {
                 ""
-            });
-            let active = if i == side { " · Active image" } else { "" };
-            let dimensions = state.dimensions.map_or_else(
-                || "Dimensions unknown".into(),
-                |d| format!("{} × {}", d[0], d[1]),
+            };
+            let facts = format!("{zoom} · {dimensions}{camera}");
+            pane.label.set_text(&name);
+            pane.label
+                .set_visible(comparison.names.is_active() && !name.is_empty());
+            pane.facts.set_hexpand(!pane.label.is_visible());
+            let heading_width = pane.heading.width();
+            let facts_width = pane.facts.create_pango_layout(Some(&facts)).pixel_size().0;
+            let label_reserve = if pane.label.is_visible() { 16 } else { 0 };
+            pane.facts.set_text(
+                if heading_width > 0 && facts_width > heading_width - 16 - label_reserve {
+                    &zoom
+                } else {
+                    &facts
+                },
             );
-            let shown_scale = state.display_view().zoom * 100.;
-            pane.facts.set_text(&format!(
-                "{}{shown_scale:.0}% · {dimensions}{}",
-                if state.inspection.fitted && !state.showing_previous_choice {
-                    "Fit · "
-                } else {
-                    ""
-                },
-                if state.showing_previous_choice {
-                    " · Previous image"
-                } else if state.opening || state.pending {
-                    " · Updating…"
-                } else if state.error.is_some() {
-                    " · Preview unavailable"
-                } else {
-                    ""
-                },
-            ));
-            pane.active_cue.set_visible(i == side);
-            pane.label.set_text(&format!(
-                "{}{}",
-                if comparison.names.is_active() {
-                    name.clone()
-                } else {
-                    String::new()
-                },
-                if status.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {status}")
-                }
-            ));
-            pane.label.set_tooltip_text(Some(&format!(
-                "{}\n{status}\n{}",
-                state
-                    .path
-                    .as_ref()
-                    .map_or_else(|| "No source".into(), |p| p.display().to_string()),
-                state.shown
-            )));
+            pane.caption.set_text(status);
+            pane.caption.set_visible(!status.is_empty());
+            let path = state
+                .path
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string());
+            let description = format!(
+                "{path}\n{facts}\n{status}\n{}",
+                state.error.as_deref().unwrap_or("")
+            );
+            pane.heading
+                .set_tooltip_text(Some(&format!("{path}\n{facts}")));
             pane.canvas
-                .update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Image {}{active} · {} · {status}",
-                    i + 1,
-                    state
-                        .path
-                        .as_ref()
-                        .map_or_else(|| name.clone(), |p| p.display().to_string())
-                ))]);
-            let heading = pane.label.parent().expect("comparison heading");
-            let mut control = heading.first_child();
-            while let Some(widget) = control {
-                control = widget.next_sibling();
-                if widget.widget_name().ends_with("-delete") {
-                    widget.set_sensitive(state.path.is_some());
-                    let title = format!(
-                        "Delete file {}…",
-                        state
-                            .path
-                            .as_ref()
-                            .map_or_else(|| name.clone(), |p| p.display().to_string())
-                    );
-                    widget.set_tooltip_text(Some(&title));
-                    widget.update_property(&[gtk::accessible::Property::Label(&title)]);
-                }
-            }
+                .set_tooltip_text((!status.is_empty()).then_some(description.as_str()));
+            pane.canvas.update_property(&[
+                gtk::accessible::Property::Label(&format!("Image {}{active} · {name}", i + 1)),
+                gtk::accessible::Property::Description(&description),
+            ]);
+            pane.info.set_checks(
+                comparison.histogram.is_active(),
+                comparison.details.is_active(),
+            );
+            let waiting = Data::Waiting;
+            let unavailable = Data::Unavailable;
+            let withheld = if state.error.is_some() {
+                Some(&unavailable)
+            } else if state.opening || state.showing_previous_choice {
+                Some(&waiting)
+            } else {
+                None
+            };
+            let exif_waiting = Data::Waiting;
+            let exif_unavailable = Data::Unavailable;
+            pane.info.present(&InfoModel {
+                source: state.source_generation,
+                histogram: withheld.unwrap_or(&state.readout),
+                exif: if state.error.is_some() {
+                    &exif_unavailable
+                } else if state.opening || state.showing_previous_choice {
+                    &exif_waiting
+                } else {
+                    &state.exif
+                },
+                dimensions: if state.showing_previous_choice {
+                    None
+                } else {
+                    state.dimensions
+                },
+            });
+            pane.info
+                .allocate(pane.canvas.width(), pane.canvas.height());
             if i == side {
                 pane.root.add_css_class("active");
             } else {
                 pane.root.remove_css_class("active");
-            }
-            for widget in instruments::widgets(pane.root.upcast_ref()) {
-                if widget.widget_name().ends_with("-retry")
-                    || widget.widget_name().ends_with("-remove")
-                {
-                    widget.set_sensitive(state.path.is_some());
-                }
-                if widget.widget_name().ends_with("-cancel") {
-                    widget.set_sensitive(state.opening || state.pending);
-                }
-                if widget.widget_name().ends_with("-candidate-prev") {
-                    widget.set_sensitive(self.comparison_candidate_path(i, false).is_some());
-                }
-                if widget.widget_name().ends_with("-candidate-next") {
-                    widget.set_sensitive(self.comparison_candidate_path(i, true).is_some());
-                }
             }
             pane.canvas
                 .set_preview_smoothing(comparison.smoothing.is_active());
@@ -1964,55 +1849,11 @@ impl Workspace {
                 }
             }
         }
-        let mut state = comparison.panes[side].state.borrow_mut();
         comparison.syncing.set(true);
-        comparison.percent.set_value(state.inspection.scale * 100.);
-        comparison.syncing.set(false);
         comparison
-            .info_scroll
-            .set_visible(comparison.details.is_active() || comparison.histogram.is_active());
-        let dimension = state
-            .dimensions
-            .map_or_else(|| "Unknown".into(), |d| format!("{} × {}", d[0], d[1]));
-        let bytes = state
-            .path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or_else(|| "Unknown".into(), |m| format!("{} bytes", m.len()));
-        let mut facts = format!("Image {}", side + 1);
-        if comparison.details.is_active() {
-            facts.push_str(&format!(" · {}\nDimensions: {dimension} · File size: {bytes}\nSource: {} · EXIF camera / exposure: Unknown",state.path.as_ref().map_or_else(||"Unknown".into(),|p|p.display().to_string()),if state.snapshot.is_some(){"Current document snapshot"}else if state.texture.is_some(){"Read-only preview"}else{"Unknown"}));
-        }
-        let bins = comparison
-            .histogram
-            .is_active()
-            .then(|| state.histogram())
-            .flatten();
-        comparison.histogram_plot.set_visible(bins.is_some());
-        if let Some(bins) = bins {
-            comparison.histogram_bins.set(bins);
-            comparison.histogram_plot.queue_draw();
-            let total: u32 = bins.iter().sum();
-            if total == 0 {
-                facts.push_str("\nWhole-image histogram: No visible preview pixels");
-            } else {
-                let dark: u32 = bins[..21].iter().sum();
-                let light: u32 = bins[43..].iter().sum();
-                facts.push_str(&format!(
-                    "\nWhole-image preview luminance: {:.0}% dark · {:.0}% midtone · {:.0}% light",
-                    100. * f64::from(dark) / f64::from(total),
-                    100. * f64::from(total - dark - light) / f64::from(total),
-                    100. * f64::from(light) / f64::from(total)
-                ));
-            }
-        } else if comparison.histogram.is_active() {
-            facts.push_str(if state.opening || state.pending {
-                "\nWhole-image histogram: Updating…"
-            } else {
-                "\nWhole-image histogram: Unavailable"
-            });
-        }
-        comparison.info.set_text(&facts);
+            .percent
+            .set_value(comparison.panes[side].state.borrow().inspection.scale * 100.);
+        comparison.syncing.set(false);
         if self.pages.visible_child_name().as_deref() == Some("compare") {
             for (id, action) in self.actions.borrow().iter() {
                 match id.as_str() {
@@ -2022,7 +1863,6 @@ impl Workspace {
                 }
             }
         }
-        drop(state);
         let overlay_on = has_pair && comparison.overlay_active();
         let overlay_ready = overlay_on && comparison.overlay_ready();
         if comparison.opacity.has_focus() && !overlay_ready {
@@ -2077,24 +1917,36 @@ impl Workspace {
             .iter()
             .take(comparison.count.get())
             .map(|pane| pane.state.borrow().inspection);
-        let active = comparison.panes[comparison.active.get()]
-            .state
-            .borrow()
-            .inspection;
+        let state = comparison.panes[comparison.active.get()].state.borrow();
+        let active = state.inspection;
         let mixed = comparison.linked.is_active()
             && active.fitted
             && scales.clone().all(|inspection| inspection.fitted)
             && scales.any(|inspection| (inspection.scale - active.scale).abs() > 0.00001);
         format!(
-            "{} · Active image {} · View only · no pixel alignment{}{}",
-            comparison.policy.text(),
+            "Image {} · {}{}{}{}{}",
             comparison.active.get() + 1,
+            self.comparison_policy(),
             if mixed { " · Fit scales differ" } else { "" },
             if comparison.count.get() == 2
                 && comparison.overlay_active()
                 && !comparison.overlay_ready()
             {
                 " · Overlay waiting for two ready images"
+            } else {
+                ""
+            },
+            if state.caption().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", state.caption())
+            },
+            if comparison
+                .panes
+                .iter()
+                .any(|pane| pane.canvas.is_mapped() && pane.info.suppressed())
+            {
+                info_overlay::ENLARGE_READOUTS
             } else {
                 ""
             },
@@ -2109,6 +1961,7 @@ impl Workspace {
             if !pane.canvas.is_mapped() {
                 continue;
             }
+            self.request_comparison_readouts(side);
             let size = (
                 pane.canvas.width(),
                 pane.canvas.height(),
@@ -2117,6 +1970,11 @@ impl Workspace {
             let grid_resized =
                 !self.comparison.fullscreen.get() && pane.grid_size.replace(size) != size;
             let previous_size = pane.size.replace(size);
+            let was_suppressed = pane.info.suppressed();
+            pane.info.allocate(size.0, size.1);
+            if was_suppressed != pane.info.suppressed() {
+                self.status.set_text(&self.comparison_status());
+            }
             if size != previous_size {
                 if let Some(geometry) = self.comparison_geometry(side) {
                     {
@@ -2136,10 +1994,80 @@ impl Workspace {
             }
         }
     }
+    fn request_comparison_readouts(self: &Rc<Self>, side: usize) {
+        let (generation, histogram, exif, exif_changed) = {
+            let mut state = self.comparison.panes[side].state.borrow_mut();
+            if state.error.is_some() || state.opening || state.showing_previous_choice {
+                return;
+            }
+            let histogram =
+                if self.comparison.histogram.is_active() && matches!(state.readout, Data::Idle) {
+                    state.whole_frame.clone().map(|frame| {
+                        state.readout = Data::Waiting;
+                        (frame, state.snapshot.is_some())
+                    })
+                } else {
+                    None
+                };
+            let exif_changed =
+                self.comparison.details.is_active() && matches!(state.exif, Data::Idle);
+            let exif = if exif_changed {
+                let input = state.path.clone().zip(state.opened_file);
+                state.exif = if input.is_some() {
+                    Data::Waiting
+                } else {
+                    Data::Unavailable
+                };
+                input
+            } else {
+                None
+            };
+            (state.source_generation, histogram, exif, exif_changed)
+        };
+        if histogram.is_some() || exif_changed {
+            self.sync_comparison();
+        }
+        if let Some((frame, edited)) = histogram {
+            let weak = Rc::downgrade(self);
+            glib::MainContext::default().spawn_local(async move {
+                let result =
+                    gio::spawn_blocking(move || HistogramReadout::calculate(&frame, edited)).await;
+                if let Some(ui) = weak.upgrade() {
+                    let result = match result {
+                        Ok(Data::Ready(readout)) => Data::Ready(Rc::new(readout)),
+                        Ok(Data::Empty) => Data::Empty,
+                        _ => Data::Unavailable,
+                    };
+                    if ui.comparison.panes[side]
+                        .state
+                        .borrow_mut()
+                        .finish_histogram(generation, result)
+                    {
+                        ui.sync_comparison();
+                    }
+                }
+            });
+        }
+        if let Some((path, stamp)) = exif {
+            let weak = Rc::downgrade(self);
+            glib::MainContext::default().spawn_local(async move {
+                let result = ExifFacts::read(path, stamp).await;
+                if let Some(ui) = weak.upgrade() {
+                    if ui.comparison.panes[side]
+                        .state
+                        .borrow_mut()
+                        .finish_exif(generation, result)
+                    {
+                        ui.sync_comparison();
+                    }
+                }
+            });
+        }
+    }
     pub(super) fn comparison_view_reason(&self) -> Option<String> {
         self.comparison_geometry(self.comparison.active.get())
             .is_none()
-            .then(|| "Choose a photograph for this numbered pane first.".into())
+            .then(|| "Drop an image onto this pane first.".into())
     }
     pub(super) fn comparison_action(self: &Rc<Self>, id: &str) {
         self.comparison_action_modified(id, gdk::ModifierType::empty());
@@ -2223,7 +2151,6 @@ impl Workspace {
     pub(super) fn comparison_escape(self: &Rc<Self>) -> bool {
         let gesture = self.comparison.drag.borrow_mut().take();
         if let Some(d) = gesture {
-            self.sync_comparison_policy();
             for i in 0..self.comparison.count.get() {
                 if let Some(g) = self.comparison_geometry(i) {
                     {
@@ -2268,26 +2195,26 @@ impl Workspace {
     }
     pub(super) fn comparison_control_modifier(&self, down: bool) {
         self.comparison.temporary_single.set(down);
-        self.sync_comparison_policy();
+        if self.pages.visible_child_name().as_deref() == Some("compare") {
+            self.status.set_text(&self.comparison_status());
+        }
     }
-    fn sync_comparison_policy(&self) {
+    fn comparison_policy(&self) -> &'static str {
         let comparison = &self.comparison;
         let gesture = comparison
             .drag
             .borrow()
             .as_ref()
             .is_some_and(|drag| drag.single);
-        comparison
-            .policy
-            .set_text(if !comparison.linked.is_active() {
-                "Independent"
-            } else if comparison.temporary_single.get() {
-                "Ctrl · This pane"
-            } else if gesture {
-                "This pane"
-            } else {
-                "Linked"
-            });
+        if !comparison.linked.is_active() {
+            "Independent"
+        } else if comparison.temporary_single.get() {
+            "Ctrl · This pane"
+        } else if gesture {
+            "This pane"
+        } else {
+            "Linked"
+        }
     }
     pub(super) fn comparison_key(
         self: &Rc<Self>,
@@ -2303,7 +2230,6 @@ impl Workspace {
             modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 || matches!(key, gdk::Key::Control_L | gdk::Key::Control_R),
         );
-        let side = self.comparison.active.get();
         for action in INVENTORY {
             let pan = action.id.starts_with("pan-");
             let gesture = pan || ["zoom-in", "zoom-out"].contains(&action.id);
@@ -2330,21 +2256,14 @@ impl Workspace {
             {
                 false
             }
-            gdk::Key::Delete if !self.comparison.panes.iter().any(|p| p.canvas.has_focus()) => {
-                false
-            }
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::F11 => {
                 self.comparison_fullscreen(!self.comparison.fullscreen.get());
-                true
-            }
-            gdk::Key::Delete => {
-                self.comparison_delete(side);
                 true
             }
             _ => false,
         }
     }
-    fn comparison_remove(&self, side: usize, reason: &str) {
+    fn reset_comparison_slot(&self, side: usize) {
         self.reset_comparison_overlay();
         self.worker.borrow_mut().cancel_tab(IDS[side]);
         let mut state = self.comparison.panes[side].state.borrow_mut();
@@ -2352,7 +2271,7 @@ impl Workspace {
         let serial = state.serial + 1;
         *state = PaneState {
             serial,
-            error: Some(reason.into()),
+            source_generation: state.source_generation + 1,
             ..Default::default()
         };
         drop(state);
@@ -2377,131 +2296,59 @@ impl Workspace {
         }
         true
     }
-    fn comparison_delete(self: &Rc<Self>, side: usize) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.comparison_delete(side);
-                }
-            });
-            return;
-        }
-        self.comparison_delete_review(side, false);
-    }
-    fn comparison_delete_review(self: &Rc<Self>, side: usize, reviewed: bool) {
-        self.comparison_reset_interaction();
-        let Some(path) = self.comparison.panes[side].state.borrow().path.clone() else {
-            return;
-        };
-        let dirty_id = self
-            .tabs
-            .borrow()
-            .items
-            .iter()
-            .find(|t| t.source.as_ref() == Some(&path) && t.dirty())
-            .map(|t| t.id);
-        let dirty = dirty_id.is_some();
-        if dirty && !reviewed {
-            let review = adw::MessageDialog::new(
-                Some(&self.window),
-                Some("Review unsaved document"),
-                Some(&format!(
-                    "{}\nAn open editable document has unsaved work. Save it before deleting, keep it open and continue, or cancel.",
-                    path.display()
-                )),
-            );
-            review.add_responses(&[
-                ("cancel", "Cancel"),
-                ("save", "Save document…"),
-                ("keep", "Keep document open and continue"),
-            ]);
-            review.set_default_response(Some("cancel"));
-            review.set_close_response("cancel");
-            let weak = Rc::downgrade(self);
-            review.connect_response(None, move |_, response| {
-                if let Some(ui) = weak.upgrade() {
-                    match response {
-                        "save" => {
-                            if let Some(id) = dirty_id {
-                                ui.save_tab(id, false);
-                                ui.message("Finish saving, then choose Delete file again to review the named source.");
-                            }
-                        }
-                        "keep" => ui.comparison_delete_review(side, true),
-                        _ => {}
-                    }
-                }
-            });
-            review.present();
-            return;
-        }
-        let dialog = adw::MessageDialog::new(
-            Some(&self.window),
-            Some("Permanently delete this file?"),
-            Some(&format!(
-                "{}\nThis permanently removes the file. The numbered slot remains.{}",
-                path.display(),
-                if dirty {
-                    "\nAn open document has unsaved changes. Continuing keeps the editable document and its unsaved work open; its source will be missing."
-                } else {
-                    "\nAny open document remains editable."
-                }
-            )),
-        );
-        dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Permanently delete file")]);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        let stamp = SourceStamp::read(&path);
-        let serial = self.comparison.panes[side].state.borrow().serial;
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
-            if response != "delete" { return; }
-            if let Some(ui) = weak.upgrade() {
-                let current = ui.comparison.panes[side].state.borrow();
-                if current.serial != serial || current.path.as_ref() != Some(&path) {
-                    ui.message("Candidate changed during confirmation. File retained.");
-                    return;
-                }
-                drop(current);
-                if SourceStamp::read(&path) != stamp {
-                    ui.message("Source changed during confirmation. File retained; inspect it again.");
-                    return;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        ui.comparison_remove(side, "File deleted · Replace to add an image");
-                        for tab in &mut ui.tabs.borrow_mut().items {
-                            if tab.source.as_ref() == Some(&path) {
-                                tab.error = Some("Source file deleted. Editable document and unsaved work retained; save to a new path.".into());
-                            }
-                        }
-                        ui.browser_source_removed(&path);
-                        ui.update_actions();
-                    }
-                    Err(error) => ui.message(&format!("File could not be deleted: {} · {error}. File and comparison retained.", path.display())),
-                }
-            }
-        });
-        dialog.present();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn preview_histogram_excludes_transparent_pixels_and_row_padding() {
-        let bytes = [
-            0, 0, 0, 255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 255, 128, 128, 128, 128,
-            4, 5, 6, 255,
-        ];
-        let bins = preview_histogram(&bytes, 12, 2, 2);
-        assert_eq!(bins.iter().sum::<u32>(), 3);
-        assert_eq!((bins[0], bins[32], bins[63]), (1, 1, 1));
+    fn delayed_readouts_survive_view_cancellation_but_not_source_switch() {
+        let mut pane = PaneState::default();
+        pane.restart_render();
+        pane.begin_source("first.jpg".into());
+        let generation = pane.source_generation;
+        pane.readout = Data::Waiting;
+        pane.exif = Data::Waiting;
+
+        let render = pane.serial;
+        let cancel = pane.cancel.clone();
+        pane.restart_render();
+        assert_ne!(pane.serial, render);
+        assert!(cancel.check().is_err());
+        assert!(pane.finish_histogram(generation, Data::Empty));
+        assert!(pane.finish_exif(generation, Data::Unavailable));
+        assert!(matches!(pane.readout, Data::Empty));
+        assert!(matches!(pane.exif, Data::Unavailable));
+
+        pane.restart_render();
+        pane.begin_source("replacement.jpg".into());
+        assert!(matches!(pane.readout, Data::Idle));
+        assert!(matches!(pane.exif, Data::Idle));
+        pane.readout = Data::Waiting;
+        pane.exif = Data::Waiting;
+        assert!(!pane.finish_histogram(generation, Data::Empty));
+        assert!(!pane.finish_exif(generation, Data::Unavailable));
+        assert!(matches!(pane.readout, Data::Waiting));
+        assert!(matches!(pane.exif, Data::Waiting));
     }
 
+    #[test]
+    fn overflow_uses_the_viewport_and_ignores_space_consumed_by_chevrons() {
+        assert!(row_overflows(1061., 1078., 1058, 0));
+        assert!(row_overflows(997., 1078., 1058, 64));
+        assert!(!row_overflows(1061., 1078., 1058, 64));
+        assert!(!row_overflows(1125., 1125., 1058, 0));
+        assert!(row_overflows(1061., 1061., 1078, 0));
+        assert!(!row_overflows(1061., 1061.5, 1061, 0));
+    }
+
+    #[test]
+    fn back_caption_yields_space_for_link_and_both_chevrons() {
+        assert!(show_back_caption(284, 108, 72));
+        assert!(!show_back_caption(283, 108, 72));
+        assert!(!show_back_caption(284, 160, 72));
+    }
     #[test]
     fn replacement_cancel_and_every_frame_stamp_reject_stale_pixels() {
         let session = editor::blank(12, 8).unwrap();

@@ -52,9 +52,9 @@ pub(crate) fn copy_profile(
 /// Interpret orientation and, for JPEG, the one ExifIFD ColorSpace tag. Never
 /// follow thumbnail/GPS/interoperability graphs or additional directories.
 pub(crate) fn orientation(exif: &[u8]) -> Result<u32, FormatError> {
-    Ok(exif_info(exif)?.0)
+    Ok(exif_info(exif)?.0.unwrap_or(1))
 }
-fn exif_info(exif: &[u8]) -> Result<(u32, Option<u16>), FormatError> {
+fn exif_info(exif: &[u8]) -> Result<(Option<u32>, Option<u16>), FormatError> {
     let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
     let invalid = || FormatError::InvalidData("EXIF orientation framing");
     let little = match exif.get(..4) {
@@ -127,7 +127,7 @@ fn exif_info(exif: &[u8]) -> Result<(u32, Option<u16>), FormatError> {
             }
         }
     }
-    Ok((found.unwrap_or(1), colour))
+    Ok((found, colour))
 }
 
 /// A cancellation-aware borrowed reader also covers compressed PNG rows/chunks.
@@ -550,7 +550,30 @@ pub(crate) extern "C" fn cancelled(token: *const std::ffi::c_void) -> i32 {
     // SAFETY: every call passes a live CancelToken for the synchronous native call.
     i32::from(unsafe { &*token.cast::<CancelToken>() }.check().is_err())
 }
+pub(crate) type CodecCancel = extern "C" fn(*const std::ffi::c_void) -> i32;
 extern "C" {
+    fn vy_jpeg_read_rgb8(
+        data: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        scale: u32,
+        output: *mut u8,
+        count: usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_jpeg_write_thumb(
+        rgb: *const u8,
+        rgb_bytes: usize,
+        width: u32,
+        height: u32,
+        out: *mut u8,
+        capacity: usize,
+        written: *mut usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
     fn vy_tiff_common_read(
         data: *const u8,
         length: usize,
@@ -980,22 +1003,49 @@ pub(crate) fn decode_jpeg_preview(
 ) -> Result<(Raster, [u32; 2]), FormatError> {
     decode_jpeg_inner(bytes, limits, cancel, Some(edge))
 }
-fn decode_jpeg_inner(
-    bytes: &[u8],
+struct JpegHeader<'a> {
+    dimensions: [u32; 2],
+    gray: bool,
+    progressive: bool,
+    multiscan: bool,
+    orientation: Option<u32>,
+    colour: Option<u16>,
+    exif: Option<&'a [u8]>,
+    icc: [Option<&'a [u8]>; 256],
+    parts: usize,
+    icc_size: usize,
+    fast_metadata: bool,
+}
+
+impl JpegHeader<'_> {
+    fn srgb(&self) -> bool {
+        self.fast_metadata && self.parts == 0 && matches!(self.colour, None | Some(1))
+    }
+}
+
+fn jpeg_header<'a>(
+    bytes: &'a [u8],
     limits: &ResourceLimits,
     cancel: &CancelToken,
-    edge: Option<u32>,
-) -> Result<(Raster, [u32; 2]), FormatError> {
-    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+) -> Result<JpegHeader<'a>, FormatError> {
     let invalid = || FormatError::InvalidData("JPEG marker/header framing");
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return Err(invalid());
+    }
     let mut at = 2usize;
     let mut dimensions = None;
+    let mut exif = None;
     let mut exif_orientation = None;
     let mut exif_colour = None;
+    let mut fast_metadata = true;
+    let mut adobe = None;
+    let mut jfif = false;
+    let mut component_ids = [0; 3];
+    let mut component_count = 0;
     let mut icc = [None; 256];
     let mut parts = 0usize;
     let mut icc_size = 0usize;
-    loop {
+    let multiscan = loop {
         cancel.check()?;
         if bytes.get(at) != Some(&255) {
             return Err(invalid());
@@ -1005,9 +1055,6 @@ fn decode_jpeg_inner(
         }
         let marker = *bytes.get(at).ok_or_else(invalid)?;
         at += 1;
-        if marker == 0xda {
-            break;
-        }
         if marker == 0xd9 || marker == 0 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
             return Err(invalid());
         }
@@ -1020,6 +1067,29 @@ fn decode_jpeg_inner(
             .get(at + 2..at.checked_add(length).ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
         at += length;
+        if marker == 0xda {
+            fast_metadata &= data.first().is_some_and(|&count| {
+                let count = usize::from(count);
+                if count == 0 || count > component_count || data.len() != 4 + 2 * count {
+                    return false;
+                }
+                let mut seen = 0;
+                for scan in data[1..1 + 2 * count].chunks_exact(2) {
+                    let Some(index) = component_ids[..component_count]
+                        .iter()
+                        .position(|id| *id == scan[0])
+                    else {
+                        return false;
+                    };
+                    if seen & (1 << index) != 0 || scan[1] >> 4 > 3 || scan[1] & 15 > 3 {
+                        return false;
+                    }
+                    seen |= 1 << index;
+                }
+                true
+            });
+            break data.first().copied().map(usize::from) != Some(component_count);
+        }
         if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
             if ![0xc0, 0xc1, 0xc2].contains(&marker) {
                 return Err(FormatError::Unsupported(
@@ -1043,15 +1113,40 @@ fn decode_jpeg_inner(
                 ));
             }
             limits.image_bytes(width, height, 4, 4)?;
+            component_count = usize::from(components);
+            fast_metadata &= data.len() == 6 + component_count * 3;
+            for (index, component) in data[6..].chunks_exact(3).take(component_count).enumerate() {
+                fast_metadata &= !component_ids[..index].contains(&component[0])
+                    && (1..=4).contains(&(component[1] >> 4))
+                    && (1..=4).contains(&(component[1] & 15))
+                    && component[2] <= 3;
+                component_ids[index] = component[0];
+            }
             dimensions = Some((width, height, components == 1, marker == 0xc2));
         }
         if marker == 0xe1 && data.starts_with(b"Exif\0\0") {
-            if exif_orientation.is_some() {
+            if exif.is_some() {
                 return Err(FormatError::InvalidData("duplicate JPEG EXIF"));
             }
             let (orientation, colour) = exif_info(data)?;
-            exif_orientation = Some(orientation);
+            exif = Some(data);
+            exif_orientation = orientation;
             exif_colour = colour;
+        }
+        if marker == 0xe1 && data.starts_with(b"Exif") && !data.starts_with(b"Exif\0\0") {
+            fast_metadata = false;
+        }
+        if marker == 0xee && data.starts_with(b"Adobe") {
+            fast_metadata &= adobe.is_none() && data.get(11).is_some_and(|value| *value <= 1);
+            adobe = data.get(11).copied();
+        }
+        if marker == 0xe0 && data.starts_with(b"JFIF\0") {
+            fast_metadata &= !jfif && data.len() >= 14;
+            jfif = true;
+        }
+        if marker == 0xe2 && data.starts_with(b"ICC_PROFILE") && !data.starts_with(b"ICC_PROFILE\0")
+        {
+            fast_metadata = false;
         }
         if marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0") {
             if data.len() < 14 {
@@ -1075,15 +1170,91 @@ fn decode_jpeg_inner(
                 return Err(FormatError::InvalidData("JPEG ICC length"));
             }
         }
-    }
+    };
     let (width, height, gray, progressive) = dimensions.ok_or_else(invalid)?;
-    let original = [width, height];
+    Ok(JpegHeader {
+        dimensions: [width, height],
+        gray,
+        progressive,
+        multiscan,
+        orientation: exif_orientation,
+        colour: exif_colour,
+        exif,
+        icc,
+        parts,
+        icc_size,
+        fast_metadata: fast_metadata && !(component_count == 3 && jfif && adobe == Some(0)),
+    })
+}
+
+fn jpeg_scale([width, height]: [u32; 2], edge: Option<u32>) -> u32 {
     let mut scale = 1;
     if let Some(edge) = edge {
         while scale < 8 && width.max(height).div_ceil(scale * 2) >= edge {
             scale *= 2;
         }
     }
+    scale
+}
+
+fn jpeg_scratch(
+    [width, height]: [u32; 2],
+    full_frame: bool,
+    limits: &ResourceLimits,
+) -> Result<limits::Reservation, FormatError> {
+    let padded_width = (width as usize).div_ceil(32) * 32;
+    // Progressive and multiscan sequential JPEGs buffer coefficients.
+    // A single sequential scan only needs MCU-row scratch.
+    let padded_height = if full_frame {
+        (height as usize).div_ceil(32) * 32
+    } else {
+        32
+    };
+    Ok(limits.resources().scratch.reserve(
+        padded_width
+            .checked_mul(padded_height)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|n| n.checked_add(1 << 20))
+            .ok_or(CoreError::SizeOverflow)?,
+    )?)
+}
+
+fn decode_jpeg_inner(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+    edge: Option<u32>,
+) -> Result<(Raster, [u32; 2]), FormatError> {
+    decode_jpeg_integer(
+        bytes,
+        jpeg_header(bytes, limits, cancel)?,
+        limits,
+        cancel,
+        edge,
+    )
+}
+
+fn decode_jpeg_integer(
+    bytes: &[u8],
+    header: JpegHeader<'_>,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+    edge: Option<u32>,
+) -> Result<(Raster, [u32; 2]), FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    let JpegHeader {
+        dimensions: original @ [width, height],
+        gray,
+        progressive,
+        multiscan,
+        orientation: exif_orientation,
+        colour: exif_colour,
+        icc,
+        parts,
+        icc_size,
+        ..
+    } = header;
+    let scale = jpeg_scale(original, edge);
     let (decoded_width, decoded_height) = (width.div_ceil(scale), height.div_ceil(scale));
     let profile_charge = limits.resources().cpu.reserve(icc_size)?;
     let mut profile = Vec::with_capacity(icc_size);
@@ -1094,15 +1265,7 @@ fn decode_jpeg_inner(
     let profile = owned(profile, profile_charge)?;
     let size = limits.image_bytes(decoded_width, decoded_height, 4, 2)?;
     let charge = limits.resources().cpu.reserve(size)?;
-    let padded_width = (width as usize).div_ceil(32) * 32;
-    let padded_height = (height as usize).div_ceil(32) * 32;
-    let _native = limits.resources().scratch.reserve(
-        padded_width
-            .checked_mul(padded_height)
-            .and_then(|n| n.checked_mul(8))
-            .and_then(|n| n.checked_add(1 << 20))
-            .ok_or(CoreError::SizeOverflow)?,
-    )?;
+    let _native = jpeg_scratch(original, progressive || multiscan, limits)?;
     let mut samples = vec![0; size / 2];
     // SAFETY: header dimensions were admitted before allocation; native validates
     // them again and writes only the exact sample count, with scanline cancellation.
@@ -1145,6 +1308,335 @@ fn decode_jpeg_inner(
         },
         original,
     ))
+}
+
+pub(crate) fn decode_jpeg_viewing(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+    edge: Option<u32>,
+) -> Result<(ViewingPixels, [u32; 2]), FormatError> {
+    let header = jpeg_header(bytes, limits, cancel)?;
+    let dimensions = header.dimensions;
+    if header.srgb() && matches!(header.orientation, None | Some(1)) {
+        let compact = decode_jpeg_rgb8(bytes, &header, edge, limits, cancel)?;
+        return Ok((ViewingPixels::Srgb8(compact), dimensions));
+    }
+    let (raster, dimensions) = decode_jpeg_integer(bytes, header, limits, cancel, edge)?;
+    Ok((ViewingPixels::Integer(raster), dimensions))
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static JPEG_DECODE_PROBE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+impl crate::ViewingRaster {
+    #[doc(hidden)]
+    pub fn probe_next_compact_jpeg_decode(probe: impl FnOnce() + 'static) {
+        JPEG_DECODE_PROBE.set(Some(Box::new(probe)));
+    }
+}
+
+fn decode_jpeg_rgb8(
+    bytes: &[u8],
+    header: &JpegHeader<'_>,
+    edge: Option<u32>,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<CompactSrgb8, FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    let [width, height] = header.dimensions;
+    let scale = jpeg_scale(header.dimensions, edge);
+    let dimensions = [width.div_ceil(scale), height.div_ceil(scale)];
+    let size = limits.image_bytes(dimensions[0], dimensions[1], 3, 1)?;
+    let charge = limits.resources().cpu.reserve(size)?;
+    let _native = jpeg_scratch(
+        header.dimensions,
+        header.progressive || header.multiscan,
+        limits,
+    )?;
+    #[cfg(debug_assertions)]
+    if let Some(probe) = JPEG_DECODE_PROBE.take() {
+        probe();
+    }
+    let mut samples = vec![0; size];
+    codec_status(
+        // SAFETY: both slices and the cancellation token remain live; the bridge checks dimensions and length.
+        unsafe {
+            vy_jpeg_read_rgb8(
+                bytes.as_ptr(),
+                bytes.len(),
+                width,
+                height,
+                scale,
+                samples.as_mut_ptr(),
+                size,
+                cancelled,
+                std::ptr::from_ref(cancel).cast(),
+            )
+        },
+        cancel,
+        "JPEG truncated/malformed pixel data",
+        "JPEG unsupported colour/coding",
+    )?;
+    Ok(CompactSrgb8 {
+        dimensions,
+        channels: 3,
+        samples: owned(samples, charge)?,
+    })
+}
+
+fn exif_thumbnail(exif: &[u8]) -> Option<&[u8]> {
+    let tiff = exif.strip_prefix(b"Exif\0\0")?;
+    let little = tiff.get(..4)? == b"II*\0";
+    let short = |at: usize| {
+        let bytes = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let long = |at: usize| {
+        let bytes = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let ifd0 = long(4)? as usize;
+    let next = ifd0.checked_add(2 + usize::from(short(ifd0)?) * 12)?;
+    let ifd1 = long(next)? as usize;
+    if ifd0 < 8 || ifd1 < 8 || (ifd0..next + 4).contains(&ifd1) {
+        return None;
+    }
+    let mut offset = None;
+    let mut length = None;
+    let entries = usize::from(short(ifd1)?);
+    let dir_end = ifd1.checked_add(2 + entries * 12 + 4)?;
+    if long(dir_end - 4)? != 0 || (ifd1 < next + 4 && ifd0 < dir_end) {
+        return None;
+    }
+    for index in 0..entries {
+        let at = ifd1.checked_add(2 + index * 12)?;
+        tiff.get(at..at.checked_add(12)?)?;
+        let field = match short(at)? {
+            0x0201 => &mut offset,
+            0x0202 => &mut length,
+            _ => continue,
+        };
+        if field.is_some() || short(at + 2)? != 4 || long(at + 4)? != 1 {
+            return None;
+        }
+        *field = Some(long(at + 8)? as usize);
+    }
+    let offset = offset?;
+    let end = offset.checked_add(length?)?;
+    if offset < 8 || (offset < next + 4 && ifd0 < end) || (offset < dir_end && ifd1 < end) {
+        return None;
+    }
+    tiff.get(offset..end)
+}
+
+fn preview_aspect([tw, th]: [u32; 2], [sw, sh]: [u32; 2]) -> bool {
+    let lhs = u128::from(tw) * u128::from(sh);
+    let rhs = u128::from(th) * u128::from(sw);
+    lhs.abs_diff(rhs) * 100 <= 2 * rhs
+}
+
+pub(crate) fn decode_camera_jpeg(
+    jpeg: &[u8],
+    visible: [u32; 2],
+    flip: u32,
+    edge: Option<u32>,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(CompactSrgb8, [u32; 2])>, FormatError> {
+    use crate::import::oriented_dimensions;
+    let raw_orientation = match flip {
+        0 => 1,
+        3 => 3,
+        5 => 8,
+        6 => 6,
+        _ => return Ok(None),
+    };
+    limits.image_bytes(visible[0], visible[1], 4, 4)?;
+    let header = jpeg_header(jpeg, limits, cancel)?;
+    let source = oriented_dimensions(visible, raw_orientation);
+    let orientation = match header.orientation {
+        Some(orientation) => orientation,
+        None if raw_orientation == 1 => 1,
+        // If the stored aspect matches only the unrotated sensor, the camera
+        // JPEG cannot already have received the quarter turn.
+        None if raw_orientation >= 5
+            && preview_aspect(header.dimensions, visible)
+            && !preview_aspect(header.dimensions, source) =>
+        {
+            raw_orientation
+        }
+        None => return Ok(None),
+    };
+    if !header.srgb()
+        || header.dimensions[0].max(header.dimensions[1]) < 160
+        || !preview_aspect(oriented_dimensions(header.dimensions, orientation), source)
+    {
+        return Ok(None);
+    }
+    let compact = decode_jpeg_rgb8(jpeg, &header, edge, limits, cancel)?;
+    Ok(Some((
+        compact.oriented(orientation, limits, cancel)?,
+        source,
+    )))
+}
+
+pub(crate) fn embedded_exif_jpeg(
+    prefix: &[u8],
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(CompactSrgb8, [u32; 2])>, FormatError> {
+    use crate::import::oriented_dimensions;
+    let main = jpeg_header(prefix, limits, cancel)?;
+    let Some(jpeg) = main.exif.filter(|_| main.srgb()).and_then(exif_thumbnail) else {
+        return Ok(None);
+    };
+    let child = jpeg_header(jpeg, limits, cancel)?;
+    let orientation = main.orientation.unwrap_or(1);
+    let source = oriented_dimensions(main.dimensions, orientation);
+    let sampled = oriented_dimensions(child.dimensions, orientation);
+    let min_edge = if edge > 256 {
+        edge.min(source[0].max(source[1])).max(160)
+    } else {
+        160
+    };
+    if !child.srgb()
+        || child.orientation.is_some_and(|value| value != orientation)
+        || sampled[0].max(sampled[1]) < min_edge
+        || sampled[0] > source[0]
+        || sampled[1] > source[1]
+        || !preview_aspect(sampled, source)
+    {
+        return Ok(None);
+    }
+    let compact = decode_jpeg_rgb8(jpeg, &child, Some(edge), limits, cancel)?;
+    Ok(Some((
+        compact.oriented(orientation, limits, cancel)?,
+        source,
+    )))
+}
+
+pub(crate) fn fit_compact(
+    compact: &CompactSrgb8,
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<crate::Srgb8Fit, FormatError> {
+    let dimensions = fit_dimensions(compact.dimensions, edge)?;
+    let size = limits.image_bytes(dimensions[0], dimensions[1], 4, 1)?;
+    let reservation = limits.resources().ui.reserve(size)?;
+    let rgba = compact.pack_fit(dimensions, size, cancel)?;
+    Ok(crate::Srgb8Fit {
+        dimensions,
+        rgba,
+        reservation,
+    })
+}
+
+fn cache_jpeg_bound(
+    [width, height]: [u32; 2],
+    limits: &ResourceLimits,
+) -> Result<usize, FormatError> {
+    if width.max(height) > 2560 {
+        return Err(FormatError::InvalidData("cache JPEG dimensions"));
+    }
+    Ok(limits
+        .image_bytes(width, height, 4, 1)?
+        .checked_add(65_536)
+        .ok_or(CoreError::SizeOverflow)?)
+}
+
+/// Encode opaque RGBA8 to the bounded Q82 4:2:0 disk-cache payload (not an export).
+pub fn encode_thumbnail_jpeg(
+    rgba: &[u8],
+    dimensions: [u32; 2],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<limits::OwnedBuffer<u8>, FormatError> {
+    cancel.check()?;
+    let [width, height] = dimensions;
+    let capacity = cache_jpeg_bound(dimensions, limits)?;
+    limits.check_buffer(capacity)?;
+    if rgba.len() != capacity - 65_536 {
+        return Err(FormatError::InvalidData("cache JPEG RGBA length"));
+    }
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    let rgb_size = limits.image_bytes(width, height, 3, 1)?;
+    let _rgb = limits.resources().scratch.reserve(rgb_size)?;
+    let _native = limits.resources().scratch.reserve(1 << 20)?;
+    let charge = limits.resources().scratch.reserve(capacity)?;
+    let mut rgb = Vec::with_capacity(rgb_size);
+    for row in rgba.chunks_exact(width as usize * 4) {
+        cancel.check()?;
+        for pixel in row.chunks_exact(4) {
+            if pixel[3] != 255 {
+                return Err(FormatError::InvalidData("cache JPEG requires opaque RGBA"));
+            }
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+    }
+    let mut output = vec![0; capacity];
+    let mut written = 0;
+    codec_status(
+        // SAFETY: charged buffers remain live for this bounded synchronous call.
+        unsafe {
+            vy_jpeg_write_thumb(
+                rgb.as_ptr(),
+                rgb.len(),
+                width,
+                height,
+                output.as_mut_ptr(),
+                capacity,
+                &mut written,
+                cancelled,
+                std::ptr::from_ref(cancel).cast(),
+            )
+        },
+        cancel,
+        "cache JPEG encoding failed",
+        "cache JPEG encoding unsupported",
+    )?;
+    if written == 0 || written > capacity {
+        return Err(FormatError::InvalidData("cache JPEG output length"));
+    }
+    output.truncate(written);
+    owned(output, charge)
+}
+
+/// Decode a bounded cache payload to exactly the expected dimensions, never applying metadata.
+pub fn decode_thumbnail_jpeg(
+    jpeg: &[u8],
+    dimensions: [u32; 2],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<crate::Srgb8Fit, FormatError> {
+    cancel.check()?;
+    limits.check_input(jpeg.len())?;
+    if jpeg.len() > cache_jpeg_bound(dimensions, limits)? {
+        return Err(FormatError::InvalidData("cache JPEG length"));
+    }
+    let header = jpeg_header(jpeg, limits, cancel)?;
+    if header.dimensions != dimensions
+        || !header.srgb()
+        || !matches!(header.orientation, None | Some(1))
+    {
+        return Err(FormatError::InvalidData("cache JPEG header"));
+    }
+    let compact = decode_jpeg_rgb8(jpeg, &header, None, limits, cancel)?;
+    fit_compact(&compact, dimensions[0].max(dimensions[1]), limits, cancel)
 }
 
 /// Integer box footprints partition the entire oriented frame. Average in
@@ -1191,7 +1683,7 @@ pub(crate) fn preview_srgb8(
     )
 }
 
-fn srgb8_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4] + '_ {
+fn srgb8_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4] + Sync + '_ {
     let linear = srgb8_linear_table();
     let width = raster.width as usize;
     move |x, y| {
@@ -1207,6 +1699,43 @@ fn srgb8_linear_table() -> [f32; 256] {
 }
 
 impl CompactSrgb8 {
+    fn oriented(
+        self,
+        orientation: u32,
+        limits: &ResourceLimits,
+        cancel: &CancelToken,
+    ) -> Result<Self, FormatError> {
+        cancel.check()?;
+        if orientation == 1 {
+            return Ok(self);
+        }
+        let [w, h] = self.dimensions;
+        let dimensions = crate::import::oriented_dimensions(self.dimensions, orientation);
+        let charge = limits.resources().cpu.reserve(self.samples.len())?;
+        let mut samples = Vec::with_capacity(self.samples.len());
+        for y in 0..dimensions[1] {
+            cancel.check()?;
+            for x in 0..dimensions[0] {
+                let (sx, sy) = match orientation {
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (y, h - 1 - x),
+                    7 => (w - 1 - y, h - 1 - x),
+                    8 => (w - 1 - y, x),
+                    _ => return Err(FormatError::InvalidData("JPEG orientation")),
+                };
+                let at = (sy as usize * w as usize + sx as usize) * self.channels;
+                samples.extend_from_slice(&self.samples[at..at + self.channels]);
+            }
+        }
+        Ok(Self {
+            dimensions,
+            channels: self.channels,
+            samples: owned(samples, charge)?,
+        })
+    }
     fn rgba(&self, pixel: &[u8]) -> [u8; 4] {
         match pixel {
             [g] => [*g, *g, *g, 255],
@@ -1217,7 +1746,7 @@ impl CompactSrgb8 {
         }
     }
 
-    fn sampler<const RGB: bool>(&self) -> impl Fn(usize, usize) -> [f32; 4] + '_ {
+    fn sampler<const RGB: bool>(&self) -> impl Fn(usize, usize) -> [f32; 4] + Sync + '_ {
         let linear = srgb8_linear_table();
         let width = self.dimensions[0] as usize;
         let channels = if RGB { 3 } else { self.channels };
@@ -1265,7 +1794,7 @@ impl CompactSrgb8 {
             return Ok(bytes);
         }
         if self.channels == 3 {
-            pack_reduced_srgb8(
+            pack_reduced_srgb8::<true>(
                 self.dimensions,
                 dimensions,
                 size,
@@ -1273,7 +1802,7 @@ impl CompactSrgb8 {
                 cancel,
             )
         } else {
-            pack_reduced_srgb8(
+            pack_reduced_srgb8::<false>(
                 self.dimensions,
                 dimensions,
                 size,
@@ -1383,25 +1912,207 @@ pub(crate) fn pack_srgb8_fit(
         copy_srgb8(raster, &mut bytes, cancel)?;
         return Ok(bytes);
     }
-    pack_reduced_srgb8(source, dimensions, size, srgb8_sampler(raster), cancel)
+    pack_reduced_srgb8::<false>(source, dimensions, size, srgb8_sampler(raster), cancel)
 }
 
-fn pack_reduced_srgb8(
+fn pack_reduced_srgb8<const OPAQUE: bool>(
     source: [u32; 2],
-    dimensions: [u32; 2],
+    dimensions @ [width, height]: [u32; 2],
     size: usize,
-    sample: impl Fn(usize, usize) -> [f32; 4],
+    sample: impl Fn(usize, usize) -> [f32; 4] + Sync,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, FormatError> {
-    let mut bytes = Vec::with_capacity(size);
-    write_reduced_preview(
-        source,
-        dimensions,
-        sample,
-        |rgb, alpha| bytes.extend_from_slice(&display_srgb8(rgb, alpha)),
-        cancel,
-    )?;
+    let mut bytes = vec![0; size];
+    let wanted = if u64::from(source[0]) * u64::from(source[1]) >= 4_000_000 && height >= 32 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(height as usize)
+    } else {
+        1
+    };
+    let quota = FitHelpers::take(wanted - 1);
+    let stride = width as usize * 4;
+    let rows = (height as usize).div_ceil(quota.0 + 1);
+    let write_band = |start: usize, band: &mut [u8]| {
+        let end = start + band.len() / stride;
+        let mut pixels = band.chunks_exact_mut(4);
+        reduce_rows::<OPAQUE>(
+            source,
+            dimensions,
+            start as u32..end as u32,
+            &sample,
+            |pixel| pixels.next().unwrap().copy_from_slice(&pixel),
+            cancel,
+        )
+    };
+    if rows >= height as usize {
+        write_band(0, &mut bytes)?;
+    } else {
+        std::thread::scope(|scope| {
+            let mut bands = bytes.chunks_mut(rows * stride).enumerate();
+            let (_, first) = bands.next().unwrap();
+            let mut helpers = Vec::with_capacity(quota.0);
+            for (index, band) in bands {
+                let write = &write_band;
+                helpers.push(scope.spawn(move || write(index * rows, band)));
+            }
+            let mut result = write_band(0, first);
+            for helper in helpers {
+                result = result.and(helper.join().expect("Fit worker panicked"));
+            }
+            result
+        })?;
+    }
+    cancel.check()?;
     Ok(bytes)
+}
+
+struct FitHelpers(usize);
+
+static FIT_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl FitHelpers {
+    fn take(wanted: usize) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        if wanted == 0 {
+            return Self(0);
+        }
+        let max = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            - 1;
+        let mut used = FIT_HELPERS.load(Relaxed);
+        loop {
+            let take = wanted.min(max.saturating_sub(used));
+            if take == 0 {
+                return Self(0);
+            }
+            match FIT_HELPERS.compare_exchange_weak(used, used + take, Relaxed, Relaxed) {
+                Ok(_) => return Self(take),
+                Err(current) => used = current,
+            }
+        }
+    }
+}
+
+impl Drop for FitHelpers {
+    fn drop(&mut self) {
+        FIT_HELPERS.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn reduce_rows<const OPAQUE: bool>(
+    [width, height]: [u32; 2],
+    [out_width, out_height]: [u32; 2],
+    rows: std::ops::Range<u32>,
+    sample: &impl Fn(usize, usize) -> [f32; 4],
+    mut write: impl FnMut([u8; 4]),
+    cancel: &CancelToken,
+) -> Result<(), FormatError> {
+    let step = (width / out_width) as usize;
+    let extra = u64::from(width % out_width);
+    let mut until_check = 4096;
+    for row in rows {
+        cancel.check()?;
+        let top = (u64::from(row) * u64::from(height) / u64::from(out_height)) as usize;
+        let bottom = (u64::from(row + 1) * u64::from(height) / u64::from(out_height)) as usize;
+        let mut left = 0;
+        let mut remainder = 0;
+        for _ in 0..out_width {
+            let mut right = left + step;
+            remainder += extra;
+            if remainder >= u64::from(out_width) {
+                remainder -= u64::from(out_width);
+                right += 1;
+            }
+            let count = ((right - left) as u64 * (bottom - top) as u64) as f64;
+            if OPAQUE {
+                let mut total = [0f64; 3];
+                let mut group = [0f32; 3];
+                let mut group_len = 0;
+                visit_fit_box(
+                    left..right,
+                    top..bottom,
+                    &mut until_check,
+                    cancel,
+                    sample,
+                    |pixel| {
+                        for channel in 0..3 {
+                            group[channel] += pixel[channel];
+                        }
+                        group_len += 1;
+                        if group_len == 64 {
+                            for channel in 0..3 {
+                                total[channel] += f64::from(group[channel]);
+                            }
+                            group = [0.0; 3];
+                            group_len = 0;
+                        }
+                    },
+                )?;
+                let average = std::array::from_fn::<_, 3, _>(|channel| {
+                    (total[channel] + f64::from(group[channel])) / count
+                });
+                let lo = display_srgb8(
+                    average.map(|value| ((value - 0.000004) as f32).next_down().max(0.0)),
+                    1.0,
+                );
+                let hi = display_srgb8(
+                    average.map(|value| ((value + 0.000004) as f32).next_up().min(1.0)),
+                    1.0,
+                );
+                if lo == hi {
+                    write(lo);
+                    left = right;
+                    continue;
+                }
+            }
+            let mut sum = [0f64; 4];
+            visit_fit_box(
+                left..right,
+                top..bottom,
+                &mut until_check,
+                cancel,
+                sample,
+                |pixel| {
+                    for channel in 0..3 {
+                        sum[channel] += f64::from(pixel[channel]) * f64::from(pixel[3]);
+                    }
+                    sum[3] += f64::from(pixel[3]);
+                },
+            )?;
+            let rgb = if sum[3] > 0.0 {
+                [sum[0], sum[1], sum[2]].map(|value| (value / sum[3]) as f32)
+            } else {
+                [0.0; 3]
+            };
+            write(display_srgb8(rgb, (sum[3] / count) as f32));
+            left = right;
+        }
+    }
+    Ok(())
+}
+
+fn visit_fit_box(
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+    until_check: &mut usize,
+    cancel: &CancelToken,
+    sample: &impl Fn(usize, usize) -> [f32; 4],
+    mut add: impl FnMut([f32; 4]),
+) -> Result<(), FormatError> {
+    for row in rows {
+        for column in columns.clone() {
+            *until_check -= 1;
+            if *until_check == 0 {
+                cancel.check()?;
+                *until_check = 4096;
+            }
+            add(sample(column, row));
+        }
+    }
+    Ok(())
 }
 
 fn premultiply_srgb8([r, g, b, a]: [u8; 4]) -> [u8; 4] {
@@ -1592,6 +2303,147 @@ fn write_reduced_preview(
 #[cfg(test)]
 mod viewing_tests {
     use super::*;
+
+    #[test]
+    fn progressive_jpeg_requires_full_frame_scratch() {
+        let jpeg = include_bytes!("../tests/data/common-raster/progressive.jpg");
+        let cancel = CancelToken::default();
+        let header = jpeg_header(jpeg, &ResourceLimits::default(), &cancel).unwrap();
+        assert!(header.progressive);
+        let [width, height] = header
+            .dimensions
+            .map(|side| (side as usize).next_multiple_of(32));
+        let full_frame = width * height * 8 + (1 << 20);
+        let with_scratch = |budget| {
+            ResourceLimits::default()
+                .with_resources(limits::Resources::new(8 << 20, budget, 1, 1).unwrap())
+        };
+        for budget in [full_frame - 1, full_frame] {
+            let limits = with_scratch(budget);
+            let result = decode_jpeg_viewing(jpeg, &limits, &cancel, None);
+            if budget == full_frame {
+                assert!(result.is_ok());
+                assert_eq!(limits.resources().scratch.peak(), full_frame);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(FormatError::Core(CoreError::ResourceLimit(_)))
+                ));
+            }
+        }
+        assert!(jpeg_scratch([6000, 4000], true, &with_scratch(32 << 20)).is_err());
+    }
+
+    #[test]
+    fn direct_jpeg_matches_integer_decode_at_every_scale() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        for jpeg in [
+            include_bytes!("../tests/data/common-raster/baseline.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/progressive.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/gray.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/exif-srgb.jpg").as_slice(),
+        ] {
+            let header = jpeg_header(jpeg, &limits, &cancel).unwrap();
+            let long = header.dimensions[0].max(header.dimensions[1]);
+            for scale in [1, 2, 4, 8] {
+                let edge = long.div_ceil(scale);
+                if jpeg_scale(header.dimensions, Some(edge)) != scale {
+                    continue;
+                }
+                let (actual, dimensions) =
+                    decode_jpeg_viewing(jpeg, &limits, &cancel, Some(edge)).unwrap();
+                let ViewingPixels::Srgb8(actual) = actual else {
+                    panic!("JPEG not compact at scale {scale}");
+                };
+                let (reference, expected) =
+                    decode_jpeg_preview(jpeg, &limits, &cancel, edge).unwrap();
+                assert_eq!(dimensions, expected);
+                assert_eq!(actual.dimensions, [reference.width, reference.height]);
+                for (rgb8, rgba16) in actual
+                    .samples
+                    .chunks_exact(3)
+                    .zip(reference.samples.chunks_exact(4))
+                {
+                    assert_eq!(
+                        rgb8.iter()
+                            .map(|value| u16::from(*value) * 257)
+                            .collect::<Vec<_>>(),
+                        rgba16[..3]
+                    );
+                    assert_eq!(rgba16[3], u16::MAX);
+                }
+            }
+        }
+        for jpeg in [
+            include_bytes!("../tests/data/common-raster/tagged.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/exif-uncalibrated.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/pattern-oriented.jpg").as_slice(),
+        ] {
+            assert!(matches!(
+                decode_jpeg_viewing(jpeg, &limits, &cancel, None).unwrap().0,
+                ViewingPixels::Integer(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn large_fit_matches_scalar_at_zero_byte_delta() {
+        let cancel = CancelToken::default();
+        let source = [2399, 1769];
+        let dimensions = [61, 44];
+        let size = (dimensions[0] * dimensions[1] * 4) as usize;
+        let lut = srgb8_linear_table();
+        for opaque in [false, true] {
+            let sample = |x: usize, y: usize| {
+                let code = x.wrapping_mul(1019) ^ y.wrapping_mul(11939);
+                [
+                    lut[code & 255],
+                    lut[(code >> 4) & 255],
+                    lut[(code >> 11) & 255],
+                    if opaque {
+                        1.0
+                    } else {
+                        (code % 11) as f32 / 10.0
+                    },
+                ]
+            };
+            let mut expected = Vec::with_capacity(size);
+            write_reduced_preview(
+                source,
+                dimensions,
+                sample,
+                |rgb, alpha| {
+                    expected.extend(display_srgb8(rgb, alpha));
+                },
+                &cancel,
+            )
+            .unwrap();
+            let actual = if opaque {
+                pack_reduced_srgb8::<true>(source, dimensions, size, sample, &cancel)
+            } else {
+                pack_reduced_srgb8::<false>(source, dimensions, size, sample, &cancel)
+            };
+            assert_eq!(actual.unwrap(), expected);
+        }
+        let calls = std::cell::Cell::new(0);
+        let result = reduce_rows::<true>(
+            source,
+            [1, 1],
+            0..1,
+            &|_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 7 {
+                    cancel.cancel();
+                }
+                [0.5; 4]
+            },
+            |_| panic!("cancelled box was published"),
+            &cancel,
+        );
+        assert!(result.is_err());
+        assert!(calls.get() < 4096);
+    }
 
     #[test]
     fn compact_png_preserves_fit_and_detail() {

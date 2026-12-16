@@ -84,7 +84,7 @@ fn size_client(
 fn dock_fills_width(
     client: &gtk::Widget,
     canvas: &Canvas,
-    inspector: &gtk::ScrolledWindow,
+    inspector: &gtk::Widget,
     rail: &gtk::Widget,
     expected_inspector: i32,
 ) -> bool {
@@ -99,9 +99,8 @@ fn dock_fills_width(
         && inspector.is_mapped()
         && rail.is_mapped()
         && (inspector.width() - expected_inspector).abs() <= 2
-        && canvas.width() >= 640
         && canvas.width() > client.width() / 2
-        && (tools.width() - 128.).abs() <= 2.
+        && (tools.width() - 56.).abs() <= 2.
         && tools.x().abs() <= 2.
         && (photo.x() - tools.x() - tools.width()).abs() <= 2.
         && (panel.x() - photo.x() - photo.width() - 6.).abs() <= 2.
@@ -149,9 +148,12 @@ fn check_secondary_strip(
     previous: &gtk::Widget,
     last: &gtk::Widget,
 ) -> bool {
-    let scroll = bar.first_child().unwrap().next_sibling().unwrap();
-    let scroll = scroll.downcast::<gtk::ScrolledWindow>().unwrap();
+    let scroll = first
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
     let viewport = scroll.child().unwrap();
+    let settings = scroll.parent().unwrap();
     let adjustment = scroll.hadjustment();
     let arrow = |direction| {
         named(bar, &format!("{}-scroll-{direction}", bar.widget_name()))
@@ -159,16 +161,22 @@ fn check_secondary_strip(
             .unwrap()
     };
     let (back, forward) = (arrow("back"), arrow("forward"));
+    let pinned =
+        (bar.widget_name() == "comparison-topbar").then(|| named(bar, "comparison-return"));
     let client = window.content().unwrap();
     let observed = || {
         format!(
-            "client={} bar={} viewport={} value={} upper={} page={} focus={:?}",
+            "client={} bar={} pinned={:?} settings_content={} settings_bounds={:?} viewport={} value={} upper={} page={} chevrons={:?} focus={:?}",
             client.width(),
             bar.width(),
+            pinned.as_ref().and_then(|button| bounds(button, bar)).map(|rect| rect.width()),
+            settings.width(),
+            bounds(&settings, bar).map(|rect| rect.width()),
             viewport.width(),
             adjustment.value(),
             adjustment.upper(),
             adjustment.page_size(),
+            (back.is_mapped(), forward.is_mapped()),
             gtk::prelude::GtkWindowExt::focus(window).map(|widget| widget.widget_name())
         )
     };
@@ -201,6 +209,32 @@ fn check_secondary_strip(
     for width in [900, 1024, 1280, 900] {
         let had_focus = last.has_focus();
         size_client(window, &client, width, 800, observed);
+        until(
+            "chevrons and viewport finish reallocating after resize",
+            || {
+                let visible = back.is_visible();
+                if forward.is_visible() != visible
+                    || back.is_mapped() != visible
+                    || forward.is_mapped() != visible
+                {
+                    return false;
+                }
+                let mut allocated_width = viewport.width() as f32;
+                if visible {
+                    let (Some(back), Some(forward)) =
+                        (bounds(&back, &settings), bounds(&forward, &settings))
+                    else {
+                        return false;
+                    };
+                    allocated_width += back.width() + forward.width();
+                }
+                let settings_content_width = settings.width() as f32;
+                (allocated_width - settings_content_width).abs() <= 1.
+                    && (adjustment.page_size() - f64::from(viewport.width())).abs() <= 1.
+            },
+            observed,
+        );
+        assert!((38. ..=42.).contains(&bar.compute_bounds(&client).unwrap().height()));
         if had_focus {
             until(
                 "end focus preserved and fully exposed after resize",
@@ -218,6 +252,18 @@ fn check_secondary_strip(
             || fits_horizontally(first, &viewport),
             observed,
         );
+        let pinned_bounds = pinned.as_ref().map(|button| {
+            assert_eq!(button.parent().as_ref(), Some(bar));
+            assert!(fits_horizontally(button, bar));
+            let button = bounds(button, bar).unwrap();
+            let settings = bounds(&viewport, bar).unwrap();
+            if forward_sign > 0. {
+                assert!(button.x() + button.width() <= settings.x());
+            } else {
+                assert!(settings.x() + settings.width() <= button.x());
+            }
+            button
+        });
         if !fits_horizontally(last, &viewport) {
             exercised_overflow = true;
             assert!(
@@ -245,9 +291,18 @@ fn check_secondary_strip(
             }
         } else {
             assert!(!back.is_mapped() && !forward.is_mapped(), "{}", observed());
+            let end = bounds(last, &viewport).unwrap();
+            if forward_sign > 0. {
+                assert!((end.x() + end.width() - viewport.width() as f32).abs() <= 1.);
+            } else {
+                assert!(end.x().abs() <= 1.);
+            }
         }
         assert!(previous.grab_focus(), "{}", observed());
         traverse(to_last, last);
+        if let (Some(pinned), Some(before)) = (&pinned, pinned_bounds) {
+            assert_eq!(bounds(pinned, bar), Some(before));
+        }
         traverse(to_previous, previous);
         traverse(to_last, last);
     }
@@ -268,37 +323,6 @@ fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
                         || w.is::<gtk::SpinButton>())
             })
             .all(|w| fits_horizontally(w, scroll.upcast_ref()))
-}
-
-fn instrument_option(host: &gtk::Widget, label: &str) {
-    let command = descendants(host)
-        .into_iter()
-        .find(|widget| widget.widget_name() == "instrument-expand")
-        .unwrap()
-        .downcast::<gtk::Button>()
-        .unwrap();
-    assert_eq!(command.tooltip_text().as_deref(), Some(label));
-    command.emit_clicked();
-}
-
-fn ramp_properties_visible(host: &gtk::Widget) -> bool {
-    let Some(grid) = descendants(host)
-        .into_iter()
-        .find(|widget| widget.widget_name() == "image-properties" && widget.is_mapped())
-        .and_downcast::<gtk::Grid>()
-    else {
-        return false;
-    };
-    let fact = |column, row| {
-        grid.child_at(column, row)
-            .and_downcast::<gtk::Label>()
-            .unwrap()
-            .text()
-    };
-    fact(0, 0) == "File"
-        && Path::new(fact(1, 0).as_str()).file_name() == Some("ramp16.tiff".as_ref())
-        && fact(0, 1) == "Dimensions"
-        && fact(1, 1) == "32 × 16 px"
 }
 
 fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk::Revealer) {
@@ -324,10 +348,7 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
         "image-redo",
         "image-histogram",
         "image-properties-toggle",
-        "image-curves",
         "image-guides",
-        "image-pin-zoom",
-        "image-reset-layout",
         "image-inspector-toggle",
     ] {
         assert_eq!(
@@ -354,6 +375,9 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
         "comparison-zoom-menu",
         "comparison-zoom-range",
         "instruments-menu",
+        "image-curves",
+        "curve-instrument",
+        "instrument-dock",
         "viewer-zoom-menu",
         "viewer-zoom-range",
     ] {
@@ -390,7 +414,7 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
         .iter()
         .filter(|widget| matches!(
             widget.widget_name().as_str(),
-            "image-curves" | "image-inspector-toggle"
+            "image-guides" | "image-inspector-toggle"
         ))
         .all(|widget| !widget.is_mapped()));
     (window, canvas, hud)
@@ -403,6 +427,48 @@ fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
     }
     let (window, _, _) = viewer_window(app);
     let root = window.upcast_ref();
+    let bar = named(root, "image-action-bar");
+    let first = named(root, "image-undo");
+    let histogram = named(root, "image-histogram");
+    let exif = named(root, "image-properties-toggle");
+    let before_after = named(root, "comparison-toggle");
+    let client = window.content().unwrap();
+    size_client(&window, &client, 900, 800, || {
+        format!("Viewer client={}x{}", client.width(), client.height())
+    });
+    assert!(!before_after.is_mapped());
+    assert!(histogram.is::<gtk::CheckButton>());
+    let undo = bounds(&first, &bar).unwrap();
+    let settings = bounds(&histogram, &bar).unwrap();
+    let filmstrip = named(root, "image-filmstrip-toggle");
+    until(
+        "compact Filmstrip settles at 32 px",
+        || {
+            filmstrip.has_css_class("compact-toggle")
+                && bounds(&filmstrip, &bar).is_some_and(|bounds| (bounds.width() - 32.).abs() <= 1.)
+        },
+        || {
+            format!(
+                "Filmstrip width={}, classes={:?}",
+                filmstrip.width(),
+                filmstrip.css_classes()
+            )
+        },
+    );
+    let trailing = bounds(&filmstrip, &bar).unwrap();
+    let exif_bounds = bounds(&exif, &bar).unwrap();
+    assert!((trailing.width() - 32.).abs() <= 1.);
+    if bar.direction() == gtk::TextDirection::Rtl {
+        assert!(bar.width() as f32 - undo.x() - undo.width() <= 9.);
+        assert!(undo.x() - settings.x() - settings.width() > 32.);
+        assert!(trailing.x().abs() <= 9.);
+        assert!(trailing.x() + trailing.width() <= exif_bounds.x() + 1.);
+    } else {
+        assert!(undo.x().abs() <= 9.);
+        assert!(settings.x() - undo.x() - undo.width() > 32.);
+        assert!(bar.width() as f32 - trailing.x() - trailing.width() <= 9.);
+        assert!(exif_bounds.x() + exif_bounds.width() <= trailing.x() + 1.);
+    }
     activate(&window, "edit-image");
     let inspector = named(root, "image-inspector-toggle");
     until(
@@ -410,15 +476,16 @@ fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
         || inspector.is_mapped(),
         || "inspector action not mapped".into(),
     );
-    let bar = named(root, "image-action-bar");
-    let first = named(root, "image-undo");
-    let reset = named(root, "image-reset-layout");
-    check_secondary_strip(&window, &bar, &first, &reset, &inspector);
-    reset.clone().downcast::<gtk::Button>().unwrap().set_label(
-        "Restore the original arrangement of all workspace controls, secondary actions and inspector panels",
-    );
     assert!(
-        check_secondary_strip(&window, &bar, &first, &reset, &inspector),
+        before_after.is_mapped(),
+        "Before / after stays out of the closed options popover"
+    );
+    check_secondary_strip(&window, &bar, &first, &exif, &inspector);
+    exif.clone().downcast::<gtk::CheckButton>().unwrap().set_label(Some(
+        "Show all embedded source metadata and photograph facts, including format, dimensions and camera settings",
+    ));
+    assert!(
+        check_secondary_strip(&window, &bar, &first, &exif, &inspector),
         "long Edit label must exercise overflow"
     );
 
@@ -466,8 +533,9 @@ fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
         || "opacity direction unavailable".into(),
     );
     let bar = named(root, "comparison-topbar");
-    let first = named(root, "comparison-return");
-    let previous = named(root, "comparison-histogram");
+    let first = named(root, "comparison-linked");
+    assert!(first.is::<gtk::CheckButton>());
+    let previous = named(root, "comparison-exif");
     let smoothing = named(root, "comparison-smoothing")
         .downcast::<gtk::CheckButton>()
         .unwrap();
@@ -647,12 +715,24 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .and_downcast::<adw::OverlaySplitView>()
         .unwrap();
     let pane = split.content().and_downcast::<gtk::Paned>().unwrap();
-    // The editor owns one scroll object, reparented between the pane's end
-    // child and the split's sidebar. All three inspector pages share styling.
-    let inspector_scroll = pane
-        .end_child()
-        .and_downcast::<gtk::ScrolledWindow>()
+    let inspector_pane = named(window.upcast_ref(), "inspector-pane");
+    let inspector_scroll = named(&inspector_pane, "inspector-scroll")
+        .downcast::<gtk::ScrolledWindow>()
         .unwrap();
+    let history_scroll = named(&inspector_pane, "history-scroll")
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let footer = named(&inspector_pane, "history-footer");
+    let switcher = named(&inspector_pane, "inspector-tabs")
+        .downcast::<gtk::StackSwitcher>()
+        .unwrap();
+    for scroll in [&inspector_scroll, &history_scroll] {
+        assert_eq!(scroll.hscrollbar_policy(), gtk::PolicyType::Never);
+        assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::Automatic);
+        assert!(!scroll.propagates_natural_width());
+        assert!(!switcher.is_ancestor(scroll));
+    }
+    assert!(!footer.is_ancestor(&history_scroll));
     let rail = widgets
         .iter()
         .find(|w| w.has_css_class("tool-rail"))
@@ -688,12 +768,12 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             canvas.texture().is_some(),
             canvas.has_focus(),
             geometry(rail),
-            geometry(inspector_scroll.upcast_ref()),
-            inspector_scroll
+            geometry(&inspector_pane),
+            inspector_pane
                 .parent()
                 .map(|p| (p.type_().name(), p.widget_name())),
-            pane.end_child().as_ref() == Some(inspector_scroll.upcast_ref()),
-            split.sidebar().as_ref() == Some(inspector_scroll.upcast_ref()),
+            pane.end_child().as_ref() == Some(&inspector_pane),
+            split.sidebar().as_ref() == Some(&inspector_pane),
             geometry(pane.upcast_ref()),
             pane.position(),
             geometry(split.upcast_ref()),
@@ -702,8 +782,15 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         )
     };
     window.present();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff");
-    let file = gio::File::for_path(path);
+    let folder = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("ramp16.tiff");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/ramp16.tiff"),
+        &path,
+    )
+    .unwrap();
+    let file = gio::File::for_path(&path);
     gtk::prelude::WidgetExt::activate_action(
         &window,
         "win.open-file",
@@ -796,6 +883,16 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             Some("win.zoom-in" | "win.zoom-out")
         ))));
     check_viewer_zoom_enter_and_idle_hud(&window, &canvas, &hud);
+    let filmstrip_toggle = named(&client, "image-filmstrip-toggle")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert!(filmstrip_toggle.is_active());
+    assert!(!filmstrip_toggle.is_sensitive());
+    assert_eq!(
+        filmstrip_toggle.tooltip_text().as_deref(),
+        Some("Needs two photos in this folder")
+    );
+    assert!(!named(&client, "browser-filmstrip").is_mapped());
     let undo = window.lookup_action("undo").unwrap().is_enabled();
     let tab_count = descendants(&client)
         .iter()
@@ -823,34 +920,23 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     assert_eq!(window.lookup_action("undo").unwrap().is_enabled(), undo);
     activate(&window, "histogram");
     activate(&window, "properties");
-    let properties = descendants(&client)
-        .into_iter()
-        .find(|w| w.widget_name() == "properties-instrument")
-        .unwrap();
-    until("real properties host", || properties.is_mapped(), observed);
-    assert!(ramp_properties_visible(&properties));
-    // Explicit collapse survives hide/reopen and opening another instrument.
-    // Hidden shells must retain the user's choice; reopening can still expose
-    // the actual facts through Expand, rather than a title-only substitute.
-    instrument_option(&properties, "Collapse");
-    activate(&window, "properties");
-    activate(&window, "focus-next");
-    until("HUD revealed for zoom focus", || zoom.is_mapped(), observed);
-    assert!(zoom.grab_focus());
-    activate(&window, "properties");
-    assert!(!descendants(&properties)
-        .iter()
-        .any(|w| w.widget_name() == "image-properties"));
-    instrument_option(&properties, "Expand");
+    let overlay = named(&client, "image-info-overlay");
+    let histogram = named(&overlay, "info-histogram-card");
+    let exif = named(&overlay, "info-exif-card");
     until(
-        "expanded properties expose real source facts",
-        || ramp_properties_visible(&properties),
+        "shared overlay shows both readouts",
+        || {
+            named(&histogram, "info-histogram-plot").is_mapped()
+                && named(&exif, "info-exif-grid").is_mapped()
+        },
         observed,
     );
-    activate(&window, "properties");
-    assert!(gtk::prelude::GtkWindowExt::focus(&window)
-        .is_some_and(|w| w == zoom || w.is_ancestor(&zoom)));
-    activate(&window, "properties");
+    let histogram_bounds = bounds(&histogram, &client).unwrap();
+    let exif_bounds = bounds(&exif, &client).unwrap();
+    assert!(histogram_bounds.y() + histogram_bounds.height() <= exif_bounds.y());
+    assert!(descendants(&overlay).iter().all(|widget| {
+        !widget.can_target() && !widget.is_focusable() && !widget.is::<gtk::ScrolledWindow>()
+    }));
     let canvas_bounds = bounds(&canvas, &client).unwrap();
     activate(&window, "focus-next");
     until(
@@ -858,14 +944,19 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         || hud.is_mapped() && bounds(&canvas, &client) == Some(canvas_bounds),
         observed,
     );
-    activate(&window, "properties");
-    activate(&window, "histogram");
     activate(&window, "edit-image");
     until(
-        "Edit Image shows Move with the inspector closed",
-        || rail.is_mapped() && !inspector_scroll.is_mapped(),
+        "Edit Image opens Photo Edit and the inspector",
+        || {
+            rail.is_mapped()
+                && inspector_scroll.is_mapped()
+                && named(inspector_scroll.upcast_ref(), "photo-value-0-0").is_mapped()
+        },
         observed,
     );
+    assert!(histogram.is_mapped() && exif.is_mapped());
+    activate(&window, "properties");
+    activate(&window, "histogram");
     activate(&window, "photography");
     until(
         "Photo Edit reveals the inspector",
@@ -889,8 +980,13 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     } else {
         (1920, 1080)
     };
-    for (width, height, panel_width) in [(1280, 800, 304), (wide - 1, tall, 328), (wide, tall, 328)]
-    {
+    for (width, height, panel_width) in [
+        (900, 800, 312),
+        (1200, 800, 320),
+        (1280, 800, 320),
+        (1440, 800, 336),
+        (wide, tall, 344),
+    ] {
         size_client(&window, &client, width, height, observed);
         until(
             &format!("wide client {width}x{height}, inspector {panel_width}"),
@@ -899,15 +995,11 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                     && client.height() == height
                     && !split.is_collapsed()
                     && !split.shows_sidebar()
-                    && dock_fills_width(&client, &canvas, &inspector_scroll, rail, panel_width)
+                    && dock_fills_width(&client, &canvas, &inspector_pane, rail, panel_width)
             },
             observed,
         );
         println!("{width}x{height}: {}", observed());
-        let switcher = descendants(inspector_scroll.upcast_ref())
-            .into_iter()
-            .find_map(|w| w.downcast::<gtk::StackSwitcher>().ok())
-            .unwrap();
         assert!(
             (34..=38).contains(&switcher.height()),
             "36px inspector tabs"
@@ -917,13 +1009,15 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             .filter(|widget| widget.is::<gtk::Button>() && widget.is_mapped())
         {
             assert!(fits_horizontally(&tool, rail));
-            assert!((36.0..=38.0).contains(&bounds(&tool, rail).unwrap().height()));
+            assert!((39.0..=41.0).contains(&bounds(&tool, rail).unwrap().height()));
         }
         let pages = switcher.stack().unwrap();
-        let selected_action = pages
-            .child_by_name("selected-action")
+        let selected_action = inspector_scroll
+            .child()
+            .and_downcast::<gtk::Viewport>()
             .unwrap()
-            .downcast::<gtk::Stack>()
+            .child()
+            .and_downcast::<gtk::Stack>()
             .unwrap();
         for page in ["tool", "photo", "layers"] {
             if page == "layers" {
@@ -932,28 +1026,23 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 pages.set_visible_child_name("selected-action");
                 selected_action.set_visible_child_name(page);
             }
+            let scroll = if page == "layers" {
+                &history_scroll
+            } else {
+                &inspector_scroll
+            };
             until(
                 &format!("{page} inner controls fit {panel_width}px inspector at {width}"),
-                || inspector_content_fits(&inspector_scroll),
-                || {
-                    let adjustment = inspector_scroll.hadjustment();
-                    format!(
-                        "{}; horizontal value={} upper={} page={}; controls={:?}",
-                        observed(),
-                        adjustment.value(),
-                        adjustment.upper(),
-                        adjustment.page_size(),
-                        descendants(inspector_scroll.upcast_ref())
-                            .iter()
-                            .filter(|w| w.is_mapped()
-                                && (w.is::<gtk::Button>()
-                                    || w.is::<gtk::DropDown>()
-                                    || w.is::<gtk::SpinButton>()))
-                            .map(|w| (w.widget_name(), bounds(w, inspector_scroll.upcast_ref())))
-                            .collect::<Vec<_>>()
-                    )
-                },
+                || scroll.is_mapped() && inspector_content_fits(scroll),
+                observed,
             );
+            if page == "layers" {
+                let bar = bounds(&footer, &inspector_pane).unwrap();
+                let view = bounds(&history_scroll, &inspector_pane).unwrap();
+                assert!(bar.height() >= 48.);
+                assert!((bar.y() - view.y() - view.height()).abs() <= 1.);
+                assert!((bar.y() + bar.height() - inspector_pane.height() as f32).abs() <= 1.);
+            }
             let tabs = descendants(switcher.upcast_ref())
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::ToggleButton>().ok())
@@ -979,14 +1068,14 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             );
             assert!(tabs
                 .iter()
-                .all(|tab| fits_horizontally(tab, inspector_scroll.upcast_ref())));
+                .all(|tab| fits_horizontally(tab, &inspector_pane)));
             if page == "photo" {
                 let controls = descendants(inspector_scroll.upcast_ref());
                 assert!(!controls.iter().any(|w| w.widget_name() == "adjustment-add"));
                 for section in controls
                     .iter()
                     .filter_map(|w| w.downcast_ref::<gtk::Expander>())
-                    .filter(|w| w.widget_name().starts_with("photo-section-"))
+                    .filter(|w| w.widget_name().starts_with("photo-"))
                 {
                     section.set_expanded(true);
                 }
@@ -1064,19 +1153,24 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 || {
                     descendants(&options)
                         .iter()
-                        .filter_map(|w| w.downcast_ref::<gtk::Button>())
-                        .filter(|b| b.is_mapped() && b.action_name().is_some())
-                        .all(|b| fits_horizontally(b, &client))
+                        .filter(|widget| {
+                            widget.is_mapped()
+                                && widget
+                                    .dynamic_cast_ref::<gtk::Actionable>()
+                                    .is_some_and(|actionable| actionable.action_name().is_some())
+                        })
+                        .all(|widget| fits_horizontally(widget, &client))
                         && options.width() <= client.width()
                 },
                 observed,
             );
-            let inspector_button = descendants(&options)
+            let inspector_check = descendants(&options)
                 .into_iter()
-                .filter_map(|w| w.downcast::<gtk::Button>().ok())
-                .find(|b| b.action_name().as_deref() == Some("win.inspector"))
+                .filter_map(|widget| widget.downcast::<gtk::CheckButton>().ok())
+                .find(|check| check.action_name().as_deref() == Some("win.inspector"))
                 .unwrap();
-            assert!(fits_horizontally(&inspector_button, &client));
+            assert_eq!(inspector_check.widget_name(), "image-inspector-toggle");
+            assert!(fits_horizontally(&inspector_check, &client));
             let toggle = descendants(&options)
                 .into_iter()
                 .find(|w| w.widget_name() == "comparison-toggle")
@@ -1089,10 +1183,12 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             assert!(grip.is_mapped() && fits_horizontally(&grip, &client));
             activate(&window, "wipe");
         }
-        if width == 1280 || width == wide {
+        {
             // The viewport and its actual controls must both fit the dock.
             for id in [
                 "crop",
+                "rotate",
+                "resize",
                 "transform",
                 "marquee",
                 "freehand",
@@ -1105,7 +1201,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 until(
                     &format!("{id} retains {panel_width}px inspector at {width}"),
                     || {
-                        dock_fills_width(&client, &canvas, &inspector_scroll, rail, panel_width)
+                        dock_fills_width(&client, &canvas, &inspector_pane, rail, panel_width)
                             && inspector_content_fits(&inspector_scroll)
                     },
                     observed,
@@ -1114,150 +1210,93 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         }
     }
 
-    // The native handle changes actual allocations, and hiding/showing keeps it.
-    pane.set_position(pane.position() - 40);
+    pane.set_position(pane.position() + 100);
     until(
-        "resized dock, inspector 368",
-        || dock_fills_width(&client, &canvas, &inspector_scroll, rail, 368),
+        "splitter clamps at a 312px dock",
+        || dock_fills_width(&client, &canvas, &inspector_pane, rail, 312),
         observed,
     );
-    activate(&window, "inspector");
+    pane.set_position(pane.position() - 100);
     until(
-        "hidden dock fills photo width",
-        || !inspector_scroll.is_mapped() && photo_fills_width(&client, &canvas, rail),
+        "splitter clamps at a 344px dock",
+        || dock_fills_width(&client, &canvas, &inspector_pane, rail, 344),
         observed,
     );
-    activate(&window, "inspector");
+    activate(&window, "crop");
+    let crop_width = named(&inspector_pane, "geometry-width")
+        .downcast::<gtk::SpinButton>()
+        .unwrap();
+    let original_crop_width = crop_width.value();
+    assert!(crop_width.grab_focus());
+    crop_width.set_text(&(original_crop_width - 1.).to_string());
+    assert_eq!(crop_width.value(), original_crop_width - 1.);
+    size_client(&window, &client, 899, 800, observed);
     until(
-        "restored resized dock, inspector 368",
-        || dock_fills_width(&client, &canvas, &inspector_scroll, rail, 368),
-        observed,
-    );
-    for width in [1199, 1024] {
-        size_client(&window, &client, width, 800, observed);
-        until(
-            &format!("narrow client {width}, photo fills width"),
-            || {
-                client.width() == width
-                    && client.height() == 800
-                    && split.is_collapsed()
-                    && !split.shows_sidebar()
-                    && photo_fills_width(&client, &canvas, rail)
-            },
-            observed,
-        );
-        activate(&window, "inspector");
-        until(
-            "inspector overlays photo, inspector 304",
-            || {
-                split.shows_sidebar()
-                    && split.sidebar().as_ref() == Some(inspector_scroll.upcast_ref())
-                    && pane.end_child().is_none()
-                    && inspector_scroll.is_mapped()
-                    && (inspector_scroll.width() - 304).abs() <= 2
-                    && photo_fills_width(&client, &canvas, rail)
-            },
-            observed,
-        );
-        assert!(
-            inspector_scroll.child_focus(gtk::DirectionType::TabForward),
-            "overlay accepts focus: {}",
-            observed()
-        );
-        let controllers = window.observe_controllers();
-        let handled = (0..controllers.n_items())
-            .filter_map(|i| {
-                controllers
-                    .item(i)?
-                    .downcast::<gtk::EventControllerKey>()
-                    .ok()
-            })
-            .any(|keys| {
-                keys.emit_by_name::<bool>(
-                    "key-pressed",
-                    &[&gdk::Key::Escape, &0_u32, &gdk::ModifierType::empty()],
-                )
-            });
-        assert!(handled, "Escape must dismiss the overlay: {}", observed());
-        until(
-            "Escape returns canvas focus",
-            || !split.shows_sidebar() && canvas.has_focus(),
-            observed,
-        );
-        activate(&window, "inspector");
-        until("reopened overlay", || split.shows_sidebar(), observed);
-        activate(&window, "inspector");
-        until("action closes overlay", || !split.shows_sidebar(), observed);
-    }
-    // Returning wide used to expose an empty second sidebar beside the dock.
-    for width in [1200, 1280] {
-        size_client(&window, &client, width, 800, observed);
-        if width == 1200 {
-            until(
-                "closed inspector stays closed when returning to wide mode",
-                || !split.is_collapsed() && !inspector_scroll.is_mapped(),
-                observed,
-            );
-            activate(&window, "photography");
-        }
-        until(
-            &format!("wide client {width} after overlay, inspector 304"),
-            || {
-                client.width() == width
-                    && client.height() == 800
-                    && !split.is_collapsed()
-                    && !split.shows_sidebar()
-                    && dock_fills_width(&client, &canvas, &inspector_scroll, rail, 304)
-            },
-            observed,
-        );
-    }
-    activate(&window, "panels");
-    until(
-        "all panels hidden",
+        "899px closes the drawer and reclaims stage width",
         || {
-            !rail.is_mapped()
-                && !inspector_scroll.is_mapped()
+            split.is_collapsed()
+                && !split.shows_sidebar()
+                && split.sidebar().as_ref() == Some(&inspector_pane)
+                && pane.end_child().is_none()
                 && photo_fills_width(&client, &canvas, rail)
         },
         observed,
     );
-    activate(&window, "panels");
+    assert_eq!(crop_width.value(), original_crop_width);
+    assert_eq!(window.lookup_action("undo").unwrap().is_enabled(), undo);
+    activate(&window, "photography");
+    size_client(&window, &client, 900, 800, observed);
     until(
-        "all panels restored, inspector 304",
-        || dock_fills_width(&client, &canvas, &inspector_scroll, rail, 304),
+        "900px restores the visible dock and manual width",
+        || !split.is_collapsed() && dock_fills_width(&client, &canvas, &inspector_pane, rail, 344),
         observed,
     );
-    // Even a wide window must overlay if a resized dock would crowd the photo.
-    pane.set_position(600);
+    size_client(&window, &client, 899, 800, observed);
     until(
-        "dock leaves less than 640px for photo",
-        || split.is_collapsed() && photo_fills_width(&client, &canvas, rail),
+        "the drawer is closed on crossing down again",
+        || split.is_collapsed() && !split.shows_sidebar(),
         observed,
     );
+    canvas.grab_focus();
     activate(&window, "inspector");
     until(
-        "crowded dock opens as overlay, inspector 304",
+        "inspector overlays the stage at 320px",
         || {
             split.shows_sidebar()
-                && split.sidebar().as_ref() == Some(inspector_scroll.upcast_ref())
-                && pane.end_child().is_none()
-                && inspector_scroll.is_mapped()
-                && (inspector_scroll.width() - 304).abs() <= 2
+                && (inspector_pane.width() - 320).abs() <= 2
                 && photo_fills_width(&client, &canvas, rail)
         },
         observed,
     );
-    size_client(&window, &client, 1290, 800, observed);
+    let controllers = window.observe_controllers();
+    let handled = (0..controllers.n_items())
+        .filter_map(|i| {
+            controllers
+                .item(i)
+                .and_downcast::<gtk::EventControllerKey>()
+        })
+        .any(|keys| {
+            keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::Escape, &0_u32, &gdk::ModifierType::empty()],
+            )
+        });
+    assert!(handled);
     until(
-        "resizing restores wide dock, inspector 304",
-        || {
-            client.width() == 1290
-                && client.height() == 800
-                && !split.is_collapsed()
-                && !split.shows_sidebar()
-                && dock_fills_width(&client, &canvas, &inspector_scroll, rail, 304)
-        },
+        "Escape restores canvas focus",
+        || !split.shows_sidebar() && canvas.has_focus(),
+        observed,
+    );
+    size_client(&window, &client, 1280, 800, observed);
+    until(
+        "the explicitly closed drawer keeps the dock closed",
+        || !split.is_collapsed() && !inspector_pane.is_mapped(),
+        observed,
+    );
+    activate(&window, "inspector");
+    until(
+        "the retained manual width can be reopened",
+        || dock_fills_width(&client, &canvas, &inspector_pane, rail, 344),
         observed,
     );
     assert_eq!(
@@ -1276,7 +1315,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     );
     assert_eq!(
         pane.end_child().as_ref(),
-        Some(inspector_scroll.upcast_ref()),
+        Some(&inspector_pane),
         "inspector returns to the editor dock: {}",
         observed()
     );
@@ -1308,6 +1347,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .model()
         .unwrap();
     model.unselect_all();
+    assert!(!preview.is_focusable());
     for (width, height, left) in [
         (1280, 800, 280),
         (wide, tall, 320),
@@ -1342,24 +1382,25 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         || model.n_items() > 0,
         observed,
     );
-    let valid = (0..model.n_items())
-        .find(|position| {
-            model.select_item(*position, true);
-            window.lookup_action("open-selected").unwrap().is_enabled()
-        })
-        .expect("eligible photograph in Browser model");
-    model.select_item(valid, true);
+    let open_selected = window.lookup_action("open-selected").unwrap();
+    assert!(
+        (0..model.n_items()).any(|position| {
+            model.select_item(position, true);
+            open_selected.is_enabled() && preview.is_focusable()
+        }),
+        "eligible photograph in Browser model"
+    );
     until(
         "Selection dock maps for an image",
-        || selection_bar.is_mapped() && selection_bar.height() >= 36,
+        || selection_bar.is_mapped() && selection_bar.height() >= 36 && preview.is_focusable(),
         observed,
     );
-    model.unselect_all();
     let sidebar_toggle = descendants(window.upcast_ref())
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
         .find(|button| button.action_name().as_deref() == Some("win.browser-nav"))
         .expect("Browser sidebar toggle");
+    assert!(preview.is_focusable());
     assert!(preview.grab_focus());
     activate(&window, "browser-nav");
     until(
@@ -1372,6 +1413,8 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         },
         observed,
     );
+    model.unselect_all();
+    assert!(!preview.is_focusable());
     size_client(&window, &client, 1280, 800, observed);
     assert!(
         !tree_preview.is_mapped(),
@@ -1395,8 +1438,11 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     assert!(status.text().ends_with("Unedited"), "{}", status.text());
     let opening_state = status.tooltip_text().unwrap();
     activate(&window, "edit-image");
-    until("Move exposes the tool rail", || rail.is_mapped(), observed);
-    activate(&window, "photography");
+    until(
+        "Photo Edit exposes the tool rail",
+        || rail.is_mapped(),
+        observed,
+    );
     let exposure_candidates = || {
         descendants(window.upcast_ref())
             .into_iter()
@@ -1450,19 +1496,69 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             .map(|p| (p.type_().name(), p.widget_name()))
     );
     exposure.grab_focus();
-    exposure.set_text("1.25");
-    exposure.emit_by_name::<()>("activate", &[]);
+    // Exercise GTK normalizing valid input during focus loss.
+    exposure.set_text("01.25");
+    assert_eq!(exposure.text(), "01.25");
+    assert!(canvas.grab_focus());
+    assert!(canvas.has_focus());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
     until(
-        "committed Photo edit is dirty",
+        "Photo text commits on ordinary focus transfer",
         || {
-            exposure.value() == 1.25
-                && !exposure.has_css_class("error")
-                && window.lookup_action("undo").unwrap().is_enabled()
+            exposure_candidates().into_iter().any(|spin| {
+                spin.is_mapped()
+                    && spin.is_ancestor(&inspector_scroll)
+                    && spin.value() == 1.25
+                    && spin.text() == "1.25"
+                    && !spin.has_css_class("error")
+            }) && window.lookup_action("undo").unwrap().is_enabled()
                 && status.text().ends_with("Unsaved")
                 && status.tooltip_text().as_ref() != Some(&opening_state)
         },
         || format!("{}; status={}", observed(), status.text()),
     );
+    activate(&window, "undo");
+    size_client(&window, &client, 900, 800, observed);
+    pane.set_position(pane.position() + 100);
+    let inspector_stack = switcher.stack().unwrap();
+    inspector_stack.set_visible_child_name("layers");
+    let larger_text = gtk::CssProvider::new();
+    larger_text.load_from_string(".history-list label { font-size: 26px; }");
+    let display = gtk::prelude::WidgetExt::display(&window);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &larger_text,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
+    until(
+        "future History metadata wraps under its title at larger text size",
+        || {
+            let Some(history_row) = descendants(&inspector_pane)
+                .into_iter()
+                .find(|widget| widget.widget_name() == "history-state-1" && widget.is_mapped())
+            else {
+                return false;
+            };
+            let Some(metadata) = descendants(&history_row)
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .find(|label| label.has_css_class("history-metadata") && label.is_mapped())
+            else {
+                return false;
+            };
+            inspector_pane.width() == 312
+                && metadata.text().contains("+1 step")
+                && metadata
+                    .prev_sibling()
+                    .and_then(|title| bounds(&title, &history_row))
+                    .zip(bounds(&metadata, &history_row))
+                    .is_some_and(|(title, meta)| meta.y() >= title.y() + title.height())
+        },
+        observed,
+    );
+    gtk::style_context_remove_provider_for_display(&display, &larger_text);
+    inspector_stack.set_visible_child_name("selected-action");
+    activate(&window, "redo");
     window.close();
     let mut prompt = None;
     until(
@@ -1483,4 +1579,5 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         check_viewer_fullscreen_edge_exit_restores_focus(&app);
     }
     app.quit();
+    std::fs::remove_dir_all(folder).unwrap();
 }

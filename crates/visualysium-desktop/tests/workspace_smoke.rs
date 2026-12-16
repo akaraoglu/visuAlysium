@@ -133,6 +133,9 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let window = visualysium_desktop::create_window(&app);
     window.present();
     until(|| window.is_mapped());
+    let film = window.lookup_action("filmstrip").unwrap();
+    assert_eq!(film.state().and_then(|state| state.get()), Some(true));
+    assert!(!film.is_enabled(), "Welcome has no eligible image set");
     let comparison_topbar = descendants(window.upcast_ref())
         .into_iter()
         .find(|widget| widget.widget_name() == "comparison-topbar")
@@ -161,6 +164,48 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     .unwrap();
     until(|| canvas.texture().is_some() && status(&window).ends_with("Unedited"));
     let opening = canvas.texture().unwrap();
+    let notice = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "notice-bar")
+        .unwrap();
+    let footbar = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "status-bar")
+        .unwrap();
+    let open = |path: &Path| {
+        gtk::prelude::WidgetExt::activate_action(
+            &window,
+            "win.open-file",
+            Some(&gio::File::for_path(path).uri().to_variant()),
+        )
+        .unwrap()
+    };
+    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    open(&runtime.join("missing-photo.tiff"));
+    until(|| notice.is_mapped());
+    assert!(
+        footbar.is_mapped(),
+        "the notice does not replace the status footbar"
+    );
+    let clean = runtime.join("clean-photo.tiff");
+    let original_path = file.path().unwrap();
+    std::fs::copy(&original_path, &clean).unwrap();
+    open(&clean);
+    until(|| {
+        !notice.is_mapped()
+            && canvas.texture().is_some_and(|texture| texture != opening)
+            && status(&window).ends_with("Unedited")
+    });
+    let label = notice.first_child().and_downcast::<gtk::Label>().unwrap();
+    assert!(label.text().is_empty() && label.tooltip_text().is_none());
+    open(&runtime.join("second-missing-photo.tiff"));
+    until(|| notice.is_mapped());
+    activate(&window, "browser");
+    until(|| !notice.is_mapped() && !canvas.is_mapped());
+    assert!(footbar.is_mapped());
+    open(&original_path);
+    until(|| canvas.is_mapped() && status(&window).ends_with("Unedited"));
+    let opening = canvas.texture().unwrap();
     activate(&window, "actual");
     activate(&window, "pan-right");
     until(|| {
@@ -172,18 +217,17 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     });
     assert!(!window.lookup_action("wipe").unwrap().is_enabled());
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    activate(&window, "edit-image");
-    until(|| {
-        descendants(window.upcast_ref()).iter().any(|w| {
-            w.widget_name() == "edit-image"
-                && w.is_mapped()
-                && w.downcast_ref::<gtk::Button>()
-                    .is_some_and(|button| button.action_name().as_deref() == Some("win.viewer"))
-        })
-    });
+    let viewer_guides = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "image-guides")
+        .unwrap();
+    assert!(
+        !viewer_guides.is_mapped(),
+        "Guides control must stay hidden in Image Viewer"
+    );
     let coordinates = descendants(window.upcast_ref())
         .into_iter()
-        .find(|w| w.widget_name() == "canvas-coordinates")
+        .find(|w| w.widget_name() == "pointer-coordinates")
         .unwrap()
         .downcast::<gtk::Label>()
         .unwrap();
@@ -198,11 +242,40 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         .next()
         .unwrap();
     motion.emit_by_name::<()>("leave", &[]);
-    assert!(!coordinates.is_mapped(), "idle Edit has no coordinates");
+    assert!(!coordinates.is_mapped(), "idle Viewer has no RGB readout");
     let center = (
         f64::from(canvas.width()) / 2.,
         f64::from(canvas.height()) / 2.,
     );
+    motion.emit_by_name::<()>("motion", &[&center.0, &center.1]);
+    assert!(
+        coordinates.is_mapped(),
+        "hovering the Viewer canvas shows pixel RGB"
+    );
+    let rgb_text = coordinates.text();
+    let rgb_channels: Vec<u8> = rgb_text
+        .strip_prefix("RGB ")
+        .expect("Viewer bottom-right readout must start with 'RGB '")
+        .split(", ")
+        .map(|part| part.parse::<u8>().expect("valid u8 RGB channel"))
+        .collect();
+    assert_eq!(rgb_channels.len(), 3, "expected 3 RGB channels: {rgb_text}");
+    motion.emit_by_name::<()>("leave", &[]);
+    assert!(
+        !coordinates.is_mapped(),
+        "leaving Viewer canvas hides RGB readout"
+    );
+    activate(&window, "edit-image");
+    until(|| {
+        descendants(window.upcast_ref()).iter().any(|w| {
+            w.widget_name() == "edit-image"
+                && w.is_mapped()
+                && w.downcast_ref::<gtk::Button>()
+                    .is_some_and(|button| button.action_name().as_deref() == Some("win.viewer"))
+        })
+    });
+    motion.emit_by_name::<()>("leave", &[]);
+    assert!(!coordinates.is_mapped(), "idle Edit has no coordinates");
     motion.emit_by_name::<()>("motion", &[&center.0, &center.1]);
     assert!(
         coordinates.is_mapped(),
@@ -214,7 +287,6 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         !coordinates.is_mapped(),
         "leaving Edit canvas unmaps coordinates"
     );
-    activate(&window, "photography");
     until(|| {
         descendants(window.upcast_ref())
             .into_iter()
@@ -230,7 +302,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         .next()
         .unwrap();
     exposure.set_value(1.25);
-    assert!(status(&window).contains("Unsaved"));
+    assert!(status(&window).ends_with("Unedited"));
     exposure.emit_by_name::<()>("activate", &[]);
     until(|| {
         canvas.texture().is_some_and(|texture| texture != opening)
@@ -254,9 +326,36 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let image_bar = named("image-action-bar");
     let undo = named("image-undo").downcast::<gtk::Button>().unwrap();
     let redo = named("image-redo").downcast::<gtk::Button>().unwrap();
-    let curves = named("image-curves");
-    let inspector = named("image-inspector-toggle");
-    assert!(image_bar.is_mapped() && curves.is_mapped() && inspector.is_mapped());
+    let inspector = named("image-inspector-toggle")
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    assert!(image_bar.is_mapped() && inspector.is_mapped());
+    assert!(descendants(&image_bar)
+        .iter()
+        .all(|widget| widget.widget_name() != "image-curves"));
+    let heading = named("photo-target")
+        .first_child()
+        .and_downcast::<gtk::Label>()
+        .unwrap();
+    assert_eq!(heading.text(), "Photo Edit");
+    assert!(named("image-guides").is::<gtk::MenuButton>());
+    for removed in ["hud-pin", "reset-layout"] {
+        assert!(window.lookup_action(removed).is_none());
+    }
+    assert!(descendants(&image_bar).iter().all(|widget| {
+        !["image-pin-zoom", "image-reset-layout"].contains(&widget.widget_name().as_str())
+    }));
+    let inspector_action = window.lookup_action("inspector").unwrap();
+    assert!(inspector.grab_focus());
+    for _ in 0..2 {
+        let expected = !inspector.is_active();
+        inspector.activate();
+        assert_eq!(inspector.is_active(), expected);
+        assert_eq!(
+            inspector_action.state().and_then(|state| state.get()),
+            Some(expected)
+        );
+    }
     assert!(undo.is_sensitive() && !redo.is_sensitive());
     check_history_shortcut(&window, &undo);
     let controllers = canvas.observe_controllers();
@@ -283,7 +382,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     toggle.emit_clicked();
     until(|| toggle.action_name().as_deref() == Some("win.edit-image"));
     assert!(image_bar.is_mapped());
-    assert!(!curves.is_mapped() && !inspector.is_mapped());
+    assert!(!inspector.is_mapped());
     assert!(!undo.is_sensitive() && !redo.is_sensitive());
     assert!(!grip.is_mapped() && !before.is_mapped() && !after.is_mapped());
     for action in ["before", "wipe", "hold-before"] {
@@ -368,5 +467,43 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     until(|| app.windows().is_empty());
     let retired = Instant::now() + Duration::from_millis(100);
     until(|| Instant::now() >= retired);
+    let raw_window = visualysium_desktop::create_window(&app);
+    raw_window.present();
+    let raw_canvas = descendants(raw_window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "editor-canvas")
+        .unwrap()
+        .downcast::<Canvas>()
+        .unwrap();
+    let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw/nikon-d70s-bayer.nef");
+    let file = gio::File::for_path(&raw);
+    gtk::prelude::WidgetExt::activate_action(
+        &raw_window,
+        "win.open-file",
+        Some(&file.uri().to_variant()),
+    )
+    .unwrap();
+    until(|| {
+        raw_canvas.is_mapped()
+            && raw_canvas.texture().is_some()
+            && status(&raw_window).ends_with("Unedited")
+    });
+    assert!(!raw_window
+        .lookup_action("add-adjustment")
+        .unwrap()
+        .is_enabled());
+    assert!(status(&raw_window).contains("Camera JPEG preview"));
+    let preview = raw_canvas.texture().unwrap();
+    activate(&raw_window, "edit-image");
+    until(|| {
+        raw_window
+            .lookup_action("add-adjustment")
+            .unwrap()
+            .is_enabled()
+            && raw_canvas
+                .texture()
+                .is_some_and(|texture| texture != preview)
+    });
+    raw_window.close();
     app.quit();
 }

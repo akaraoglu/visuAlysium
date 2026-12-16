@@ -1,5 +1,22 @@
 use super::*;
 
+pub(crate) const HELD_VIEWER_FRAME_HOLD: Duration = Duration::from_millis(85);
+pub(crate) const SYNTHETIC_KEY_REPEAT_WINDOW: Duration = Duration::from_millis(12);
+
+pub(crate) fn is_synthetic_key_repeat(
+    released_key: gdk::Key,
+    released_at: Instant,
+    pressed_key: gdk::Key,
+    now: Instant,
+) -> bool {
+    released_key == pressed_key
+        && now.saturating_duration_since(released_at) <= SYNTHETIC_KEY_REPEAT_WINDOW
+}
+
+pub(crate) fn held_frame_remaining(painted_at: Instant, now: Instant) -> Duration {
+    HELD_VIEWER_FRAME_HOLD.saturating_sub(now.saturating_duration_since(painted_at))
+}
+
 fn native_edit_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
         return key.to_unicode().is_some_and(|c| c.is_ascii_digit())
@@ -31,10 +48,99 @@ fn native_edit_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         )
 }
 impl Workspace {
+    pub(super) fn cancel_viewer_hold_timer(&self) {
+        if let Some(source) = self.viewer_hold_timer.replace(None) {
+            source.remove();
+        }
+    }
+
+    pub(super) fn cancel_viewer_release_timer(&self) {
+        if let Some(source) = self.viewer_arrow_release_source.replace(None) {
+            source.remove();
+        }
+    }
+
+    pub(super) fn clear_viewer_arrow_hold(&self) {
+        self.held_viewer_arrow.set(None);
+        self.deferred_viewer_arrow.set(None);
+        self.viewer_arrow_release_pending.set(None);
+        self.cancel_viewer_release_timer();
+        self.cancel_viewer_hold_timer();
+    }
+
+    pub(super) fn schedule_viewer_hold_step(
+        self: &Rc<Self>,
+        id: TabId,
+        key: gdk::Key,
+        delay: Duration,
+    ) {
+        self.cancel_viewer_hold_timer();
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.viewer_hold_timer.replace(None);
+            if ui.tabs.borrow().active != Some(id)
+                || ui.deferred_viewer_arrow.get() != Some(key)
+                || ui.held_viewer_arrow.get() != Some(key)
+                || ui.viewer_arrow_release_pending.get().is_some()
+                || !ui.viewer.get()
+                || ui.replacement_load.get().is_some()
+                || ui.replacement_busy()
+                || ui.replacement_needs_confirmation()
+            {
+                return;
+            }
+            ui.dispatch_viewer_arrow(key);
+        });
+        self.viewer_hold_timer.replace(Some(source));
+    }
+
+    pub(super) fn note_viewer_image_committed(self: &Rc<Self>, id: TabId) {
+        self.viewer_image_painted_at.set(None);
+        self.cancel_viewer_hold_timer();
+        let weak = Rc::downgrade(self);
+        self.canvas.add_tick_callback(move |_, _| {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return glib::ControlFlow::Break;
+            };
+            if ui.tabs.borrow().active != Some(id) {
+                return glib::ControlFlow::Break;
+            }
+            ui.viewer_image_painted_at.set(Some(Instant::now()));
+            if let Some(key) = ui.deferred_viewer_arrow.get() {
+                if ui.held_viewer_arrow.get() == Some(key)
+                    && ui.viewer.get()
+                    && ui.viewer_arrow_release_pending.get().is_none()
+                    && ui.replacement_load.get().is_none()
+                    && !ui.replacement_busy()
+                    && !ui.replacement_needs_confirmation()
+                {
+                    ui.schedule_viewer_hold_step(id, key, HELD_VIEWER_FRAME_HOLD);
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    pub(super) fn dispatch_viewer_arrow(self: &Rc<Self>, key: gdk::Key) {
+        let action = if key == gdk::Key::Left {
+            "previous-image"
+        } else {
+            "next-image"
+        };
+        if self.reason(action).is_none() {
+            self.dispatch(action);
+        } else {
+            self.deferred_viewer_arrow.set(None);
+            self.cancel_viewer_hold_timer();
+        }
+    }
+
     pub(super) fn update_pointer_coordinates(&self) {
         let point = self.pointer.get().filter(|point| {
-            !self.viewer.get()
-                && self.pages.visible_child_name().as_deref() == Some("editor")
+            self.pages.visible_child_name().as_deref() == Some("editor")
                 && self.canvas.is_mapped()
                 && self.canvas.contains(point[0], point[1])
         });
@@ -52,9 +158,17 @@ impl Workspace {
                     ],
                     self.canvas.scale_factor(),
                 );
-                self.coordinates.set_text(&format!("x {x:.0} · y {y:.0}"));
-                self.coordinates.set_visible(true);
-                return;
+                if self.viewer.get() {
+                    if let Some([r, g, b]) = tab.sample_rgb([x, y]) {
+                        self.coordinates.set_text(&format!("RGB {r}, {g}, {b}"));
+                        self.coordinates.set_visible(true);
+                        return;
+                    }
+                } else {
+                    self.coordinates.set_text(&format!("x {x:.0} · y {y:.0}"));
+                    self.coordinates.set_visible(true);
+                    return;
+                }
             }
         }
         self.coordinates.set_visible(false);
@@ -68,8 +182,8 @@ impl Workspace {
             if let Some(ui) = weak.upgrade() {
                 if key == gdk::Key::Escape
                     && ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
+                    && ui.cancel_geometry_values(ui.active_tool.get())
                 {
-                    ui.reset_geometry(ui.active_tool.get());
                     return glib::Propagation::Stop;
                 }
                 if ui.instrument_key(key, state) {
@@ -90,6 +204,20 @@ impl Workspace {
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(self);
+        canvas_keys.connect_key_released(move |_, key, _, _| {
+            if matches!(
+                key,
+                gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+            ) {
+                if let Some(ui) = weak
+                    .upgrade()
+                    .filter(|ui| ui.geometry_gesture.get().is_some())
+                {
+                    ui.finish_geometry_gesture(ui.active_tool.get(), true);
+                }
+            }
         });
         self.canvas.add_controller(canvas_keys);
 
@@ -206,6 +334,15 @@ impl Workspace {
             if ui.pages.visible_child_name().as_deref() != Some("browser") {
                 return glib::Propagation::Proceed;
             }
+            let modifiers = state
+                & (gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK);
+            if key == gdk::Key::f && modifiers == gdk::ModifierType::CONTROL_MASK {
+                ui.browser.focus_search();
+                return glib::Propagation::Stop;
+            }
             let mut focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
             while let Some(widget) = focus {
                 if widget.is::<gtk::Popover>() || widget.is::<gtk::Editable>() {
@@ -261,17 +398,20 @@ impl Workspace {
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Escape {
+                if ui.cancel_pending_numeric() {
+                    return glib::Propagation::Stop;
+                }
+                if ui.pages.visible_child_name().as_deref() == Some("editor")
+                    && ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
+                    && ui.cancel_geometry_values(ui.active_tool.get())
+                {
+                    return glib::Propagation::Stop;
+                }
                 if ui.window.is_fullscreen()
                     && ui.pages.visible_child_name().as_deref() != Some("compare")
                     && !ui.zoom_has_draft()
                 {
                     ui.window.unfullscreen();
-                    return glib::Propagation::Stop;
-                }
-                if ui.pages.visible_child_name().as_deref() == Some("editor")
-                    && ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
-                {
-                    ui.reset_geometry(ui.active_tool.get());
                     return glib::Propagation::Stop;
                 }
                 if ui.pages.visible_child_name().as_deref() == Some("compare")
@@ -337,8 +477,7 @@ impl Workspace {
                     return glib::Propagation::Stop;
                 }
                 if ui.split.is_collapsed() && ui.split.shows_sidebar() {
-                    ui.split.set_show_sidebar(false);
-                    ui.canvas.grab_focus();
+                    ui.show_inspector(false);
                     return glib::Propagation::Stop;
                 }
                 return glib::Propagation::Proceed;
@@ -360,29 +499,60 @@ impl Workspace {
                         || focus.is::<gtk::DropDown>()
                         || focus.is::<gtk::CheckButton>()
                         || focus == ui.comparison_grip
-                        || focus.is_ancestor(&ui.instrument_dock)
                         || focus.is_ancestor(&ui.rail)
-                        || focus.is_ancestor(&ui.inspector_scroll)
+                        || focus.is_ancestor(&ui.inspector_pane)
+                        || focus.is_ancestor(&ui.browser.filmstrip)
                         || focus.is_ancestor(&ui.options_slot)
-                        || ui
-                            .instruments
-                            .iter()
-                            .any(|instrument| focus.is_ancestor(&instrument.host))
                 }) {
                     return glib::Propagation::Proceed;
                 }
-                let repeat = ui.held_viewer_arrow.replace(Some(key)) == Some(key);
+                let now = Instant::now();
+                let mut repeat = false;
+                if let Some((released_key, released_at, _)) = ui.viewer_arrow_release_pending.take()
+                {
+                    ui.cancel_viewer_release_timer();
+                    if is_synthetic_key_repeat(released_key, released_at, key, now) {
+                        repeat = true;
+                    } else {
+                        ui.clear_viewer_arrow_hold();
+                    }
+                }
+                if !repeat {
+                    repeat = ui.held_viewer_arrow.replace(Some(key)) == Some(key);
+                } else {
+                    ui.held_viewer_arrow.set(Some(key));
+                }
+                if !repeat {
+                    ui.deferred_viewer_arrow.set(None);
+                    ui.cancel_viewer_hold_timer();
+                }
+                ui.drain_worker();
                 if ui.replacement_busy() || (repeat && ui.replacement_needs_confirmation()) {
                     return glib::Propagation::Stop;
                 }
-                let id = if key == gdk::Key::Left {
-                    "previous-image"
-                } else {
-                    "next-image"
-                };
-                if ui.reason(id).is_none() {
-                    ui.dispatch(id);
+                if repeat && ui.viewer.get() {
+                    if ui.replacement_load.get().is_some() {
+                        ui.deferred_viewer_arrow.set(Some(key));
+                        return glib::Propagation::Stop;
+                    }
+                    let Some(painted_at) = ui.viewer_image_painted_at.get() else {
+                        ui.deferred_viewer_arrow.set(Some(key));
+                        return glib::Propagation::Stop;
+                    };
+                    let remaining = held_frame_remaining(painted_at, now);
+                    if !remaining.is_zero() {
+                        ui.deferred_viewer_arrow.set(Some(key));
+                        if ui.viewer_hold_timer.borrow().is_none() {
+                            if let Some(id) = ui.tabs.borrow().active {
+                                ui.schedule_viewer_hold_step(id, key, remaining);
+                            }
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    ui.deferred_viewer_arrow.set(Some(key));
+                    ui.cancel_viewer_hold_timer();
                 }
+                ui.dispatch_viewer_arrow(key);
                 return glib::Propagation::Stop;
             }
             for a in INVENTORY {
@@ -408,7 +578,26 @@ impl Workspace {
                 return;
             };
             if ui.held_viewer_arrow.get() == Some(key) {
-                ui.held_viewer_arrow.set(None);
+                let generation = ui.viewer_arrow_release_gen.get().wrapping_add(1);
+                ui.viewer_arrow_release_gen.set(generation);
+                ui.viewer_arrow_release_pending
+                    .set(Some((key, Instant::now(), generation)));
+                ui.cancel_viewer_release_timer();
+                let weak = Rc::downgrade(&ui);
+                let source = glib::timeout_add_local_once(SYNTHETIC_KEY_REPEAT_WINDOW, move || {
+                    let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                        return;
+                    };
+                    ui.viewer_arrow_release_source.replace(None);
+                    if ui.viewer_arrow_release_pending.get().is_some_and(
+                        |(pending_key, _, pending_gen)| {
+                            pending_key == key && pending_gen == generation
+                        },
+                    ) {
+                        ui.clear_viewer_arrow_hold();
+                    }
+                });
+                ui.viewer_arrow_release_source.replace(Some(source));
             }
             if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
                 ui.comparison_modifier_released();
@@ -505,7 +694,11 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             if let Some(ui) = weak.upgrade() {
-                ui.cancel_local();
+                if matches!(ui.active_tool.get(), "crop" | "rotate" | "transform") {
+                    ui.cancel_geometry_values(ui.active_tool.get());
+                } else {
+                    ui.cancel_local();
+                }
                 if ui.drag_active.get() && ui.drag_wipe.get() {
                     ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
                 }
@@ -676,6 +869,56 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_key_repeat_matches_only_same_key_within_x11_window() {
+        let t0 = Instant::now();
+        assert!(is_synthetic_key_repeat(
+            gdk::Key::Right,
+            t0,
+            gdk::Key::Right,
+            t0 + Duration::from_millis(2),
+        ));
+        assert!(is_synthetic_key_repeat(
+            gdk::Key::Right,
+            t0,
+            gdk::Key::Right,
+            t0 + SYNTHETIC_KEY_REPEAT_WINDOW,
+        ));
+        assert!(!is_synthetic_key_repeat(
+            gdk::Key::Right,
+            t0,
+            gdk::Key::Right,
+            t0 + SYNTHETIC_KEY_REPEAT_WINDOW + Duration::from_millis(1),
+        ));
+        assert!(!is_synthetic_key_repeat(
+            gdk::Key::Right,
+            t0,
+            gdk::Key::Left,
+            t0 + Duration::from_millis(1),
+        ));
+    }
+
+    #[test]
+    fn held_frame_remaining_enforces_visible_dwell_window() {
+        let painted = Instant::now();
+        assert_eq!(
+            held_frame_remaining(painted, painted + Duration::from_millis(25)),
+            HELD_VIEWER_FRAME_HOLD - Duration::from_millis(25)
+        );
+        assert_eq!(
+            held_frame_remaining(painted, painted + HELD_VIEWER_FRAME_HOLD),
+            Duration::ZERO
+        );
+        assert_eq!(
+            held_frame_remaining(
+                painted,
+                painted + HELD_VIEWER_FRAME_HOLD + Duration::from_millis(40)
+            ),
+            Duration::ZERO
+        );
+    }
+
     #[test]
     fn editable_priority_retains_text_spin_ime_and_native_undo() {
         for k in [

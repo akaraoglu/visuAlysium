@@ -132,6 +132,26 @@ impl DisplayFrame {
             reservation,
         )
     }
+    pub(crate) fn dimensions(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+    pub(crate) fn pixel_rgb(&self, x: u32, y: u32) -> Option<[u8; 3]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let offset = (y as usize)
+            .checked_mul(self.stride)?
+            .checked_add((x as usize).checked_mul(4)?)?;
+        let pixel = self.bytes.get(offset..offset + 4)?;
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            return Some([0, 0, 0]);
+        }
+        if alpha == 255 {
+            return Some([pixel[0], pixel[1], pixel[2]]);
+        }
+        Some([0, 1, 2].map(|c| ((u32::from(pixel[c]) * 255 + alpha / 2) / alpha).min(255) as u8))
+    }
     pub fn texture(self) -> gdk::MemoryTexture {
         assert!(
             gtk::is_initialized_main_thread(),
@@ -741,5 +761,27 @@ mod tests {
             (3000.0, 2000.0)
         );
         assert!(actual_logical_extent(1, 1, 0).is_err());
+    }
+
+    #[test]
+    fn pixel_rgb_reads_opaque_unpremultiplies_alpha_and_checks_bounds() {
+        let frame = DisplayFrame::new(
+            2,
+            2,
+            8,
+            vec![
+                12, 34, 56, 255, // (0,0) opaque
+                64, 32, 0, 128, // (1,0) ~50% premultiplied -> (128, 64, 0)
+                0, 0, 0, 0, // (0,1) transparent
+                200, 100, 50, 255, // (1,1) opaque
+            ],
+        )
+        .unwrap();
+        assert_eq!(frame.pixel_rgb(0, 0), Some([12, 34, 56]));
+        assert_eq!(frame.pixel_rgb(1, 0), Some([128, 64, 0]));
+        assert_eq!(frame.pixel_rgb(0, 1), Some([0, 0, 0]));
+        assert_eq!(frame.pixel_rgb(1, 1), Some([200, 100, 50]));
+        assert_eq!(frame.pixel_rgb(2, 0), None);
+        assert_eq!(frame.pixel_rgb(0, 2), None);
     }
 }

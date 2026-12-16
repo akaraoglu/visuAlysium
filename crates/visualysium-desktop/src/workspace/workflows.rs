@@ -159,20 +159,84 @@ impl Workspace {
             {
                 let row = gtk::ListBoxRow::new();
                 row.set_widget_name(&format!("history-state-{at}"));
-                row.set_height_request(32);
+                row.set_height_request(40);
                 let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let index = gtk::Label::new(Some(&at.to_string()));
+                index.add_css_class("history-index");
+                contents.append(&index);
                 let text = gtk::Label::new(Some(label));
                 text.set_xalign(0.);
                 text.set_hexpand(true);
                 text.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 text.set_tooltip_text(Some(label));
-                contents.append(&text);
-                if at == capture.cursor() {
+                let labels = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                labels.set_hexpand(true);
+                labels.append(&text);
+                contents.append(&labels);
+                let cursor = capture.cursor();
+                let delta = at.abs_diff(cursor);
+                let steps = if delta == 1 { "step" } else { "steps" };
+                let cue = if at == cursor {
                     row.add_css_class("current");
-                    let cue = gtk::Label::new(Some("Current"));
-                    cue.add_css_class("history-current");
-                    contents.append(&cue);
-                }
+                    if capture.history().len() == 0 {
+                        "Current · No edits yet".into()
+                    } else {
+                        "Current".into()
+                    }
+                } else if at > cursor {
+                    row.add_css_class("undone");
+                    format!("+{delta} {steps} · Undone")
+                } else {
+                    format!("−{delta} {steps}")
+                };
+                let metadata = gtk::Label::new(Some(&cue));
+                metadata.add_css_class("history-metadata");
+                metadata.set_xalign(0.);
+                metadata.set_wrap(true);
+                metadata.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                labels.append(&metadata);
+                let measured = Cell::new(None);
+                labels.add_tick_callback(move |labels, _| {
+                    let font_metrics = |label: &gtk::Label| {
+                        let context = label.pango_context();
+                        (
+                            context.serial(),
+                            context.font_description().map(|font| font.size()),
+                            label.measure(gtk::Orientation::Vertical, -1).0,
+                        )
+                    };
+                    let allocation = (labels.width(), font_metrics(&text), font_metrics(&metadata));
+                    if allocation.0 > 0 && measured.replace(Some(allocation)) != Some(allocation) {
+                        let text_width = |label: &gtk::Label| {
+                            label
+                                .create_pango_layout(Some(&label.text()))
+                                .pixel_size()
+                                .0
+                        };
+                        let stacked =
+                            text_width(&text) + text_width(&metadata) + 8 > labels.width();
+                        let orientation = if stacked {
+                            gtk::Orientation::Vertical
+                        } else {
+                            gtk::Orientation::Horizontal
+                        };
+                        if labels.orientation() != orientation {
+                            labels.set_orientation(orientation);
+                            labels.set_spacing(if stacked { 0 } else { 8 });
+                            text.set_ellipsize(if stacked {
+                                gtk::pango::EllipsizeMode::None
+                            } else {
+                                gtk::pango::EllipsizeMode::End
+                            });
+                            text.set_wrap(stacked);
+                            text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+                row.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{at}, {label}, {cue}"
+                ))]);
                 row.set_child(Some(&contents));
                 list.append(&row);
             }
@@ -188,22 +252,34 @@ impl Workspace {
     }
 
     pub(super) fn rebuild_history(self: &Rc<Self>, tab: TabId) {
-        self.buttons
-            .borrow_mut()
-            .retain(|(_, button)| !button.is_ancestor(&self.layers));
+        let restore_focus = gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_some_and(|focus| focus.is_ancestor(&self.layers));
         clear_box(&self.layers);
-        self.layers.append(&heading("History"));
-        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        for id in ["undo", "redo"] {
-            controls.append(&self.button(id, None));
-        }
-        self.layers.append(&controls);
         let history = self.history_list(tab);
-        if history.row_at_index(1).is_none() {
-            self.layers.append(&body("No edits yet"));
+        if let Some(current) = history.selected_row() {
+            self.layers.append(&history);
+            if restore_focus {
+                current.grab_focus();
+            }
+            let current = current.downgrade();
+            history.add_tick_callback(move |history, _| {
+                if let Some((row, scroll)) = current.upgrade().zip(
+                    history
+                        .ancestor(gtk::ScrolledWindow::static_type())
+                        .and_downcast::<gtk::ScrolledWindow>(),
+                ) {
+                    if let Some(bounds) = row.compute_bounds(history) {
+                        scroll.vadjustment().clamp_page(
+                            f64::from(bounds.y()),
+                            f64::from(bounds.y() + bounds.height()),
+                        );
+                    }
+                }
+                glib::ControlFlow::Break
+            });
+        } else {
+            self.layers.append(&body("History unavailable"));
         }
-        self.layers.append(&history);
-        self.layers.append(&self.button("history", None));
         self.history_revision.set(
             self.tabs
                 .borrow()
@@ -422,8 +498,13 @@ impl Workspace {
         dialog.set_close_response("cancel");
         dialog.set_default_response(Some("cancel"));
         let pending = RefCell::new(Some(continuation));
+        let handled = Cell::new(false);
         let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
+        dialog.connect_response(None, move |dialog, response| {
+            if handled.replace(true) {
+                return;
+            }
+            dialog.close();
             if let Some(ui) = weak.upgrade() {
                 ui.redo_prompt.set(false);
                 if response == "continue" {

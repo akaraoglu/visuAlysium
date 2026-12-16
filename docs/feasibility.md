@@ -404,7 +404,7 @@ warning: untagged EXR assumed linear Rec709
 ```text
 cargo tree -p visualysium-core -p visualysium-formats -e normal --locked --offline --prefix none
 exit=0
-visualysium-core v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-core)
+visualysium-core v0.1.0 (<repo>/crates/visualysium-core)
 sha2 v0.10.8
 cfg-if v1.0.5
 cpufeatures v0.2.17
@@ -416,7 +416,7 @@ crypto-common v0.1.7
 generic-array v0.14.7 (*)
 typenum v1.20.1
 
-visualysium-formats v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-formats)
+visualysium-formats v0.1.0 (<repo>/crates/visualysium-formats)
 exr v1.73.0
 bit_field v0.10.4
 half v2.7.1
@@ -443,7 +443,7 @@ crossbeam-utils v0.8.23
 smallvec v1.16.6
 zune-inflate v0.2.54
 simd-adler32 v0.3.10
-visualysium-core v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-core) (*)
+visualysium-core v0.1.0 (<repo>/crates/visualysium-core) (*)
 ```
 
 Final `cargo clippy -p visualysium-core -p visualysium-formats --all-targets --locked --offline -- -D warnings`: exit 0.
@@ -633,7 +633,7 @@ $ cargo fmt --all
 exit=0 duration_seconds=0.076
 
 $ cargo test -p visualysium-gpu -p visualysium-desktop --lib --test capabilities --locked --offline
-   Compiling visualysium-gpu v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-gpu)
+   Compiling visualysium-gpu v0.1.0 (<repo>/crates/visualysium-gpu)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
      Running unittests src/lib.rs (/tmp/visualysium-cargo-target/debug/deps/visualysium_desktop-38175d41565588aa)
 
@@ -662,12 +662,12 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 exit=0 duration_seconds=0.259
 
 $ cargo clippy -p visualysium-gpu -p visualysium-desktop --all-targets --locked --offline -- -D warnings
-    Checking visualysium-gpu v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-gpu)
+    Checking visualysium-gpu v0.1.0 (<repo>/crates/visualysium-gpu)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s
 exit=0 duration_seconds=0.155
 
 $ cargo run -p visualysium-gpu --example compute_probe --locked --offline -- --require-hardware
-   Compiling visualysium-gpu v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-gpu)
+   Compiling visualysium-gpu v0.1.0 (<repo>/crates/visualysium-gpu)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.36s
      Running `/tmp/visualysium-cargo-target/debug/examples/compute_probe --require-hardware`
 Error: "no eligible Vulkan adapter (hardware required when requested)"
@@ -680,7 +680,7 @@ Neither native test executable was run on a display in this worker.
 
 ```text
 $ cargo test -p visualysium-desktop --test desktop_smoke --test presentation_probe --no-run --locked --offline
-   Compiling visualysium-desktop v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-desktop)
+   Compiling visualysium-desktop v0.1.0 (<repo>/crates/visualysium-desktop)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
   Executable tests/desktop_smoke.rs (/tmp/visualysium-cargo-target/debug/deps/desktop_smoke-7598b5510b4a61f8)
   Executable tests/presentation_probe.rs (/tmp/visualysium-cargo-target/debug/deps/presentation_probe-08e61a6617817c1a)
@@ -826,7 +826,7 @@ $ rustfmt --edition 2021 crates/visualysium-desktop/tests/presentation_probe.rs
 exit=0 duration_seconds=0.023
 
 $ cargo test -p visualysium-desktop --test desktop_smoke --test presentation_probe --no-run --locked --offline
-   Compiling visualysium-desktop v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-desktop)
+   Compiling visualysium-desktop v0.1.0 (<repo>/crates/visualysium-desktop)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.57s
   Executable tests/desktop_smoke.rs (/tmp/visualysium-cargo-target/debug/deps/desktop_smoke-7598b5510b4a61f8)
   Executable tests/presentation_probe.rs (/tmp/visualysium-cargo-target/debug/deps/presentation_probe-08e61a6617817c1a)
@@ -861,7 +861,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 exit=0 duration_seconds=0.077
 
 $ cargo clippy -p visualysium-gpu -p visualysium-desktop --all-targets --locked --offline -- -D warnings
-    Checking visualysium-desktop v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-desktop)
+    Checking visualysium-desktop v0.1.0 (<repo>/crates/visualysium-desktop)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
 exit=0 duration_seconds=0.237
 
@@ -968,7 +968,7 @@ $ rustfmt --edition 2021 crates/visualysium-desktop/tests/presentation_probe.rs
 exit=0 duration_seconds=0.024
 
 $ cargo test -p visualysium-desktop --test desktop_smoke --test presentation_probe --no-run --locked --offline
-   Compiling visualysium-desktop v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-desktop)
+   Compiling visualysium-desktop v0.1.0 (<repo>/crates/visualysium-desktop)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.53s
   Executable tests/desktop_smoke.rs (/tmp/visualysium-cargo-target/debug/deps/desktop_smoke-7598b5510b4a61f8)
   Executable tests/presentation_probe.rs (/tmp/visualysium-cargo-target/debug/deps/presentation_probe-08e61a6617817c1a)
@@ -1003,7 +1003,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 exit=0 duration_seconds=0.075
 
 $ cargo clippy -p visualysium-gpu -p visualysium-desktop --all-targets --locked --offline -- -D warnings
-    Checking visualysium-desktop v0.1.0 (/home/alik/workspace/codexspace/repos/visualysium-rust/crates/visualysium-desktop)
+    Checking visualysium-desktop v0.1.0 (<repo>/crates/visualysium-desktop)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
 exit=0 duration_seconds=0.227
 

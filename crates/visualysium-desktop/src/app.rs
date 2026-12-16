@@ -58,12 +58,25 @@ thread_local! {
     };
 }
 
+#[allow(deprecated)] // GTK 4.14 still exposes named theme colors through GtkStyleContext.
 pub(crate) fn refresh_palette(theme: usize) {
     let style = adw::StyleManager::default();
     let legacy = legacy_high_contrast();
     style.set_color_scheme(color_scheme(theme, legacy));
     PALETTE.with(|provider| {
-        provider.load_from_string(&palette_css(theme, style.is_high_contrast(), legacy));
+        let native = (theme == 3).then(|| gtk::Box::new(gtk::Orientation::Vertical, 0));
+        let context = native.as_ref().map(|widget| widget.style_context());
+        provider.load_from_string(&resolved_palette_css(
+            theme,
+            style.is_high_contrast(),
+            legacy,
+            style.is_dark(),
+            |name| {
+                context
+                    .as_ref()
+                    .and_then(|context| context.lookup_color(name))
+            },
+        ));
     });
 }
 
@@ -105,7 +118,102 @@ fn color_scheme(theme: usize, legacy: Option<LegacyContrast>) -> adw::ColorSchem
     }
 }
 
-fn palette_css(theme: usize, native_contrast: bool, legacy: Option<LegacyContrast>) -> String {
+fn contrast_ratio(foreground: gtk::gdk::RGBA, background: gtk::gdk::RGBA) -> f32 {
+    let luminance = |rgb: [f32; 3]| {
+        rgb.into_iter()
+            .zip([0.2126, 0.7152, 0.0722])
+            .map(|(channel, weight)| {
+                let linear = if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                };
+                weight * linear
+            })
+            .sum::<f32>()
+    };
+    let background = [background.red(), background.green(), background.blue()];
+    let alpha = foreground.alpha();
+    let foreground = [foreground.red(), foreground.green(), foreground.blue()];
+    let foreground = luminance(std::array::from_fn(|i| {
+        foreground[i] * alpha + background[i] * (1. - alpha)
+    }));
+    let background = luminance(background);
+    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
+}
+
+fn system_contrast(
+    colors: &mut [&'static str; 21],
+    dark: bool,
+    native: impl Fn(&str) -> Option<gtk::gdk::RGBA>,
+) {
+    let custom = CUSTOM_PALETTES[if dark { 0 } else { 2 }];
+    let resolve = |value: &str| match value.strip_prefix('@') {
+        Some(name) => native(name),
+        None => gtk::gdk::RGBA::parse(value).ok(),
+    };
+    let passes = |ink, fill, threshold| {
+        resolve(ink)
+            .zip(resolve(fill))
+            .is_some_and(|(ink, fill)| fill.alpha() == 1. && contrast_ratio(ink, fill) >= threshold)
+    };
+    for (fill, ink, fallback_ink) in [(0, 16, 4), (2, 17, 4), (3, 4, 4), (8, 9, 9), (12, 13, 13)] {
+        if !passes(colors[ink], colors[fill], 4.5) {
+            colors[ink] = custom[fallback_ink];
+            if !passes(colors[ink], colors[fill], 4.5) {
+                colors[fill] = custom[fill];
+            }
+        }
+    }
+    for (ink, threshold) in [(5, 4.5), (10, 3.), (11, 3.), (14, 4.5), (15, 4.5)] {
+        let passes_dock = |value| {
+            [2, 3]
+                .into_iter()
+                .all(|fill| passes(value, colors[fill], threshold))
+        };
+        if !passes_dock(colors[ink]) {
+            colors[ink] = if passes_dock(custom[ink]) {
+                custom[ink]
+            } else {
+                colors[4]
+            };
+            if ![2, 3]
+                .into_iter()
+                .all(|fill| passes(colors[ink], colors[fill], threshold))
+            {
+                // Use a complete role set when the host's surfaces cannot share one readable cue.
+                colors[..custom.len()].copy_from_slice(&custom);
+                colors[16..20].copy_from_slice(&["@v_ink", "@v_ink", "@v_rule", "@v_focus"]);
+                return;
+            }
+        }
+    }
+    for (selected_role, cue) in [(18, 10), (19, 11)] {
+        colors[selected_role] = if passes(colors[cue], colors[8], 3.) {
+            colors[cue]
+        } else {
+            "@v_selected_ink"
+        };
+    }
+}
+
+#[cfg(test)]
+fn palette_css(
+    theme: usize,
+    native_contrast: bool,
+    legacy: Option<LegacyContrast>,
+    dark: bool,
+) -> String {
+    resolved_palette_css(theme, native_contrast, legacy, dark, |_| None)
+}
+
+fn resolved_palette_css(
+    theme: usize,
+    native_contrast: bool,
+    legacy: Option<LegacyContrast>,
+    dark: bool,
+    native: impl Fn(&str) -> Option<gtk::gdk::RGBA>,
+) -> String {
     let mut colors = [
         "@view_bg_color",
         "@window_bg_color",
@@ -130,24 +238,25 @@ fn palette_css(theme: usize, native_contrast: bool, legacy: Option<LegacyContras
         "rgba(0, 0, 0, .24)",
     ];
     if high_contrast_override(native_contrast, legacy) {
-        colors[2] = "@window_bg_color";
-        for index in [6, 11, 14, 15, 17] {
-            colors[index] = "@window_fg_color";
-        }
+        let (base, ink) = match legacy {
+            Some(LegacyContrast::Dark) => ("#000000", "#FFFFFF"),
+            Some(LegacyContrast::Light) => ("#FFFFFF", "#000000"),
+            None if dark => ("#000000", "#FFFFFF"),
+            None => ("#FFFFFF", "#000000"),
+        };
+        colors[..4].fill(base);
+        colors[4..8].fill(ink);
+        colors[8..10].copy_from_slice(&[ink, base]);
+        colors[10..12].fill(ink);
+        colors[12..14].copy_from_slice(&[ink, base]);
+        colors[14..18].fill(ink);
+        colors[18..20].fill(base);
         colors[20] = "transparent";
-        if let Some(legacy) = legacy {
-            let (dock, ink) = match legacy {
-                LegacyContrast::Light => ("#FFFFFF", "#000000"),
-                LegacyContrast::Dark => ("#000000", "#FFFFFF"),
-            };
-            colors[2] = dock;
-            colors[17] = ink;
-            colors[8..10].copy_from_slice(&[ink, dock]);
-            colors[12..14].copy_from_slice(&[ink, dock]);
-        }
     } else if let Some(custom) = CUSTOM_PALETTES.get(theme) {
         colors[..custom.len()].copy_from_slice(custom);
         colors[16..20].copy_from_slice(&["@v_ink", "@v_ink", "@v_rule", "@v_focus"]);
+    } else if native("window_bg_color").is_some() {
+        system_contrast(&mut colors, dark, native);
     }
     ROLES
         .iter()
@@ -241,19 +350,42 @@ mod tests {
 
     #[test]
     fn palette_roles_follow_theme_and_high_contrast_takes_precedence() {
-        let high_contrast = palette_css(0, true, None);
+        let high_contrast = palette_css(0, true, None, true);
         for (theme, stage) in ["#141618", "#2B2C2E", "#DCE0E4", "@view_bg_color"]
             .into_iter()
             .enumerate()
         {
-            let css = palette_css(theme, false, None);
+            let css = palette_css(theme, false, None, true);
             assert!(css.contains(&format!("@define-color v_stage {stage};")));
             assert_eq!(css.lines().count(), ROLES.len());
-            assert_eq!(palette_css(theme, true, None), high_contrast);
+            assert_eq!(palette_css(theme, true, None, true), high_contrast);
         }
-        assert!(high_contrast.contains("@define-color v_line @window_fg_color;"));
+        assert!(high_contrast.contains("@define-color v_line #FFFFFF;"));
         assert!(high_contrast.contains("@define-color v_lift transparent;"));
-        assert!(!high_contrast.contains('#'));
+        assert!(high_contrast.contains("@define-color v_stage #000000;"));
+    }
+
+    #[test]
+    fn system_palette_repairs_low_contrast_pairs_in_both_polarities() {
+        for (dark, fill, fallback) in [(true, "#252525", 0), (false, "#EEEEEE", 2)] {
+            let fill = gtk::gdk::RGBA::parse(fill).unwrap();
+            let css = resolved_palette_css(3, false, None, dark, |_| Some(fill));
+            let custom = CUSTOM_PALETTES[fallback];
+            for (role, expected) in [
+                ("ink", custom[4]),
+                ("dock_ink", custom[4]),
+                ("stage_ink", custom[4]),
+                ("rule", custom[10]),
+                ("danger", custom[14]),
+                ("selected_ink", custom[9]),
+            ] {
+                assert!(
+                    css.contains(&format!("@define-color v_{role} {expected};")),
+                    "{css}"
+                );
+            }
+            assert!(css.contains("@define-color v_card @window_bg_color;"));
+        }
     }
 
     #[test]
@@ -275,24 +407,30 @@ mod tests {
             let legacy = legacy_contrast(Some(name));
             for theme in 0..THEME_CLASSES.len() {
                 assert_eq!(color_scheme(theme, legacy), scheme);
-                let css = palette_css(theme, false, legacy);
+                let css = palette_css(theme, false, legacy, true);
                 assert!(css.contains(&format!("@define-color v_dock {dock};")));
                 assert!(css.contains(&format!("@define-color v_dock_ink {ink};")));
                 assert!(css.contains(&format!("@define-color v_selected {ink};")));
                 assert!(css.contains(&format!("@define-color v_selected_ink {dock};")));
                 assert!(css.contains(&format!("@define-color v_primary {ink};")));
                 assert!(css.contains(&format!("@define-color v_primary_ink {dock};")));
-                assert!(css.contains("@define-color v_window @window_bg_color;"));
-                assert_eq!(palette_css(theme, true, legacy), css);
+                assert!(css.contains(&format!("@define-color v_window {dock};")));
+                assert_eq!(palette_css(theme, true, legacy, false), css);
             }
         }
-        let native = palette_css(0, true, None);
-        assert!(native.contains("@define-color v_dock @window_bg_color;"));
-        assert!(native.contains("@define-color v_dock_ink @window_fg_color;"));
-        assert!(native.contains("@define-color v_selected @accent_bg_color;"));
-        assert!(native.contains("@define-color v_selected_ink @accent_fg_color;"));
-        assert!(native.contains("@define-color v_primary @accent_bg_color;"));
-        assert!(native.contains("@define-color v_primary_ink @accent_fg_color;"));
+        for (dark, background, foreground) in
+            [(true, "#000000", "#FFFFFF"), (false, "#FFFFFF", "#000000")]
+        {
+            let css = palette_css(3, true, None, dark);
+            for role in ["stage", "dock", "card", "selected_ink", "selected_rule"] {
+                assert!(css.contains(&format!("@define-color v_{role} {background};")));
+            }
+            for role in [
+                "ink", "quiet", "line", "edge", "rule", "focus", "selected", "danger",
+            ] {
+                assert!(css.contains(&format!("@define-color v_{role} {foreground};")));
+            }
+        }
         assert_eq!(color_scheme(0, None), adw::ColorScheme::ForceDark);
         assert_eq!(color_scheme(2, None), adw::ColorScheme::ForceLight);
         assert_eq!(color_scheme(3, None), adw::ColorScheme::Default);

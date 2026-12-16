@@ -500,12 +500,16 @@ impl Workspace {
     }
     pub(super) fn search_dialog(self: &Rc<Self>) {
         let width = 640.min((self.window.width() - 32).max(240));
+        let prior_focus =
+            gtk::prelude::GtkWindowExt::focus(&self.window).map(|widget| widget.downgrade());
+        let dispatched = Rc::new(Cell::new(false));
         let dialog = adw::Window::builder()
             .transient_for(&self.window)
             .modal(true)
             .destroy_with_parent(true)
             .title("Search editor actions")
             .default_width(width)
+            .default_height(420.min((self.window.height() - 32).max(180)))
             .resizable(false)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -520,8 +524,7 @@ impl Workspace {
         list.set_selection_mode(gtk::SelectionMode::Single);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(320)
-            .max_content_height(320)
+            .vexpand(true)
             .child(&list)
             .build();
         content.append(&scroll);
@@ -532,13 +535,63 @@ impl Workspace {
         feedback.set_xalign(0.);
         feedback.add_css_class("muted");
         content.append(&feedback);
-        dialog.set_content(Some(&content));
+        let toolbar = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(true);
+        header.set_decoration_layout(Some(":close"));
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&content));
+        dialog.set_content(Some(&toolbar));
+        let weak = Rc::downgrade(self);
+        let ran = dispatched.clone();
+        dialog.connect_unmap(move |_| {
+            if ran.get() {
+                return;
+            }
+            let prior_focus = prior_focus.clone();
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(widget) = prior_focus.and_then(|focus| focus.upgrade()) {
+                    if widget.is_mapped() && widget.is_sensitive() && widget.grab_focus() {
+                        return;
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    let mode = ui.pages.visible_child_name();
+                    let restored = if mode.as_deref() == Some("browser") {
+                        ui.browser.focus_files()
+                    } else {
+                        ui.canvas.is_mapped() && ui.canvas.grab_focus()
+                    };
+                    if !restored {
+                        let button = if mode.as_deref() == Some("compare") {
+                            "comparison"
+                        } else {
+                            mode.as_deref().unwrap_or("browser")
+                        };
+                        if let Some((_, button)) =
+                            ui.buttons.borrow().iter().find(|(id, _)| id == button)
+                        {
+                            button.grab_focus();
+                        }
+                    }
+                }
+            });
+        });
+        let dialog_weak = dialog.downgrade();
+        entry.connect_stop_search(move |_| {
+            if let Some(dialog) = dialog_weak.upgrade() {
+                dialog.close();
+            }
+        });
         let ids = Rc::new(RefCell::new(Vec::<&'static str>::new()));
         let populate = {
             let weak = Rc::downgrade(self);
             let entry = entry.downgrade();
             let list = list.downgrade();
             let ids = ids.clone();
+            let feedback = feedback.downgrade();
             Rc::new(move || {
                 let (Some(ui), Some(entry), Some(list)) =
                     (weak.upgrade(), entry.upgrade(), list.upgrade())
@@ -585,11 +638,18 @@ impl Workspace {
                     list.append(&row);
                 }
                 list.select_row(list.row_at_index(0).as_ref());
+                if let Some(feedback) = feedback.upgrade() {
+                    feedback.set_text(if ids.borrow().is_empty() {
+                        "No matching actions"
+                    } else {
+                        "↑ ↓ select · Enter runs an available action · Escape closes"
+                    });
+                }
             })
         };
         populate();
         let repopulate = populate.clone();
-        entry.connect_search_changed(move |_| repopulate());
+        entry.connect_changed(move |_| repopulate());
         let run = {
             let weak = Rc::downgrade(self);
             let dialog = dialog.downgrade();
@@ -613,6 +673,7 @@ impl Workspace {
                         feedback.set_text(&reason);
                     }
                 } else {
+                    dispatched.set(true);
                     dialog.close();
                     ui.dispatch(id);
                 }
@@ -623,6 +684,7 @@ impl Workspace {
         let run_row = run;
         list.connect_row_activated(move |_, _| run_row());
         let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let list_weak = list.downgrade();
         let dialog_weak = dialog.downgrade();
         let scroll_weak = scroll.downgrade();
@@ -662,8 +724,11 @@ impl Workspace {
             glib::Propagation::Proceed
         });
         dialog.add_controller(keys);
+        let previous = self.inspector_transition.replace(true);
+        self.cancel_inspector_input();
         dialog.present();
         entry.grab_focus();
+        self.inspector_transition.set(previous);
     }
     pub(super) fn help_dialog(self: &Rc<Self>) {
         let (dialog, content, _) = self.workflow_window("Keyboard shortcuts and help", 760, 640);

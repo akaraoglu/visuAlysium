@@ -524,7 +524,8 @@ fn type_filter(
         .filter(|s| {
             s.is_mapped()
                 && s.is_visible()
-                && s.placeholder_text().as_deref() == Some("Filter filenames")
+                && s.widget_name() == "browser-search"
+                && s.placeholder_text().as_deref() == Some("Search")
         })
         .collect();
     evidence.phase(

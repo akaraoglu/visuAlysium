@@ -6,13 +6,15 @@ pub(crate) mod thumbnail_worker;
 pub(crate) mod viewing;
 // Document lane preserves first-frame ordering independently of optional Browser work.
 use crate::{
-    canvas::DisplayFrame,
+    canvas::{DisplayFrame, MAX_DISPLAY_BYTES},
     editor::{self, Session},
+    view::RenderRegion,
 };
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
+    task::{Poll, Waker},
     thread,
 };
 use visualysium_core::*;
@@ -53,7 +55,7 @@ pub(crate) fn loading_publication(identity: &FrameIdentity, dimensions: [u32; 2]
     }
 }
 
-fn loading_stage(stage: &str, started: std::time::Instant) {
+pub(crate) fn loading_stage(stage: &str, started: std::time::Instant) {
     if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
         eprintln!(
             "open_probe stage={stage} us={}",
@@ -102,6 +104,7 @@ pub enum Opened {
         frame: DisplayFrame,
         dimensions: [u32; 2],
         reason: String,
+        opened_file: Option<viewing::FileStamp>,
     },
 }
 pub struct PreparedExport {
@@ -123,6 +126,10 @@ pub enum Task {
         prepared: Option<Arc<PreparedMask>>,
     },
     Open(PathBuf),
+    OpenFallback {
+        path: PathBuf,
+        stamp: viewing::FileStamp,
+    },
     ViewOpen {
         path: PathBuf,
         edge: u32,
@@ -213,20 +220,698 @@ pub struct Finished {
     pub completion: Completion,
 }
 pub struct Worker {
+    wake: CompletionWake,
     send: Option<mpsc::SyncSender<Job>>,
     receive: mpsc::Receiver<Finished>,
     pending: VecDeque<Job>,
     active: Option<ActiveJob>,
     handle: Option<thread::JoinHandle<()>>,
+    views: ViewPool,
+}
+#[derive(Clone, Default)]
+pub(crate) struct CompletionWake(Arc<Mutex<(bool, Option<Waker>)>>);
+
+impl CompletionWake {
+    pub(crate) fn signal(&self) {
+        let waker = {
+            let mut ready = self.0.lock().expect("completion notification");
+            ready.0 = true;
+            ready.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn notification(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let wake = self.clone();
+        std::future::poll_fn(move |context| {
+            let mut ready = wake.0.lock().expect("completion notification");
+            if std::mem::take(&mut ready.0) {
+                Poll::Ready(())
+            } else {
+                ready.1 = Some(context.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
 }
 struct ActiveJob {
     tab: TabId,
     cancel: CancelToken,
-    warm_fit: Option<(PathBuf, u32)>,
+    kind: u8,
+    fit: Option<(PathBuf, u32)>,
+    adopted: Option<Job>,
+    retries: u8,
+    contended: bool,
+}
+
+impl ActiveJob {
+    fn new(job: &Job, kind: u8) -> Self {
+        let fit = fit_key(&job.task).map(|(path, edge)| (path.to_owned(), edge));
+        Self {
+            tab: job.tab,
+            cancel: job.cancel.clone(),
+            kind,
+            fit,
+            adopted: None,
+            retries: 0,
+            contended: false,
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+        if let Some(job) = &self.adopted {
+            job.cancel.cancel();
+        }
+    }
+}
+
+const INTERACTIVE: u8 = 0;
+const PANE_OPEN: u8 = 1;
+const PANE_REFRESH: u8 = 2;
+const WARM: u8 = 3;
+
+fn view_kind(task: &Task) -> Option<u8> {
+    match task {
+        Task::ViewOpen {
+            use_warm_fit: true, ..
+        } => Some(INTERACTIVE),
+        Task::ViewOpen { .. } | Task::ViewDetail { opening: true, .. } => Some(PANE_OPEN),
+        Task::ViewDetail { .. } => Some(PANE_REFRESH),
+        Task::WarmFit { .. } => Some(WARM),
+        _ => None,
+    }
+}
+
+fn fit_key(task: &Task) -> Option<(&Path, u32)> {
+    match task {
+        Task::WarmFit { path, edge } | Task::ViewOpen { path, edge, .. } => Some((path, *edge)),
+        _ => None,
+    }
+}
+
+struct ViewPool {
+    pending: VecDeque<PendingView>,
+    lanes: Vec<ViewLane>,
+    warm_edge: Option<u32>,
+    decoded: Arc<Mutex<viewing::DecodedPhotos>>,
+    resources: limits::Resources,
+}
+
+struct PendingView {
+    job: Job,
+    retries: u8,
+}
+
+impl PendingView {
+    fn serial_retry(&self) -> bool {
+        self.retries > 0
+    }
+}
+
+struct ViewLane {
+    send: Option<mpsc::SyncSender<Job>>,
+    receive: mpsc::Receiver<ViewDone>,
+    active: Option<ActiveJob>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+enum ViewDone {
+    Finished(Finished),
+    BufferBytes(Job),
+    Fallback(Job),
+    WarmResult(Option<Box<viewing::ViewedPhoto>>),
+}
+
+#[cfg(all(test, debug_assertions))]
+type JpegProbe = Arc<dyn Fn(TabId) + Send + Sync>;
+
+impl ViewPool {
+    fn foreground_lanes(count: usize) -> usize {
+        2.min(count.saturating_sub(1))
+    }
+
+    fn warm_lanes(count: usize) -> usize {
+        4.min(count - Self::foreground_lanes(count))
+    }
+
+    fn resources() -> limits::Resources {
+        limits::Resources::new(768 << 20, 640 << 20, 1, viewing::VIEW_UI_BYTES)
+            .expect("shared View budgets")
+    }
+
+    fn decode_limits(
+        resources: &limits::Resources,
+        foreground_lanes: usize,
+        warm_lanes: usize,
+    ) -> (ResourceLimits, Vec<ResourceLimits>) {
+        resources
+            .decode
+            .configure(foreground_lanes)
+            .expect("foreground decode permits");
+        let mut warm = resources.clone();
+        let warm_limits = (0..warm_lanes)
+            .map(|index| {
+                // Core permits at most two decodes per semaphore. Share the
+                // byte pools across both semaphore groups.
+                if index % 2 == 0 {
+                    warm.decode = limits::Resources::new(1, 1, 1, 1)
+                        .expect("WarmFit decode semaphore")
+                        .decode;
+                    warm.decode
+                        .configure((warm_lanes - index).min(2))
+                        .expect("WarmFit decode permits");
+                }
+                ResourceLimits::new(32_000_000, 512 << 20, 96 << 20)
+                    .expect("warm decode limits")
+                    .with_resources(warm.clone())
+            })
+            .collect();
+        (
+            ResourceLimits::default().with_resources(resources.clone()),
+            warm_limits,
+        )
+    }
+
+    fn new(wake: CompletionWake) -> Self {
+        let count = thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(2, 8);
+        Self::spawn(
+            count,
+            wake,
+            #[cfg(all(test, debug_assertions))]
+            None,
+        )
+    }
+
+    fn spawn(
+        count: usize,
+        wake: CompletionWake,
+        #[cfg(all(test, debug_assertions))] jpeg_probe: Option<JpegProbe>,
+    ) -> Self {
+        let fits = Arc::new(Mutex::new(viewing::WarmFits::default()));
+        let decoded = Arc::new(Mutex::new(viewing::DecodedPhotos::default()));
+        let resources = Self::resources();
+        let (foreground_limits, warm_limits) = Self::decode_limits(
+            &resources,
+            Self::foreground_lanes(count),
+            Self::warm_lanes(count),
+        );
+        let lanes = (0..count)
+            .map(|index| {
+                let wake = wake.clone();
+                let (send, jobs) = mpsc::sync_channel::<Job>(1);
+                let (finish, receive) = mpsc::sync_channel(1);
+                let (fits, decoded) = (fits.clone(), decoded.clone());
+                let warm_limits = index
+                    .checked_sub(Self::foreground_lanes(count))
+                    .and_then(|index| warm_limits.get(index))
+                    .cloned();
+                let foreground_limits = foreground_limits.clone();
+                #[cfg(all(test, debug_assertions))]
+                let jpeg_probe = jpeg_probe.clone();
+                let handle = thread::Builder::new()
+                    .name(format!("view-decode-{index}"))
+                    .spawn(move || {
+                        while let Ok(job) = jobs.recv() {
+                            #[cfg(all(test, debug_assertions))]
+                            if let Some(probe) = jpeg_probe.clone() {
+                                let tab = job.tab;
+                                ViewingRaster::probe_next_compact_jpeg_decode(move || probe(tab));
+                            }
+                            if finish
+                                .send(Self::decode(
+                                    job,
+                                    &fits,
+                                    &decoded,
+                                    &foreground_limits,
+                                    warm_limits.as_ref(),
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            wake.signal();
+                        }
+                    })
+                    .expect("view decode thread");
+                ViewLane {
+                    send: Some(send),
+                    receive,
+                    active: None,
+                    handle: Some(handle),
+                }
+            })
+            .collect();
+        Self {
+            lanes,
+            pending: VecDeque::new(),
+            warm_edge: None,
+            decoded,
+            resources,
+        }
+    }
+
+    fn decode(
+        job: Job,
+        fits: &Mutex<viewing::WarmFits>,
+        decoded: &Mutex<viewing::DecodedPhotos>,
+        foreground_limits: &ResourceLimits,
+        warm_limits: Option<&ResourceLimits>,
+    ) -> ViewDone {
+        let started = std::time::Instant::now();
+        let completion = match &job.task {
+            Task::ViewOpen {
+                path,
+                edge,
+                use_warm_fit,
+            } => {
+                let result = viewing::WarmFits::pooled_open(
+                    fits,
+                    path,
+                    *edge,
+                    *use_warm_fit,
+                    foreground_limits,
+                    &job.cancel,
+                );
+                loading_stage("viewer_open", started);
+                match result {
+                    Ok(Ok(photo)) => {
+                        Self::opened(Box::new(photo), decoded, *use_warm_fit, &job.cancel)
+                    }
+                    Ok(Err(stamp)) => {
+                        return ViewDone::Fallback(Job {
+                            task: Task::OpenFallback {
+                                path: path.clone(),
+                                stamp,
+                            },
+                            ..job
+                        })
+                    }
+                    Err(viewing::ViewError::BufferBytes) => return ViewDone::BufferBytes(job),
+                    Err(viewing::ViewError::Other(error)) => Completion::Open(Err(error)),
+                }
+            }
+            Task::ViewDetail {
+                source,
+                region,
+                opening,
+            } => {
+                let cached = decoded.lock().expect("decoded cache").get(source);
+                if cached.is_some() {
+                    loading_stage("viewer_decoded_cache_hit", started);
+                }
+                let result =
+                    viewing::detail(source, *region, cached, foreground_limits, &job.cancel).map(
+                        |detail| {
+                            if let Some(pixels) =
+                                detail.decoded.filter(|_| job.cancel.check().is_ok())
+                            {
+                                decoded
+                                    .lock()
+                                    .expect("decoded cache")
+                                    .remember(source, pixels);
+                            }
+                            detail.frame
+                        },
+                    );
+                loading_stage(
+                    if *opening {
+                        "comparison_open_detail"
+                    } else {
+                        "viewer_detail"
+                    },
+                    started,
+                );
+                let result = match result {
+                    Ok(frame) => Ok(frame),
+                    Err(viewing::ViewError::BufferBytes) => return ViewDone::BufferBytes(job),
+                    Err(viewing::ViewError::Other(error)) => Err(error),
+                };
+                Completion::ViewDetail {
+                    region: *region,
+                    result,
+                }
+            }
+            Task::WarmFit { path, edge } => {
+                let photo = viewing::WarmFits::pooled_open(
+                    fits,
+                    path,
+                    *edge,
+                    true,
+                    warm_limits.expect("warm lane"),
+                    &job.cancel,
+                )
+                .ok()
+                .and_then(Result::ok);
+                if photo.is_some() {
+                    loading_stage("viewer_warm_fit", started);
+                }
+                return ViewDone::WarmResult(photo.map(Box::new));
+            }
+            _ => unreachable!("document lane"),
+        };
+        ViewDone::Finished(Finished {
+            tab: job.tab,
+            ticket: job.ticket,
+            completion,
+        })
+    }
+
+    fn opened(
+        mut photo: Box<viewing::ViewedPhoto>,
+        decoded: &Mutex<viewing::DecodedPhotos>,
+        interactive: bool,
+        cancel: &CancelToken,
+    ) -> Completion {
+        if let Some(pixels) = photo.decoded.take().filter(|_| cancel.check().is_ok()) {
+            let mut decoded = decoded.lock().expect("decoded cache");
+            if interactive {
+                decoded.retain_folder(&photo.source.path);
+            }
+            decoded.remember(&photo.source, pixels);
+        }
+        Completion::Open(Ok(Opened::Viewing(photo)))
+    }
+
+    fn enqueue(&mut self, job: Job) -> Result<(), (Box<Job>, String)> {
+        let priority = Self::priority(&job);
+        self.cancel_tab(job.tab);
+        if let Task::ViewOpen {
+            path,
+            edge,
+            use_warm_fit: true,
+        } = &job.task
+        {
+            if self.warm_edge.is_some_and(|old| old != *edge) {
+                self.cancel_warm_fit();
+            }
+            if let Some(active) = self
+                .lanes
+                .iter_mut()
+                .filter_map(|lane| lane.active.as_mut())
+                .find(|active| {
+                    active.kind == WARM
+                        && active.cancel.check().is_ok()
+                        && job.cancel.check().is_ok()
+                        && active
+                            .fit
+                            .as_ref()
+                            .is_some_and(|fit| fit.0 == *path && fit.1 == *edge)
+                })
+            {
+                active.tab = job.tab;
+                active.kind = INTERACTIVE;
+                active.adopted = Some(job);
+                return Ok(());
+            }
+            self.pending.retain(|pending| {
+                let pending = &pending.job;
+                let duplicate = matches!(pending.task, Task::WarmFit { .. })
+                    && fit_key(&pending.task) == Some((path.as_path(), *edge));
+                if duplicate {
+                    pending.cancel.cancel();
+                }
+                !duplicate
+            });
+        } else if priority == PANE_OPEN {
+            self.cancel_warm_fit();
+        }
+        let limit = if priority == INTERACTIVE { 16 } else { 15 };
+        // The five-entry itinerary has its own bound.
+        if self
+            .pending
+            .iter()
+            .filter(|pending| Self::priority(&pending.job) != WARM)
+            .count()
+            >= limit
+        {
+            return Err((
+                Box::new(job),
+                "Viewer queue is full. Wait for a decode and retry.".into(),
+            ));
+        }
+        Self::insert_pending(&mut self.pending, job);
+        self.dispatch();
+        Ok(())
+    }
+
+    fn insert_pending(pending: &mut VecDeque<PendingView>, job: Job) {
+        let priority = Self::priority(&job);
+        let index = pending
+            .iter()
+            .position(|old| !old.serial_retry() && Self::priority(&old.job) > priority)
+            .unwrap_or(pending.len());
+        pending.insert(index, PendingView { job, retries: 0 });
+    }
+
+    fn priority(job: &Job) -> u8 {
+        if matches!(job.task, Task::ViewDetail { .. }) && job.tab < (1 << 63) {
+            INTERACTIVE
+        } else {
+            view_kind(&job.task).expect("read-only task")
+        }
+    }
+
+    fn dispatch(&mut self) {
+        // A serial retry owns the lanes until its completion is collected.
+        if self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.active.as_ref())
+            .any(|active| active.retries > 0)
+        {
+            return;
+        }
+        let mut active_count = self
+            .lanes
+            .iter()
+            .filter(|lane| lane.active.is_some())
+            .count();
+        let reserved = Self::foreground_lanes(self.lanes.len());
+        let warm_slots = reserved..reserved + Self::warm_lanes(self.lanes.len());
+        for (index, lane) in self.lanes.iter_mut().enumerate() {
+            if lane.active.is_some() {
+                continue;
+            }
+            let Some(send) = &lane.send else { continue };
+            let Some(pending) = self.pending.front() else {
+                break;
+            };
+            if pending.serial_retry() && active_count > 0 {
+                break;
+            }
+            let kind = Self::priority(&pending.job);
+            if kind == WARM {
+                if self.resources.cpu.used() > 512 << 20
+                    || self.resources.scratch.used() > 448 << 20
+                {
+                    break;
+                }
+                if !warm_slots.contains(&index) {
+                    continue;
+                }
+            }
+            let PendingView { job, retries } = self.pending.pop_front().expect("pending job");
+            let mut active = ActiveJob::new(&job, kind);
+            active.retries = retries;
+            match send.try_send(job) {
+                Ok(()) => {
+                    lane.active = Some(active);
+                    active_count += 1;
+                    if retries > 0 {
+                        break;
+                    }
+                }
+                Err(mpsc::TrySendError::Full(job)) => {
+                    self.pending.push_front(PendingView { job, retries });
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => lane.send = None,
+            }
+        }
+        if active_count >= 2 {
+            for active in self
+                .lanes
+                .iter_mut()
+                .filter_map(|lane| lane.active.as_mut())
+            {
+                active.contended = true;
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Option<ViewDone> {
+        for index in 0..self.lanes.len() {
+            let lane = &mut self.lanes[index];
+            if let Some(active) = &lane.active {
+                if active
+                    .adopted
+                    .as_ref()
+                    .is_some_and(|job| job.cancel.check().is_err())
+                {
+                    active.cancel();
+                }
+            }
+            if let Ok(done) = lane.receive.try_recv() {
+                let active = lane.active.take().expect("completed view job");
+                if active.cancel.check().is_err() {
+                    continue;
+                }
+                if let ViewDone::WarmResult(photo) = done {
+                    if let Some(job) = active.adopted {
+                        let photo = photo.filter(|photo| {
+                            viewing::FileStamp::read(&photo.source.path) == Some(photo.source.stamp)
+                        });
+                        if job.cancel.check().is_err() {
+                            continue;
+                        }
+                        if let Some(photo) = photo {
+                            return Some(ViewDone::Finished(Finished {
+                                tab: job.tab,
+                                ticket: job.ticket,
+                                completion: Self::opened(photo, &self.decoded, true, &job.cancel),
+                            }));
+                        }
+                        // Retry as foreground if the file changed or the warm
+                        // attempt could not produce a Fit under its limits.
+                        Self::insert_pending(&mut self.pending, job);
+                    }
+                } else if let ViewDone::BufferBytes(job) = done {
+                    if active.retries == 0 && active.contended {
+                        for warm in self.lanes.iter().filter_map(|lane| lane.active.as_ref()) {
+                            if warm.kind == WARM {
+                                warm.cancel();
+                            }
+                        }
+                        self.pending.push_front(PendingView { job, retries: 1 });
+                    } else {
+                        let error = CoreError::ResourceLimit(LimitKind::BufferBytes).to_string();
+                        let completion = match job.task {
+                            Task::ViewOpen { .. } => Completion::Open(Err(error)),
+                            Task::ViewDetail { region, .. } => Completion::ViewDetail {
+                                region,
+                                result: Err(error),
+                            },
+                            _ => unreachable!("foreground view task"),
+                        };
+                        return Some(ViewDone::Finished(Finished {
+                            tab: job.tab,
+                            ticket: job.ticket,
+                            completion,
+                        }));
+                    }
+                } else {
+                    return Some(done);
+                }
+            }
+        }
+        self.dispatch();
+        None
+    }
+
+    fn warm_fit(&mut self, mut paths: Vec<PathBuf>, edge: u32) {
+        paths.truncate(5);
+        let mut previous = self.pending.split_off(
+            self.pending
+                .iter()
+                .position(|pending| matches!(pending.job.task, Task::WarmFit { .. }))
+                .unwrap_or(self.pending.len()),
+        );
+        for active in self.lanes.iter().filter_map(|lane| lane.active.as_ref()) {
+            if active.kind == WARM
+                && !active
+                    .fit
+                    .as_ref()
+                    .is_some_and(|(path, old_edge)| *old_edge == edge && paths.contains(path))
+            {
+                active.cancel();
+            }
+        }
+        for path in paths {
+            let key = Some((path.as_path(), edge));
+            let already_scheduled = self
+                .lanes
+                .iter()
+                .filter_map(|lane| lane.active.as_ref())
+                .any(|active| {
+                    active.cancel.check().is_ok()
+                        && active
+                            .fit
+                            .as_ref()
+                            .map(|(path, edge)| (path.as_path(), *edge))
+                            == key
+                })
+                || self
+                    .pending
+                    .iter()
+                    .any(|pending| fit_key(&pending.job.task) == key);
+            if !already_scheduled {
+                let prior = previous
+                    .iter()
+                    .position(|pending| fit_key(&pending.job.task) == key);
+                let pending = prior
+                    .and_then(|index| previous.remove(index))
+                    .unwrap_or_else(|| PendingView {
+                        job: Job {
+                            tab: 0,
+                            ticket: 0,
+                            cancel: CancelToken::default(),
+                            task: Task::WarmFit { path, edge },
+                        },
+                        retries: 0,
+                    });
+                self.pending.push_back(pending);
+            }
+        }
+        for pending in previous {
+            pending.job.cancel.cancel();
+        }
+        self.warm_edge = Some(edge);
+        self.dispatch();
+    }
+
+    fn cancel_warm_fit(&mut self) {
+        self.cancel_tab(0);
+        self.warm_edge = None;
+    }
+
+    fn cancel_tab(&mut self, tab: TabId) {
+        self.pending.retain(|pending| {
+            let job = &pending.job;
+            if job.tab == tab {
+                job.cancel.cancel();
+            }
+            job.tab != tab
+        });
+        for active in self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.active.as_ref())
+            .filter(|active| active.tab == tab)
+        {
+            active.cancel();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.pending.clear();
+        for lane in &mut self.lanes {
+            if let Some(active) = &lane.active {
+                active.cancel();
+            }
+            lane.send.take();
+            let (_, empty) = mpsc::sync_channel(1);
+            lane.receive = empty;
+        }
+    }
 }
 
 impl Worker {
     pub fn new() -> Self {
+        let wake = CompletionWake::default();
         let (send, receive_job) = mpsc::sync_channel::<Job>(1);
         let (finish, receive) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
@@ -247,9 +932,6 @@ impl Worker {
                 let scratch = MemoryBlobStore::spill_in(&std::env::temp_dir(), 32 << 20, 2 << 30, ResourceLimits::default().resources().clone());
                 let owned_directory = scratch.as_ref().ok().and_then(MemoryBlobStore::directory);
                 let mut selection_summaries: VecDeque<(StateId,crate::selection::Coverage)>=VecDeque::new();
-                let mut warm_fits = viewing::WarmFits::default();
-                let mut decoded_photos = viewing::DecodedPhotos::default();
-                let mut fit_renderer = viewing::FitRenderer::new();
                 while let Ok(job) = receive_job.recv() {
                     let completion = match job.task {
                         Task::Selection { identity, snapshot, request, preview } => {
@@ -284,55 +966,14 @@ impl Worker {
                             loading_stage("worker_open", started);
                             Completion::Open(result)
                         },
-                        Task::ViewOpen { path, edge, use_warm_fit: viewer_open } => {
+                        Task::OpenFallback { path, stamp } => {
                             let started = std::time::Instant::now();
-                            let result = warm_fits.open(&path, edge, viewer_open, &mut fit_renderer, &job.cancel).and_then(|image| {
-                                if let Some(mut image) = image {
-                                    job.cancel.check().map_err(|error| error.to_string())?;
-                                    if viewer_open {
-                                        decoded_photos.retain_folder(&path);
-                                    }
-                                    if let Some(pixels) = image.decoded.take() {
-                                        decoded_photos.remember(&image.source, pixels);
-                                    }
-                                    Ok(Opened::Viewing(Box::new(image)))
-                                } else {
-                                    open(&path, &job.cancel)
-                                }
-                            });
-                            loading_stage("viewer_open", started);
+                            let result = open_fallback(&path, stamp, &job.cancel);
+                            loading_stage("worker_open", started);
                             Completion::Open(result)
-                        }
-                        Task::WarmFit { path, edge } => {
-                            let started = std::time::Instant::now();
-                            warm_fits.warm(&path, edge, &job.cancel);
-                            if job.cancel.check().is_err() {
-                                loading_stage("viewer_warm_fit_cancelled", started);
-                            }
-                            Completion::WarmFit
-                        }
-                        Task::ViewDetail { source, region, opening } => {
-                            let started = std::time::Instant::now();
-                            let cached = decoded_photos.get(&source);
-                            if cached.is_some() {
-                                loading_stage("viewer_decoded_cache_hit", started);
-                            }
-                            let result = viewing::detail(&source, region, cached, &job.cancel).map(|mut detail| {
-                                if let Some(pixels) = detail.decoded.take() {
-                                    decoded_photos.remember(&source, pixels);
-                                }
-                                detail.frame
-                            });
-                            loading_stage(
-                                if opening { "comparison_open_detail" } else { "viewer_detail" },
-                                started,
-                            );
-                            Completion::ViewDetail { region, result }
-                        }
-                        Task::PrepareViewing(source) => {
-                            decoded_photos.remove(&source.path);
-                            Completion::PrepareViewing(prepare_viewing(&source, &job.cancel))
-                        }
+                        },
+                        Task::ViewOpen { .. } | Task::WarmFit { .. } | Task::ViewDetail { .. } => unreachable!("read-only lane"),
+                        Task::PrepareViewing(source) => Completion::PrepareViewing(prepare_viewing(&source, &job.cancel)),
                         Task::New(w, h) => Completion::Open(
                             editor::blank(w, h)
                                 .map(|s| Opened::Editable(Box::new(s)))
@@ -398,6 +1039,8 @@ impl Worker {
             })
             .expect("desktop worker thread");
         Self {
+            views: ViewPool::new(wake.clone()),
+            wake,
             send: Some(send),
             receive,
             pending: VecDeque::new(),
@@ -405,17 +1048,16 @@ impl Worker {
             handle: Some(handle),
         }
     }
+    pub(crate) fn notification(&self) -> impl std::future::Future<Output = ()> + use<> {
+        self.wake.notification()
+    }
     pub fn enqueue(&mut self, job: Job) -> Result<(), String> {
         self.try_enqueue(job).map_err(|(_, error)| error)
     }
     /// A rejected side-effect job returns its coordinator to the GTK owner.
     pub fn try_enqueue(&mut self, job: Job) -> Result<(), (Box<Job>, String)> {
-        if !matches!(job.task, Task::WarmFit { .. }) {
-            let keep = match &job.task {
-                Task::ViewOpen { path, edge, .. } => Some((path.as_path(), *edge)),
-                _ => None,
-            };
-            self.preempt_warm_fit(keep);
+        if view_kind(&job.task).is_some() {
+            return self.views.enqueue(job);
         }
         if matches!(job.task, Task::SelectionDisplay { .. }) {
             self.pending.retain(|old| {
@@ -436,27 +1078,13 @@ impl Worker {
                 !remove
             });
         }
-        if matches!(job.task, Task::ViewDetail { .. }) {
-            self.pending.retain(|old| {
-                let remove = old.tab == job.tab && matches!(old.task, Task::ViewDetail { .. });
-                if remove {
-                    old.cancel.cancel();
-                }
-                !remove
-            });
-        }
         if self.pending.len() >= 16 {
             return Err((
                 Box::new(job),
                 "Background queue is full. Wait for an operation to finish and retry.".into(),
             ));
         }
-        if matches!(job.task, Task::ViewDetail { opening: true, .. }) {
-            // Finish this pane while the opening decode is still in hand.
-            self.pending.push_front(job);
-        } else {
-            self.pending.push_back(job);
-        }
+        self.pending.push_back(job);
         self.dispatch();
         Ok(())
     }
@@ -466,15 +1094,7 @@ impl Worker {
         }
         if self.active.is_none() {
             if let Some(job) = self.pending.pop_front() {
-                let warm_fit = match &job.task {
-                    Task::WarmFit { path, edge } => Some((path.clone(), *edge)),
-                    _ => None,
-                };
-                let active = ActiveJob {
-                    tab: job.tab,
-                    cancel: job.cancel.clone(),
-                    warm_fit,
-                };
+                let active = ActiveJob::new(&job, 0);
                 match self.send.as_ref().expect("live sender").try_send(job) {
                     Ok(()) => self.active = Some(active),
                     Err(mpsc::TrySendError::Full(job)) => self.pending.push_front(job),
@@ -492,67 +1112,67 @@ impl Worker {
         if result.is_none() {
             self.dispatch();
         }
-        result
-    }
-    pub(crate) fn warm_fit(&mut self, paths: Vec<PathBuf>, edge: u32) -> bool {
-        if paths.is_empty() || self.active.is_some() || !self.pending.is_empty() {
-            return false;
+        if result.is_some() {
+            return result;
         }
-        self.pending.extend(paths.into_iter().map(|path| Job {
-            tab: 0,
-            ticket: 0,
-            cancel: CancelToken::default(),
-            task: Task::WarmFit { path, edge },
-        }));
-        self.dispatch();
-        true
-    }
-    pub(crate) fn cancel_warm_fit(&mut self) {
-        self.preempt_warm_fit(None);
-    }
-    fn preempt_warm_fit(&mut self, keep: Option<(&Path, u32)>) {
-        self.pending
-            .retain(|job| !matches!(job.task, Task::WarmFit { .. }));
-        let keep = match self.pending.front().map(|job| &job.task) {
-            Some(Task::ViewOpen { path, edge, .. }) => Some((path.as_path(), *edge)),
-            Some(_) => None,
-            None => keep,
-        };
-        if let Some(active) = &self.active {
-            if active
-                .warm_fit
-                .as_ref()
-                .is_some_and(|(path, edge)| Some((path.as_path(), *edge)) != keep)
-            {
-                active.cancel.cancel();
+        while let Some(done) = self.views.poll() {
+            match done {
+                ViewDone::Finished(done) => return Some(done),
+                ViewDone::WarmResult(_) => unreachable!("warm result handled by ViewPool"),
+                ViewDone::BufferBytes(..) => unreachable!("resource error handled by ViewPool"),
+                ViewDone::Fallback(job) => {
+                    let (tab, ticket) = (job.tab, job.ticket);
+                    if let Err(error) = self.enqueue(job) {
+                        return Some(Finished {
+                            tab,
+                            ticket,
+                            completion: Completion::Open(Err(error)),
+                        });
+                    }
+                }
             }
         }
+        None
+    }
+    pub(crate) fn warm_fit(&mut self, paths: Vec<PathBuf>, edge: u32) {
+        self.views.warm_fit(paths, edge);
+    }
+    pub(crate) fn cancel_warm_fit(&mut self) {
+        self.views.cancel_warm_fit();
     }
     pub fn cancel_tab(&mut self, tab: TabId) {
+        self.views.cancel_tab(tab);
         for j in self.pending.iter().filter(|j| j.tab == tab) {
             j.cancel.cancel();
         }
         self.pending.retain(|j| j.tab != tab);
         if let Some(active) = &self.active {
             if active.tab == tab {
-                active.cancel.cancel();
+                active.cancel();
             }
         }
     }
     pub fn shutdown(&mut self) {
+        self.views.shutdown();
         for j in &self.pending {
             j.cancel.cancel();
         }
         self.pending.clear();
         if let Some(active) = &self.active {
-            active.cancel.cancel();
+            active.cancel();
         }
         self.send.take();
         let (_, empty) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.receive, empty));
+        self.wake.signal();
     }
     pub fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
+            && self.views.lanes.iter().all(|lane| {
+                lane.handle
+                    .as_ref()
+                    .is_none_or(|handle| handle.is_finished())
+            })
     }
 }
 impl Default for Worker {
@@ -562,18 +1182,7 @@ impl Default for Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        for j in &self.pending {
-            j.cancel.cancel();
-        }
-        if let Some(active) = &self.active {
-            active.cancel.cancel();
-        }
-        self.send.take();
-        // Dropping the completion receiver first releases a worker waiting to
-        // publish. The worker exits and drops its renderer after cancellation.
-        let (_, empty) = mpsc::sync_channel(1);
-        let old = std::mem::replace(&mut self.receive, empty);
-        drop(old);
+        self.shutdown();
         // Dropping JoinHandle detaches; GTK must never wait for native I/O.
         self.handle.take();
     }
@@ -592,6 +1201,8 @@ fn open_with_limits(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("vlys"));
     if native {
+        let stamp = viewing::FileStamp::read(path);
+        let accepted_stamp = || stamp.filter(|_| viewing::FileStamp::read(path) == stamp);
         let blobs = MemoryBlobStore::default();
         match load_native(path, &LoadOptions::default(), &blobs, cancel) {
             Ok(project) => {
@@ -605,13 +1216,15 @@ fn open_with_limits(
                     .records()
                     .flat_map(|source| source.typed_provenance().warnings.iter().cloned())
                     .collect();
-                Ok(Opened::Editable(Box::new(Session::new(
+                let mut session = Session::new(
                     project.document,
                     saves,
                     options,
                     warnings,
                     "Native project · authoritative float sources and history".into(),
-                ))))
+                );
+                session.opened_file = accepted_stamp();
+                Ok(Opened::Editable(Box::new(session)))
             }
             Err(FormatError::Unsupported(reason)) => {
                 let preview =
@@ -619,14 +1232,35 @@ fn open_with_limits(
                         .map_err(|e| format!("{reason}; convenience preview: {e}"))?;
                 let dimensions = [preview.width, preview.height];
                 let frame = preview_frame(preview.png.as_ref())?;
-                Ok(Opened::ReadOnly {frame,dimensions,reason:format!("Read-only convenience preview · {reason}. Editable document semantics are unavailable; saving and editing are disabled.")})
+                Ok(Opened::ReadOnly {frame,dimensions,reason:format!("Read-only convenience preview · {reason}. Editable document semantics are unavailable; saving and editing are disabled."), opened_file: accepted_stamp()})
             }
             Err(e) => Err(e.to_string()),
         }
     } else {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        open_raster(file, cancel, limits).map(Opened::Editable)
+        let stamp = file.metadata().ok().map(viewing::FileStamp::from);
+        let mut session = open_raster(file, cancel, limits)?;
+        session.opened_file = stamp.filter(|_| viewing::FileStamp::read(path) == stamp);
+        Ok(Opened::Editable(session))
     }
+}
+
+fn open_fallback(
+    path: &Path,
+    stamp: viewing::FileStamp,
+    cancel: &CancelToken,
+) -> Result<Opened, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    stamp.validate(path, &file)?;
+    let result = open_raster(
+        file.try_clone().map_err(|e| e.to_string())?,
+        cancel,
+        ResourceLimits::default(),
+    );
+    stamp.validate(path, &file)?;
+    let mut session = result?;
+    session.opened_file = Some(stamp);
+    Ok(Opened::Editable(session))
 }
 
 fn prepare_viewing(
@@ -685,69 +1319,48 @@ fn thumbnail(
         limits::Resources::new(128 << 20, 64 << 20, 1, 32 << 20).map_err(|e| e.to_string())?,
     )
 }
-pub(super) fn thumbnail_with_resources(
+#[cfg(test)]
+fn thumbnail_with_resources(
     path: &Path,
     cancel: &CancelToken,
     resources: limits::Resources,
 ) -> Result<(DisplayFrame, [u32; 2], String), String> {
     cancel.check().map_err(|e| e.to_string())?;
     crate::browser::thumbnail_route(path)?;
-    // Native projects use their existing convenience preview; do not load the
-    // authoritative project just to decorate a Browser tile.
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("vlys"))
     {
-        let preview = load_native_preview(path, &LoadOptions::default(), &resources, cancel)
-            .map_err(|e| format!("Native thumbnail unavailable: {e}"))?;
-        let dimensions = [preview.width, preview.height];
-        use gtk::gdk_pixbuf::{prelude::*, PixbufLoader};
-        let _permit = resources
-            .decode
-            .acquire_cancel(cancel)
-            .map_err(|e| e.to_string())?;
-        let _scratch = resources
-            .scratch
-            .reserve(9 << 20)
-            .map_err(|e| e.to_string())?;
-        let _pixels = resources
-            .cpu
-            .reserve(512 * 512 * 4)
-            .map_err(|e| e.to_string())?;
-        let loader = PixbufLoader::new();
-        loader.connect_size_prepared(|loader, w, h| {
-            let factor = (256. / f64::from(w.max(h).max(1))).min(1.);
-            loader.set_size(
-                (f64::from(w) * factor).max(1.) as i32,
-                (f64::from(h) * factor).max(1.) as i32,
-            );
-        });
-        loader
-            .write(preview.png.as_ref())
-            .map_err(|e| e.to_string())?;
-        loader.close().map_err(|e| e.to_string())?;
-        let pixbuf = loader.pixbuf().ok_or("No native preview pixels")?;
-        cancel.check().map_err(|e| e.to_string())?;
-        return Ok((
-            pixbuf_frame_with_resources(&pixbuf, &resources, true)?,
-            dimensions,
-            "Native convenience preview · metadata unknown".into(),
-        ));
+        return native_thumbnail(path, cancel, &resources);
     }
     let limits = ResourceLimits::new(40_000_000, 768_000_000, 128_000_000)
         .map_err(|e| e.to_string())?
         .with_resources(resources.clone());
-    let preview = preview(
+    legacy_thumbnail(
         &mut std::fs::File::open(path).map_err(|e| e.to_string())?,
-        &ProfilePolicy::ExplicitDefaultSRgb,
         &limits,
         256,
         cancel,
     )
-    .map_err(|e| format!("Thumbnail unavailable: {e}"))?;
-    cancel.check().map_err(|e| e.to_string())?;
+    .map_err(|error| error.to_string())
+}
+fn legacy_thumbnail(
+    file: &mut dyn ReadSeek,
+    limits: &ResourceLimits,
+    edge: u32,
+    cancel: &CancelToken,
+) -> Result<(DisplayFrame, [u32; 2], String), FormatError> {
+    let preview = preview(
+        file,
+        &ProfilePolicy::ExplicitDefaultSRgb,
+        limits,
+        edge,
+        cancel,
+    )?;
+    cancel.check()?;
     Ok((
-        DisplayFrame::from_tile_with_resources(&preview.frame, &resources)?,
+        DisplayFrame::from_tile_with_resources(&preview.frame, limits.resources())
+            .map_err(FormatError::Io)?,
         preview.original_dimensions,
         format!(
             "{:?} · {}\n{}",
@@ -755,6 +1368,47 @@ pub(super) fn thumbnail_with_resources(
             preview.provenance.detail,
             preview.warnings.join("\n")
         ),
+    ))
+}
+fn native_thumbnail(
+    path: &Path,
+    cancel: &CancelToken,
+    resources: &limits::Resources,
+) -> Result<(DisplayFrame, [u32; 2], String), String> {
+    let preview = load_native_preview(path, &LoadOptions::default(), resources, cancel)
+        .map_err(|error| format!("Native thumbnail unavailable: {error}"))?;
+    let dimensions = [preview.width, preview.height];
+    use gtk::gdk_pixbuf::{prelude::*, PixbufLoader};
+    let _permit = resources
+        .decode
+        .acquire_cancel(cancel)
+        .map_err(|error| error.to_string())?;
+    let _scratch = resources
+        .scratch
+        .reserve(9 << 20)
+        .map_err(|error| error.to_string())?;
+    let _pixels = resources
+        .cpu
+        .reserve(512 * 512 * 4)
+        .map_err(|error| error.to_string())?;
+    let loader = PixbufLoader::new();
+    loader.connect_size_prepared(|loader, width, height| {
+        let factor = (256. / f64::from(width.max(height).max(1))).min(1.);
+        loader.set_size(
+            (f64::from(width) * factor).max(1.) as i32,
+            (f64::from(height) * factor).max(1.) as i32,
+        );
+    });
+    loader
+        .write(preview.png.as_ref())
+        .map_err(|error| error.to_string())?;
+    loader.close().map_err(|error| error.to_string())?;
+    let pixbuf = loader.pixbuf().ok_or("No native preview pixels")?;
+    cancel.check().map_err(|error| error.to_string())?;
+    Ok((
+        pixbuf_frame_with_resources(&pixbuf, resources, true)?,
+        dimensions,
+        "Native convenience preview · metadata unknown".into(),
     ))
 }
 fn preview_frame(bytes: &[u8]) -> Result<DisplayFrame, String> {
@@ -846,7 +1500,7 @@ fn render(
     }
     let stride = w as usize * 4;
     let size = stride * h as usize;
-    if size > crate::canvas::MAX_DISPLAY_BYTES {
+    if size > MAX_DISPLAY_BYTES {
         return Err("display frame budget exceeded".into());
     }
     let reservation = limits::Resources::default()
@@ -882,6 +1536,25 @@ fn render(
     display
 }
 
+pub(crate) fn opening_region(
+    current: [u32; 2],
+    opening: [u32; 2],
+    current_region: RenderRegion,
+) -> RenderRegion {
+    if current == opening {
+        return current_region;
+    }
+    // Keep a reusable reference in opening coordinates across zoom and pan.
+    let mut region = RenderRegion::full(opening);
+    let [width, height] = opening.map(u64::from);
+    while width.div_ceil(1 << region.mip) * height.div_ceil(1 << region.mip)
+        > (MAX_DISPLAY_BYTES / 4) as u64
+    {
+        region.mip += 1;
+    }
+    region
+}
+
 fn render_pair(
     renderer: &Renderer,
     current: &DocumentSnapshot,
@@ -899,7 +1572,16 @@ fn render_pair(
             {
                 frame.duplicate()
             } else {
-                render(renderer, opening, identity, cancel)
+                let current_canvas = current.state.canvas();
+                let opening_canvas = opening.state.canvas();
+                let mut reference =
+                    FrameIdentity::new(identity.tab, identity.serial, opening, None, identity.view);
+                reference.region = opening_region(
+                    [current_canvas.width, current_canvas.height],
+                    [opening_canvas.width, opening_canvas.height],
+                    identity.region,
+                );
+                render(renderer, opening, &reference, cancel)
             }
         })
         .transpose()?;
@@ -907,16 +1589,62 @@ fn render_pair(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_lane_wakes_a_waiting_consumer_without_polling() {
+        struct Notify(mpsc::Sender<()>);
+        impl std::task::Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        let (send, ready) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Notify(send)));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut worker = Worker::new();
+        let jpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+        for (ticket, use_warm_fit) in [false, true].into_iter().enumerate() {
+            let mut notification = std::pin::pin!(worker.notification());
+            assert!(std::future::Future::poll(notification.as_mut(), &mut context).is_pending());
+            worker
+                .enqueue(Job {
+                    tab: 1,
+                    ticket: ticket as u64,
+                    task: Task::ViewOpen {
+                        path: jpeg.clone(),
+                        edge: 1440,
+                        use_warm_fit,
+                    },
+                    cancel: CancelToken::default(),
+                })
+                .unwrap();
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(std::future::Future::poll(notification.as_mut(), &mut context).is_ready());
+            assert_eq!(worker.poll().unwrap().ticket, ticket as u64);
+        }
+    }
+
     fn controlled_worker() -> (Worker, mpsc::Receiver<Job>, mpsc::SyncSender<Finished>) {
         let (send, jobs) = mpsc::sync_channel(1);
         let (finish, receive) = mpsc::sync_channel(1);
         (
             Worker {
+                wake: CompletionWake::default(),
                 send: Some(send),
                 receive,
                 pending: VecDeque::new(),
                 active: None,
                 handle: None,
+                views: ViewPool {
+                    pending: VecDeque::new(),
+                    lanes: Vec::new(),
+                    warm_edge: None,
+                    decoded: Arc::default(),
+                    resources: ViewPool::resources(),
+                },
             },
             jobs,
             finish,
@@ -1143,69 +1871,547 @@ mod tests {
         }
     }
 
-    #[test]
-    fn foreground_open_keeps_only_an_exact_active_fit_warmup() {
-        for (path, edge, viewer_open, reused) in [
-            ("next.tiff", 1440, true, true),
-            ("next.tiff", 2560, true, false),
-            ("next.tiff", 1440, false, true),
-            ("previous.png", 1440, true, false),
-        ] {
-            let (mut worker, jobs, done) = controlled_worker();
-            assert!(worker.warm_fit(vec!["next.tiff".into(), "previous.png".into()], 1440));
-            let warming = jobs.try_recv().unwrap();
-            assert!(
-                matches!(warming.task, Task::WarmFit { path, .. } if path == Path::new("next.tiff"))
-            );
-            worker
-                .enqueue(Job {
-                    tab: 7,
-                    ticket: 0,
-                    cancel: CancelToken::default(),
-                    task: Task::ViewOpen {
-                        path: path.into(),
-                        edge,
-                        use_warm_fit: viewer_open,
-                    },
-                })
-                .unwrap();
-            assert_eq!(warming.cancel.check().is_ok(), reused);
-            assert_eq!(worker.pending.len(), 1);
+    struct ControlledViewLane {
+        jobs: mpsc::Receiver<Job>,
+        finish: mpsc::SyncSender<ViewDone>,
+    }
 
-            done.send(Finished {
-                tab: 0,
-                ticket: 0,
-                completion: Completion::WarmFit,
+    fn controlled_view_pool() -> (ViewPool, Vec<ControlledViewLane>) {
+        let mut jobs = Vec::new();
+        let lanes = (0..2)
+            .map(|_| {
+                let (send, receive_job) = mpsc::sync_channel(1);
+                let (finish, receive) = mpsc::sync_channel(1);
+                jobs.push(ControlledViewLane {
+                    jobs: receive_job,
+                    finish,
+                });
+                ViewLane {
+                    send: Some(send),
+                    receive,
+                    active: None,
+                    handle: None,
+                }
+            })
+            .collect();
+        (
+            ViewPool {
+                lanes,
+                pending: VecDeque::new(),
+                warm_edge: None,
+                decoded: Arc::default(),
+                resources: ViewPool::resources(),
+            },
+            jobs,
+        )
+    }
+
+    fn view_job(tab: TabId, ticket: u64, interactive: bool) -> Job {
+        Job {
+            tab,
+            ticket,
+            cancel: CancelToken::default(),
+            task: Task::ViewOpen {
+                path: "same.jpg".into(),
+                edge: 1440,
+                use_warm_fit: interactive,
+            },
+        }
+    }
+
+    fn wait_for_open(worker: &mut Worker, ticket: u64) -> Result<Opened, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(Finished {
+                ticket: actual,
+                completion: Completion::Open(result),
+                ..
+            }) = worker.poll()
+            {
+                assert_eq!(actual, ticket);
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "document open stalled"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn jpeg_decode_overlap_survives_document_setup_and_running_warm_fit() {
+        use std::time::Duration;
+
+        let mut worker = Worker::new();
+        worker
+            .enqueue(Job {
+                task: Task::New(1, 1),
+                ..view_job(1, 1, false)
             })
             .unwrap();
-            assert!(worker.poll().is_some());
-            assert!(worker.poll().is_none());
-            assert_eq!(jobs.try_recv().unwrap().tab, 7);
+        assert!(matches!(
+            wait_for_open(&mut worker, 1),
+            Ok(Opened::Editable(_))
+        ));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster");
+        let (entered, inside) = mpsc::channel();
+        worker.views.shutdown();
+        worker.views = ViewPool::spawn(
+            3,
+            worker.wake.clone(),
+            Some(Arc::new(move |tab| {
+                let (release, gate) = mpsc::channel();
+                if entered.send((tab, release)).is_ok() {
+                    let _ = gate.recv_timeout(Duration::from_secs(15));
+                }
+            })),
+        );
+        let wait_inside = |expected| {
+            let (tab, release) = inside
+                .recv_timeout(Duration::from_secs(3))
+                .expect("lane did not enter the Formats JPEG decode boundary");
+            assert_eq!(tab, expected);
+            release
+        };
+        worker.warm_fit(vec![root.join("baseline.jpg")], 1440);
+        let warm = wait_inside(0);
+        let mut foreground = Vec::new();
+        for (tab, name) in [(2, "baseline.jpg"), (3, "progressive.jpg")] {
+            worker
+                .enqueue(Job {
+                    task: Task::ViewOpen {
+                        path: root.join(name),
+                        edge: 1440,
+                        use_warm_fit: false,
+                    },
+                    ..view_job(tab, 1, false)
+                })
+                .unwrap();
+            foreground.push(wait_inside(tab));
+        }
+        for release in foreground {
+            release.send(()).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                wait_for_open(&mut worker, 1),
+                Ok(Opened::Viewing(_))
+            ));
+        }
+        warm.send(()).unwrap();
+    }
+
+    #[test]
+    fn fallback_rejects_replacement_between_view_and_document_lanes() {
+        let root =
+            std::env::temp_dir().join(format!("vlys-preview-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("photo.nef");
+        let replacement = root.join("replacement.nef");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/images/signed-float.exr");
+        std::fs::copy(&fixture, &path).unwrap();
+        std::fs::copy(&fixture, &replacement).unwrap();
+
+        let mut worker = Worker::new();
+        let job = |ticket| Job {
+            task: Task::ViewOpen {
+                path: path.clone(),
+                edge: 1440,
+                use_warm_fit: true,
+            },
+            ..view_job(1, ticket, true)
+        };
+        worker.enqueue(job(1)).unwrap();
+        let Ok(Opened::Editable(session)) = wait_for_open(&mut worker, 1) else {
+            panic!("unchanged optional-preview miss must open an editable session");
+        };
+        assert_eq!(session.opened_file, viewing::FileStamp::read(&path));
+
+        worker.enqueue(job(2)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let fallback = loop {
+            if let Some(ViewDone::Fallback(job)) = worker.views.poll() {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "view lane did not produce a fallback"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        std::fs::rename(replacement, &path).unwrap();
+        worker.enqueue(fallback).unwrap();
+        let rejected = wait_for_open(&mut worker, 2);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(rejected.is_err_and(|error| error.contains("changed on disk")));
+    }
+
+    #[test]
+    fn foreground_never_waits_for_unrelated_warm_fit_and_coalesces() {
+        let (mut pool, jobs) = controlled_view_pool();
+        pool.warm_fit(vec!["unrelated.jpg".into(), "next.jpg".into()], 1440);
+        let warm = jobs[1].jobs.try_recv().unwrap();
+        assert!(pool.enqueue(view_job(7, 1, true)).is_ok());
+        assert!(warm.cancel.check().is_ok());
+        let first = jobs[0].jobs.try_recv().unwrap();
+        assert!(pool.enqueue(view_job(7, 2, true)).is_ok());
+        assert!(pool.enqueue(view_job(7, 3, true)).is_ok());
+        assert!(first.cancel.check().is_err());
+        assert_eq!(pool.pending[0].job.ticket, 3);
+        assert!(matches!(pool.pending[1].job.task, Task::WarmFit { .. }));
+    }
+
+    #[cfg(debug_assertions)]
+    type JpegGates = mpsc::Receiver<(TabId, mpsc::Sender<()>)>;
+
+    #[cfg(debug_assertions)]
+    fn gated_jpeg_pool(count: usize) -> (Worker, JpegGates) {
+        let mut worker = Worker::new();
+        let (entered, gates) = mpsc::channel();
+        worker.views.shutdown();
+        worker.views = ViewPool::spawn(
+            count,
+            worker.wake.clone(),
+            Some(Arc::new(move |tab| {
+                let (release, gate) = mpsc::channel();
+                if entered.send((tab, release)).is_ok() {
+                    let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+                }
+            })),
+        );
+        (worker, gates)
+    }
+
+    #[cfg(debug_assertions)]
+    fn jpeg_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster")
+            .join(name)
+    }
+
+    #[cfg(debug_assertions)]
+    fn gated_decode(gates: &JpegGates, expected: TabId) -> mpsc::Sender<()> {
+        let (tab, release) = gates
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(tab, expected);
+        release
+    }
+
+    #[cfg(debug_assertions)]
+    fn jpeg_open(path: PathBuf, tab: TabId, ticket: u64) -> Job {
+        Job {
+            task: Task::ViewOpen {
+                path,
+                edge: 1440,
+                use_warm_fit: true,
+            },
+            ..view_job(tab, ticket, true)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn four_warm_decodes_run_while_both_reserved_foreground_lanes_are_busy() {
+        let (mut worker, gates) = gated_jpeg_pool(8);
+        let foreground = jpeg_fixture("baseline.jpg");
+        worker.enqueue(jpeg_open(foreground.clone(), 1, 1)).unwrap();
+        let mut releases = vec![gated_decode(&gates, 1)];
+        let alternate_baseline = foreground
+            .parent()
+            .unwrap()
+            .join("../common-raster/baseline.jpg");
+        worker.warm_fit(
+            vec![
+                jpeg_fixture("progressive.jpg"),
+                jpeg_fixture("gray.jpg"),
+                jpeg_fixture("exif-srgb.jpg"),
+                alternate_baseline,
+            ],
+            1440,
+        );
+        for _ in 0..4 {
+            releases.push(gated_decode(&gates, 0));
+        }
+        worker.enqueue(jpeg_open(foreground, 2, 1)).unwrap();
+        releases.push(gated_decode(&gates, 2));
+        assert_eq!(worker.views.lanes[0].active.as_ref().unwrap().tab, 1);
+        assert_eq!(worker.views.lanes[1].active.as_ref().unwrap().tab, 2);
+        assert!(worker.views.lanes[2..6]
+            .iter()
+            .all(|lane| lane.active.as_ref().unwrap().kind == WARM));
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                wait_for_open(&mut worker, 1),
+                Ok(Opened::Viewing(_))
+            ));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn matching_in_flight_warm_fit_delivers_the_adopted_open() {
+        let (mut worker, gates) = gated_jpeg_pool(4);
+        let path = jpeg_fixture("baseline.jpg");
+        worker.warm_fit(vec![path.clone()], 1440);
+        let release = gated_decode(&gates, 0);
+        worker.enqueue(jpeg_open(path.clone(), 7, 42)).unwrap();
+        worker.warm_fit(Vec::new(), 1440);
+        assert!(worker.views.lanes[0].active.is_none());
+        let active = worker.views.lanes[2].active.as_ref().unwrap();
+        assert_eq!(active.tab, 7);
+        assert!(active.cancel.check().is_ok());
+        release.send(()).unwrap();
+        assert!(matches!(wait_for_open(&mut worker, 42),
+            Ok(Opened::Viewing(photo)) if photo.source.path == path));
+        assert!(gates.try_recv().is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn adopted_warm_fit_reopens_a_file_replaced_before_delivery() {
+        use std::time::Duration;
+
+        let (mut worker, gates) = gated_jpeg_pool(4);
+        let folder =
+            std::env::temp_dir().join(format!("vlys-adopt-replaced-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("photo.jpg");
+        let replacement = folder.join("replacement.jpg");
+        std::fs::copy(jpeg_fixture("baseline.jpg"), &path).unwrap();
+        std::fs::copy(jpeg_fixture("gray.jpg"), &replacement).unwrap();
+        let original_stamp = viewing::FileStamp::read(&path).unwrap();
+        worker.warm_fit(vec![path.clone()], 1440);
+        gated_decode(&gates, 0).send(()).unwrap();
+
+        let lane = &mut worker.views.lanes[2];
+        let warm = lane.receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&warm, ViewDone::WarmResult(Some(photo)) if photo.source.stamp == original_stamp)
+        );
+        let (send, receive) = mpsc::sync_channel(1);
+        send.send(warm).unwrap();
+        lane.receive = receive;
+
+        std::fs::rename(replacement, &path).unwrap();
+        worker.enqueue(jpeg_open(path.clone(), 7, 42)).unwrap();
+        assert!(worker.poll().is_none());
+        gated_decode(&gates, 7).send(()).unwrap();
+        assert!(matches!(wait_for_open(&mut worker, 42),
+            Ok(Opened::Viewing(photo)) if Some(photo.source.stamp) == viewing::FileStamp::read(&path)
+                && photo.source.stamp != original_stamp));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn cancelling_the_foreground_tab_cancels_the_adopted_decode() {
+        let (mut worker, gates) = gated_jpeg_pool(4);
+        let path = jpeg_fixture("baseline.jpg");
+        worker.warm_fit(vec![path.clone()], 1440);
+        let release = gated_decode(&gates, 0);
+        let job = jpeg_open(path, 7, 42);
+        let foreground = job.cancel.clone();
+        worker.enqueue(job).unwrap();
+        let decode = worker.views.lanes[2]
+            .active
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        worker.cancel_tab(7);
+        assert!(foreground.check().is_err());
+        assert!(decode.check().is_err());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.views.lanes[2].active.is_some() {
+            assert!(
+                worker.poll().is_none(),
+                "cancelled open published a completion"
+            );
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn replacing_an_itinerary_keeps_matching_active_and_pending_fits() {
+        let (mut worker, gates) = gated_jpeg_pool(4);
+        let b = jpeg_fixture("baseline.jpg");
+        let old = jpeg_fixture("progressive.jpg");
+        let c = jpeg_fixture("gray.jpg");
+        let d = jpeg_fixture("exif-srgb.jpg");
+        worker.warm_fit(vec![b.clone(), old, c.clone()], 1440);
+        let releases = [gated_decode(&gates, 0), gated_decode(&gates, 0)];
+        let token = |index: usize| {
+            worker.views.lanes[index]
+                .active
+                .as_ref()
+                .unwrap()
+                .cancel
+                .clone()
+        };
+        let (keep, retire) = (token(2), token(3));
+        let pending = worker.views.pending[0].job.cancel.clone();
+        worker.warm_fit(vec![b, c.clone(), d.clone()], 1440);
+        assert!(keep.check().is_ok());
+        assert!(retire.check().is_err());
+        assert_eq!(worker.views.pending.len(), 2);
+        assert!(
+            matches!(&worker.views.pending[0].job.task, Task::WarmFit { path, .. } if *path == c)
+        );
+        assert!(
+            matches!(&worker.views.pending[1].job.task, Task::WarmFit { path, .. } if *path == d)
+        );
+        worker.views.pending[0].job.cancel.cancel();
+        assert!(
+            pending.check().is_err(),
+            "matching pending job was replaced"
+        );
+        for release in releases {
+            release.send(()).unwrap();
         }
     }
 
     #[test]
-    fn comparison_batch_keeps_the_warmup_needed_by_its_first_pane() {
-        let (mut worker, jobs, _) = controlled_worker();
-        assert!(worker.warm_fit(vec!["first.tiff".into(), "unused.png".into()], 1440));
-        let warming = jobs.try_recv().unwrap();
-        for (tab, path) in [(7, "first.tiff"), (8, "second.png")] {
-            worker
-                .enqueue(Job {
-                    tab,
-                    ticket: 0,
-                    cancel: CancelToken::default(),
-                    task: Task::ViewOpen {
-                        path: path.into(),
-                        edge: 1440,
-                        use_warm_fit: false,
-                    },
-                })
-                .unwrap();
+    fn comparison_panes_dispatch_concurrently() {
+        let (mut pool, jobs) = controlled_view_pool();
+        assert!(pool.enqueue(view_job(7, 1, false)).is_ok());
+        assert!(pool.enqueue(view_job(8, 1, false)).is_ok());
+        assert_eq!(jobs[0].jobs.try_recv().unwrap().tab, 7);
+        assert_eq!(jobs[1].jobs.try_recv().unwrap().tab, 8);
+        assert!(pool.pending.is_empty());
+    }
+
+    #[test]
+    fn foreground_and_all_warm_lanes_share_byte_budgets() {
+        let resources = ViewPool::resources();
+        let (foreground, warm) = ViewPool::decode_limits(&resources, 2, 4);
+        let foreground = foreground.resources();
+        let _cpu = foreground.cpu.reserve(768 << 20).unwrap();
+        let _scratch = foreground.scratch.reserve(640 << 20).unwrap();
+        let _ui = foreground.ui.reserve(320 << 20).unwrap();
+
+        for limits in warm {
+            let warm = limits.resources();
+            for pool in [&warm.cpu, &warm.scratch, &warm.ui] {
+                assert!(matches!(
+                    pool.reserve(1),
+                    Err(CoreError::ResourceLimit(LimitKind::BufferBytes))
+                ));
+            }
         }
-        worker.cancel_warm_fit();
-        assert!(warming.cancel.check().is_ok());
-        assert_eq!(worker.pending.len(), 2);
+    }
+
+    #[test]
+    fn contended_buffer_limit_retries_once_after_warm_lane_drains() {
+        let (mut pool, lanes) = controlled_view_pool();
+        let pressure = pool.resources.scratch.reserve((448 << 20) + 1).unwrap();
+        pool.warm_fit(vec!["warm.jpg".into()], 1440);
+        assert!(lanes[1].jobs.try_recv().is_err());
+        drop(pressure);
+        pool.dispatch();
+        let warm = lanes[1].jobs.try_recv().unwrap();
+
+        assert!(pool.enqueue(view_job(7, 1, true)).is_ok());
+        let foreground = lanes[0].jobs.try_recv().unwrap();
+        assert!(lanes[0]
+            .finish
+            .send(ViewDone::BufferBytes(foreground))
+            .is_ok());
+        assert!(pool.poll().is_none());
+        assert!(warm.cancel.check().is_err());
+        assert!(lanes[0].jobs.try_recv().is_err());
+
+        assert!(lanes[1].finish.send(ViewDone::WarmResult(None)).is_ok());
+        assert!(pool.poll().is_none());
+        let retry = lanes[0].jobs.try_recv().unwrap();
+        assert_eq!((retry.tab, retry.ticket), (7, 1));
+        assert!(pool.enqueue(view_job(8, 2, true)).is_ok());
+        assert!(lanes[1].jobs.try_recv().is_err());
+
+        assert!(lanes[0].finish.send(ViewDone::BufferBytes(retry)).is_ok());
+        assert!(matches!(
+            pool.poll(),
+            Some(ViewDone::Finished(Finished {
+                tab: 7,
+                ticket: 1,
+                completion: Completion::Open(Err(_)),
+            }))
+        ));
+        assert!(pool.poll().is_none());
+        assert_eq!(lanes[0].jobs.try_recv().unwrap().ticket, 2);
+    }
+
+    #[test]
+    fn cold_24mp_uncompressed_tiff_comparison_opens_both_panes() {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("vlys-pane-tiff-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let paths = [root.join("left.tiff"), root.join("right.tiff")];
+        let pixels = Pixbuf::new(Colorspace::Rgb, false, 8, 6000, 4000).unwrap();
+        pixels.fill(0x305080ff);
+        pixels
+            .savev(&paths[0], "tiff", &[("compression", "1")])
+            .unwrap();
+        assert!(std::fs::metadata(&paths[0]).unwrap().len() >= 6000 * 4000 * 3);
+        std::fs::copy(&paths[0], &paths[1]).unwrap();
+        drop(pixels);
+
+        let mut pool = ViewPool::spawn(
+            3,
+            CompletionWake::default(),
+            #[cfg(debug_assertions)]
+            None,
+        );
+        for (index, path) in paths.iter().enumerate() {
+            let tab = (1 << 63) + index as u64;
+            let job = Job {
+                task: Task::ViewOpen {
+                    path: path.clone(),
+                    edge: 1440,
+                    use_warm_fit: false,
+                },
+                ..view_job(tab, index as u64, false)
+            };
+            assert!(pool.enqueue(job).is_ok());
+        }
+        assert!(pool.lanes[..2]
+            .iter()
+            .all(|lane| lane.active.as_ref().unwrap().contended));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut opened = [false; 2];
+        while opened.contains(&false) {
+            if let Some(ViewDone::Finished(done)) = pool.poll() {
+                let index = done.ticket as usize;
+                assert!(!opened[index]);
+                let Completion::Open(result) = done.completion else {
+                    panic!("expected a pane open");
+                };
+                let Opened::Viewing(photo) = result.unwrap() else {
+                    panic!("expected a viewing photo");
+                };
+                assert_eq!(photo.source.path, paths[index]);
+                assert_eq!(photo.source.dimensions, [6000, 4000]);
+                opened[index] = true;
+            } else {
+                assert!(Instant::now() < deadline, "Comparison opens stalled");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1295,6 +2501,78 @@ mod tests {
         );
         assert_eq!(before.as_ref(), expected.as_ref());
     }
+
+    #[test]
+    fn render_pair_after_non_square_quarter_turn() {
+        assert_render_pair_after_canvas_edit(
+            editor::blank(32, 16).unwrap(),
+            CanvasEdit::Rotate { quarter_turns: 1 },
+            [16, 32],
+        );
+    }
+
+    #[test]
+    fn render_pair_after_resize_growing_both_axes() {
+        let session = editor::blank(32, 16).unwrap();
+        let mut canvas = session.opening.state.canvas().clone();
+        canvas.width = 48;
+        canvas.height = 36;
+        assert_render_pair_after_canvas_edit(session, CanvasEdit::Resize { canvas }, [48, 36]);
+    }
+
+    fn assert_render_pair_after_canvas_edit(
+        mut session: Session,
+        edit: CanvasEdit,
+        [width, height]: [usize; 2],
+    ) {
+        let renderer = Renderer::cpu(ResourceLimits::default());
+        let cancel = CancelToken::default();
+        let opening_identity = FrameIdentity::new(7, 1, &session.opening, None, 0);
+        let expected = render(&renderer, &session.opening, &opening_identity, &cancel).unwrap();
+        session.apply_canvas(edit).unwrap();
+        let current = session.snapshot();
+        let identity = FrameIdentity::new(7, 2, &current, None, 0);
+        let (after, before) = render_pair(
+            &renderer,
+            &current,
+            Some(&session.opening),
+            &identity,
+            &cancel,
+        )
+        .unwrap();
+        let before = before.unwrap();
+        assert_eq!(after.rgba_rows().count(), height);
+        assert_eq!(after.rgba_rows().next().unwrap().len(), width * 4);
+        assert_eq!(before.rgba_rows().count(), 16);
+        assert_eq!(before.rgba_rows().next().unwrap().len(), 32 * 4);
+        assert_eq!(before.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn opening_region_keeps_shared_detail_and_bounds_large_references() {
+        let opening = [8193, 2049];
+        let detail = RenderRegion {
+            roi: RectI {
+                x: 512,
+                y: 256,
+                width: 512,
+                height: 256,
+            },
+            mip: 1,
+        };
+        assert_eq!(opening_region(opening, opening, detail), detail);
+
+        let current = [2049, 8193];
+        let before = opening_region(current, opening, detail);
+        assert_eq!(before.roi, RenderRegion::full(opening).roi);
+        assert_eq!(before.mip, 1);
+        assert_eq!(
+            opening_region(current, opening, RenderRegion::full(current)),
+            before,
+            "the opening frame is reusable across edited-canvas region changes"
+        );
+    }
+
     #[test]
     fn odd_fit_edges_and_offset_detail_survive_edit_and_undo() {
         let (width, height) = (515, 259);
@@ -1434,7 +2712,14 @@ mod tests {
         let mut region = crate::view::RenderRegion::full(photo.source.dimensions);
         region.roi.width = region.roi.width.min(edge);
         region.roi.height = region.roi.height.min(edge * 2 / 3);
-        let detail = viewing::detail(&photo.source, region, photo.decoded, &cancel).unwrap();
+        let detail = viewing::detail(
+            &photo.source,
+            region,
+            photo.decoded,
+            &ResourceLimits::default(),
+            &cancel,
+        )
+        .unwrap();
         loading_stage("probe_first_detail", started);
         assert!(detail
             .frame
@@ -1785,7 +3070,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
-    fn browser_thumbnails_use_real_formats_pixels_and_cancel_without_raw_decode() {
+    fn legacy_thumbnail_probe_uses_real_formats_pixels_and_cancellation() {
         let storage = Arc::new(MemoryBlobStore::default());
         let renderer = Renderer::new(
             RendererConfig {
@@ -1810,13 +3095,6 @@ mod tests {
             assert!(!frame.as_ref().is_empty());
             assert!(metadata.contains("sRGB"));
         }
-        assert!(thumbnail(
-            &renderer,
-            Path::new("must-not-decode.NEF"),
-            &CancelToken::default()
-        )
-        .unwrap_err()
-        .contains("no bounded"));
         let renamed_raw =
             std::env::temp_dir().join(format!("vlys-t024-raw-{}.jpg", std::process::id()));
         std::fs::write(&renamed_raw, b"FUJIFILM raw admission test").unwrap();

@@ -115,12 +115,126 @@ pub fn preview(
 pub struct ViewingRaster {
     pub dimensions: [u32; 2],
     pixels: ViewingPixels,
+    camera_preview: bool,
 }
 
 pub struct Srgb8Fit {
     pub dimensions: [u32; 2],
     pub rgba: Vec<u8>,
     pub reservation: limits::Reservation,
+}
+
+pub struct ThumbnailSrgb8 {
+    pub pixels: Srgb8Fit,
+    pub source_dimensions: [u32; 2],
+    pub detail: String,
+}
+
+pub fn cache_path_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// Decode a bounded, read-only Browse thumbnail from the current input position.
+pub fn thumbnail_srgb8(
+    input: &mut dyn ReadSeek,
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<ThumbnailSrgb8, FormatError> {
+    use crate::raster::{embedded_exif_jpeg, fit_compact};
+    use std::io::SeekFrom;
+    cancel.check()?;
+    if !(1..=2560).contains(&edge) {
+        return Err(CoreError::InvalidParameter("thumbnail edge must be 1..=2560").into());
+    }
+    let start = input.stream_position()?;
+    let end = input.seek(SeekFrom::End(0))?;
+    input.seek(SeekFrom::Start(start))?;
+    let length = usize::try_from(end.checked_sub(start).ok_or(CoreError::SizeOverflow)?)
+        .map_err(|_| CoreError::SizeOverflow)?;
+    limits.check_input(length)?;
+    let mut magic = [0; 3];
+    if length >= magic.len() {
+        input.read_exact(&mut magic)?;
+        input.seek(SeekFrom::Start(start))?;
+    }
+    if magic == [0xff, 0xd8, 0xff] {
+        let prefix_len = length.min(131_072);
+        let _prefix_charge = limits.resources().scratch.reserve(prefix_len)?;
+        let mut prefix = vec![0; prefix_len];
+        for block in prefix.chunks_mut(8192) {
+            cancel.check()?;
+            input.read_exact(block)?;
+        }
+        let embedded = embedded_exif_jpeg(&prefix, edge, limits, cancel);
+        cancel.check()?;
+        if let Ok(Some((compact, source_dimensions))) = embedded {
+            return Ok(ThumbnailSrgb8 {
+                pixels: fit_compact(&compact, edge, limits, cancel)?,
+                source_dimensions,
+                detail: "Embedded JPEG preview".into(),
+            });
+        }
+        input.seek(SeekFrom::Start(start))?;
+    }
+    let (bytes, charge) = read_bounded(input, limits, cancel)?;
+    let format = identify(&bytes)?;
+    let viewing = decode_viewing_bytes(&bytes, format, Some(edge), limits, cancel)?;
+    drop(bytes);
+    drop(charge);
+    let viewing = viewing.ok_or(FormatError::Unsupported("no bounded thumbnail route"))?;
+    let source_dimensions = viewing.dimensions;
+    let mut detail = match (&viewing.pixels, format) {
+        (_, FormatId::Raw) => "Camera JPEG preview".into(),
+        (ViewingPixels::Integer(raster), _) => raster.detail.clone(),
+        (_, _) => format!("{format:?} 8-bit sRGB Fit"),
+    };
+    let pixels = if let Some(fit) = viewing.fit_srgb8(edge, limits, cancel)? {
+        fit
+    } else {
+        let frame = if edge <= 256 {
+            let ViewingPixels::Integer(raster) = viewing.pixels else {
+                unreachable!("compact sRGB always supports Fit packing");
+            };
+            let (frame, _, provenance) = crate::raster::normalize(
+                &raster,
+                &ProfilePolicy::ExplicitDefaultSRgb,
+                limits,
+                cancel,
+                &mut Vec::new(),
+            )?;
+            detail = provenance;
+            drop(raster);
+            crate::raster::preview_frame(frame, edge, limits, cancel)?
+        } else {
+            viewing.fit(edge, limits, cancel)?
+        };
+        let dimensions = [frame.width(), frame.height()];
+        let size = limits.image_bytes(dimensions[0], dimensions[1], 4, 1)?;
+        let reservation = limits.resources().ui.reserve(size)?;
+        let mut rgba = Vec::with_capacity(size);
+        for row in frame.pixels().chunks_exact(dimensions[0] as usize * 4) {
+            cancel.check()?;
+            for pixel in row.chunks_exact(4) {
+                rgba.extend(display_srgb8(
+                    from_working([pixel[0], pixel[1], pixel[2]], RgbSpace::LinearRec709),
+                    pixel[3],
+                ));
+            }
+        }
+        Srgb8Fit {
+            dimensions,
+            rgba,
+            reservation,
+        }
+    };
+    cancel.check()?;
+    Ok(ThumbnailSrgb8 {
+        pixels,
+        source_dimensions,
+        detail,
+    })
 }
 
 impl ViewingRaster {
@@ -191,6 +305,9 @@ impl ViewingRaster {
     }
 
     pub fn is_full_resolution(&self) -> bool {
+        if self.camera_preview {
+            return false;
+        }
         match &self.pixels {
             ViewingPixels::Integer(raster) => {
                 self.dimensions
@@ -198,6 +315,11 @@ impl ViewingRaster {
             }
             ViewingPixels::Srgb8(raster) => self.dimensions == raster.dimensions,
         }
+    }
+
+    /// Read-only camera previews never support sensor-resolution detail.
+    pub fn preview_detail(&self) -> Option<&'static str> {
+        self.camera_preview.then_some("Camera JPEG preview")
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -257,7 +379,7 @@ fn normalize_viewing(
     .map(|(frame, _, _)| frame)
 }
 
-fn oriented_dimensions(dimensions: [u32; 2], orientation: u32) -> [u32; 2] {
+pub(crate) fn oriented_dimensions(dimensions: [u32; 2], orientation: u32) -> [u32; 2] {
     if orientation >= 5 {
         [dimensions[1], dimensions[0]]
     } else {
@@ -276,25 +398,45 @@ pub fn decode_for_viewing(
     }
     let (bytes, _charge) = read_bounded(input, limits, cancel)?;
     let format = identify(&bytes)?;
+    decode_viewing_bytes(&bytes, format, fit_edge, limits, cancel)
+}
+
+fn decode_viewing_bytes(
+    bytes: &[u8],
+    format: FormatId,
+    fit_edge: Option<u32>,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<ViewingRaster>, FormatError> {
     let (pixels, full_dimensions) = match format {
         FormatId::Jpeg => {
-            let (raster, dimensions) = if let Some(edge) = fit_edge {
-                crate::raster::decode_jpeg_preview(&bytes, limits, cancel, edge)?
-            } else {
-                let raster = crate::raster::decode_jpeg(&bytes, limits, cancel)?;
-                let dimensions = [raster.width, raster.height];
-                (raster, dimensions)
-            };
-            (ViewingPixels::Integer(raster), Some(dimensions))
+            let (pixels, dimensions) =
+                crate::raster::decode_jpeg_viewing(bytes, limits, cancel, fit_edge)?;
+            (pixels, Some(dimensions))
         }
         FormatId::Png => (
-            crate::raster::decode_png_viewing(&bytes, limits, cancel)?,
+            crate::raster::decode_png_viewing(bytes, limits, cancel)?,
             None,
         ),
         FormatId::Tiff16 => {
             let (pixels, dimensions) =
-                crate::raster::decode_tiff_viewing(&bytes, fit_edge, limits, cancel)?;
+                crate::raster::decode_tiff_viewing(bytes, fit_edge, limits, cancel)?;
             (pixels, Some(dimensions))
+        }
+        FormatId::Raw => {
+            let decoded = crate::raw::embedded_preview(bytes, fit_edge, limits, cancel);
+            cancel.check()?;
+            return match decoded {
+                Ok(Some((compact, dimensions))) => Ok(Some(ViewingRaster {
+                    dimensions,
+                    pixels: ViewingPixels::Srgb8(compact),
+                    camera_preview: true,
+                })),
+                Ok(None) | Err(FormatError::InvalidData(_) | FormatError::Unsupported(_)) => {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
         }
         _ => return Ok(None),
     };
@@ -305,7 +447,11 @@ pub fn decode_for_viewing(
         ),
         ViewingPixels::Srgb8(raster) => full_dimensions.unwrap_or(raster.dimensions),
     };
-    Ok(Some(ViewingRaster { dimensions, pixels }))
+    Ok(Some(ViewingRaster {
+        dimensions,
+        pixels,
+        camera_preview: false,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

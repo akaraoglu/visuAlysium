@@ -44,3 +44,21 @@ opt-level = 2
 # PNG uses this dependency for image-data inflation.
 [profile.dev.package.fdeflate]
 opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.zune-inflate]
+opt-level = 2
+
+[profile.dev.package.exr]
+opt-level = 2

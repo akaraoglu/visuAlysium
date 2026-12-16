@@ -123,12 +123,8 @@ impl Workspace {
         let feedback = status.downgrade();
         reset.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.dock_width.set(304);
-                ui.instrument_command("reset-layout");
-                ui.panels_hidden.set(false);
-                ui.rail.set_visible(true);
-                ui.show_inspector(true);
-                ui.last_size.set((0, 0, 0));
+                ui.reset_session_layout();
+                ui.rebuild_inspector();
                 ui.responsive();
                 if let Some(feedback) = feedback.upgrade() {
                     feedback.set_text("Session layout reset.");

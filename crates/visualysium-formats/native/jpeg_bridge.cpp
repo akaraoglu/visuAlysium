@@ -4,25 +4,28 @@
 #include <setjmp.h>
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 
 // libjpeg's documented error boundary uses longjmp. Only POD lives between the
 // boundary and codec calls; every exit destroys the codec's allocation pool.
 struct JpegError { jpeg_error_mgr base; jmp_buf jump; };
 static void fail_jpeg(j_common_ptr c) { longjmp(reinterpret_cast<JpegError*>(c->err)->jump, 1); }
 static void warning_jpeg(j_common_ptr c, int level) { if(level < 0) fail_jpeg(c); }
-using Cancel = int (*)(const void*);
 struct JpegProgress { jpeg_progress_mgr base; Cancel cancelled; const void* token; };
 static void progress_jpeg(j_common_ptr c) {
  auto progress=reinterpret_cast<JpegProgress*>(c->progress);
  if(progress->cancelled(progress->token))fail_jpeg(c);
 }
-extern "C" int vy_jpeg_read(const unsigned char* bytes, std::size_t length,
- unsigned int width, unsigned int height, unsigned int scale, unsigned short* output, std::size_t count,
+template<bool Compact, typename Sample>
+static int read_jpeg(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale, Sample* output, std::size_t count,
  Cancel cancelled, const void* token) noexcept {
-  if(!bytes || !output || !width || !height || length > ULONG_MAX ||
+  if(!bytes || !length || !output || !width || !height || length > ULONG_MAX ||
      (scale!=1 && scale!=2 && scale!=4 && scale!=8) || !cancelled) return VY_INVALID;
-  const auto out_width=(width+scale-1)/scale, out_height=(height+scale-1)/scale;
-  if(count != std::size_t(out_width)*out_height*4) return VY_INVALID;
+  const auto out_width=1+(width-1)/scale, out_height=1+(height-1)/scale;
+  constexpr std::size_t channels=Compact?3:4;
+  if(SIZE_MAX/channels/out_width < out_height ||
+     count != std::size_t(out_width)*out_height*channels) return VY_INVALID;
  jpeg_decompress_struct c{}; JpegError error{}; JpegProgress progress{};
  c.err=jpeg_std_error(&error.base); error.base.error_exit=fail_jpeg; error.base.emit_message=warning_jpeg;
  if(setjmp(error.jump)) { jpeg_destroy_decompress(&c); return -1; }
@@ -41,18 +44,35 @@ extern "C" int vy_jpeg_read(const unsigned char* bytes, std::size_t length,
  jpeg_start_decompress(&c);
  if(cancelled(token)) { jpeg_destroy_decompress(&c); return -3; }
   if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=3) { jpeg_destroy_decompress(&c); return -2; }
-  const auto row=(*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,out_width*3,1);
+  const auto row=Compact?nullptr:(*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,out_width*3,1);
   while(c.output_scanline<out_height) {
     if(cancelled(token)) { jpeg_destroy_decompress(&c); return -3; }
     const auto y=c.output_scanline;
+    if constexpr(Compact) {
+        auto direct=output+std::size_t(y)*out_width*3;
+        if(jpeg_read_scanlines(&c,&direct,1)!=1) { jpeg_destroy_decompress(&c); return -1; }
+    } else {
     if(jpeg_read_scanlines(&c,row,1)!=1) { jpeg_destroy_decompress(&c); return -1; }
     for(unsigned int x=0;x<out_width;x++) {
        auto p=output+(std::size_t(y)*out_width+x)*4;
        for(int i=0;i<3;i++) p[i]=row[0][x*3+i]*257;
        p[3]=65535;
     }
+    }
  }
  jpeg_finish_decompress(&c); jpeg_destroy_decompress(&c); return cancelled(token)?-3:0;
+}
+
+extern "C" int vy_jpeg_read(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale, unsigned short* output,
+ std::size_t count, Cancel cancelled, const void* token) noexcept {
+ return read_jpeg<false>(bytes,length,width,height,scale,output,count,cancelled,token);
+}
+
+extern "C" int vy_jpeg_read_rgb8(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale, unsigned char* output,
+ std::size_t count, Cancel cancelled, const void* token) noexcept {
+ return read_jpeg<true>(bytes,length,width,height,scale,output,count,cancelled,token);
 }
 
 struct BoundedDestination { jpeg_destination_mgr base; unsigned char* output; std::size_t capacity; };
@@ -61,10 +81,11 @@ static void init_output(j_compress_ptr c) {
 }
 static boolean full_output(j_compress_ptr c) { fail_jpeg(reinterpret_cast<j_common_ptr>(c)); return FALSE; }
 static void finish_output(j_compress_ptr) {}
-extern "C" int vy_jpeg_write(const unsigned char* input,unsigned int width,unsigned int height,
+static int write_jpeg(const unsigned char* input,unsigned int width,unsigned int height,
  unsigned int quality,const unsigned char* profile,std::size_t profile_length,unsigned char* output,
  std::size_t capacity,std::size_t* length,Cancel cancelled,const void* token) noexcept {
- if(!input||!output||!length||!width||!height||quality<1||quality>100||!profile||!profile_length||profile_length>16*1024*1024||!cancelled)return VY_INVALID;
+ if(!input||!output||!length||!capacity||!width||!height||quality<1||quality>100||profile_length>16*1024*1024||!cancelled)return VY_INVALID;
+ if(cancelled(token))return -3;
  jpeg_compress_struct c{}; JpegError error{}; BoundedDestination dest{};
  c.err=jpeg_std_error(&error.base);error.base.error_exit=fail_jpeg;error.base.emit_message=warning_jpeg;
  if(setjmp(error.jump)){jpeg_destroy_compress(&c);return -1;}
@@ -73,7 +94,8 @@ extern "C" int vy_jpeg_write(const unsigned char* input,unsigned int width,unsig
  c.image_width=width;c.image_height=height;c.input_components=3;c.in_color_space=JCS_RGB;
  jpeg_set_defaults(&c);jpeg_set_quality(&c,quality,TRUE);
  // 4:4:4 avoids a hidden chroma-subsampling setting in this small public API.
- for(int i=0;i<3;i++){c.comp_info[i].h_samp_factor=1;c.comp_info[i].v_samp_factor=1;}
+ if(profile)for(int i=0;i<3;i++){c.comp_info[i].h_samp_factor=1;c.comp_info[i].v_samp_factor=1;}
+ else for(int i=0;i<3;i++){c.comp_info[i].h_samp_factor=i==0?2:1;c.comp_info[i].v_samp_factor=i==0?2:1;}
  jpeg_start_compress(&c,TRUE);
  constexpr std::size_t chunk=65519;
  const auto parts=(profile_length+chunk-1)/chunk;
@@ -89,5 +111,23 @@ extern "C" int vy_jpeg_write(const unsigned char* input,unsigned int width,unsig
    auto row=const_cast<unsigned char*>(input)+std::size_t(c.next_scanline)*width*3;
    if(jpeg_write_scanlines(&c,&row,1)!=1){jpeg_destroy_compress(&c);return -1;}
  }
- jpeg_finish_compress(&c);*length=capacity-dest.base.free_in_buffer;jpeg_destroy_compress(&c);return cancelled(token)?-3:0;
+ jpeg_finish_compress(&c);const auto written=capacity-dest.base.free_in_buffer;jpeg_destroy_compress(&c);
+ if(cancelled(token))return -3;
+ *length=written;return 0;
+}
+
+extern "C" int vy_jpeg_write(const unsigned char* input,unsigned int width,unsigned int height,
+ unsigned int quality,const unsigned char* profile,std::size_t profile_length,unsigned char* output,
+ std::size_t capacity,std::size_t* length,Cancel cancelled,const void* token) noexcept {
+ if(!profile||!profile_length)return VY_INVALID;
+ return write_jpeg(input,width,height,quality,profile,profile_length,output,capacity,length,cancelled,token);
+}
+
+extern "C" int vy_jpeg_write_thumb(const unsigned char* input,std::size_t rgb_bytes,
+ unsigned int width,unsigned int height,unsigned char* output,std::size_t capacity,
+ std::size_t* written,Cancel cancelled,const void* token) noexcept {
+ if(!written)return VY_INVALID;
+ *written=0;
+ if(!width||!height||SIZE_MAX/3/width<height||rgb_bytes!=std::size_t(width)*height*3)return VY_INVALID;
+ return write_jpeg(input,width,height,82,nullptr,0,output,capacity,written,cancelled,token);
 }

@@ -3,6 +3,8 @@
 
 pub mod app;
 pub mod browser;
+#[path = "thumbnail_cache.rs"]
+mod thumbnail_cache;
 pub use app::{application, create_window};
 
 pub mod actions;

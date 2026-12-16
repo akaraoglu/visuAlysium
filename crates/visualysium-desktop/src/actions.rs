@@ -80,7 +80,7 @@ pub const INVENTORY: &[Action] = &[
         ["<Control>4"]
     ),
     action!("comparison", "Comparison workspace", "Browser", "", []),
-    action!("filmstrip", "Show / hide filmstrip", "Browser", "", []),
+    action!("filmstrip", "Show / hide filmstrip", "Browser", "", ["F9"]),
     action!(
         "previous-image",
         "Previous image in folder",
@@ -187,10 +187,8 @@ pub const INVENTORY: &[Action] = &[
     action!("edit-image", "Edit Image", "View", "", []),
     action!("guides", "Guides…", "View", "", []),
     action!("histogram", "Histogram", "View", "", []),
-    action!("properties", "Image properties", "View", "", []),
-    action!("curve-visibility", "Curves instrument", "View", "", []),
-    action!("hud-pin", "Pin zoom controls", "View", "", []),
-    action!("reset-layout", "Reset layout", "View", "", []),
+    action!("properties", "EXIF", "View", "", []),
+    action!("curve-visibility", "Show Curves", "View", "", []),
     action!("fullscreen", "Fullscreen", "Workspace", "F11", ["F11"]),
     action!(
         "help",
@@ -241,7 +239,7 @@ pub const INVENTORY: &[Action] = &[
         "",
         []
     ),
-    action!("curves", "Twelve-channel curves", "Tools", "", []),
+    action!("curves", "Curves", "Tools", "", []),
     action!("crop", "Crop", "Tools", "C", ["c"]),
     action!("rotate", "Rotate / Flip / Straighten", "Tools", "", []),
     action!("resize", "Resize", "Tools", "", []),
@@ -343,6 +341,15 @@ pub fn get(id: &str) -> &'static Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_readout_actions_use_exif_and_exclude_retired_chrome() {
+        assert_eq!(get("properties").label, "EXIF");
+        assert!(INVENTORY
+            .iter()
+            .all(|action| !["hud-pin", "reset-layout"].contains(&action.id)));
+    }
+
     #[test]
     fn comparison_and_editor_share_zoom_keys_and_four_distinct_pane_keys() {
         for (id, key) in [

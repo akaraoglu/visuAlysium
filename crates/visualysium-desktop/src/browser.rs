@@ -15,15 +15,34 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
+pub(crate) const UNKNOWN_SIZE: u64 = u64::MAX;
+pub(crate) const FIRST_NAMES_BATCH: usize = 128;
+
 pub fn list(path: &Path, cancel: &CancelToken) -> Result<Vec<Entry>, String> {
+    let mut entries = list_names(path, cancel, |_| Ok(()))?;
+    enrich(&mut entries, cancel)?;
+    Ok(entries)
+}
+
+pub(crate) fn list_names(
+    path: &Path,
+    cancel: &CancelToken,
+    mut first_rows: impl FnMut(&[Entry]) -> Result<(), String>,
+) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
         cancel.check().map_err(|e| e.to_string())?;
         let item = item.map_err(|e| e.to_string())?;
         // Follow a local symlink once; never descend into a directory here.
         let path = item.path();
-        let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let directory = metadata.is_dir();
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        let directory = if file_type.is_symlink() {
+            std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+        } else {
+            file_type.is_dir()
+        };
         entries.push(Entry {
             name: item.file_name().to_string_lossy().into_owned(),
             kind: if directory {
@@ -35,11 +54,26 @@ pub fn list(path: &Path, cancel: &CancelToken) -> Result<Vec<Entry>, String> {
             },
             path,
             directory,
-            size: metadata.len(),
-            modified: metadata.modified().ok(),
+            size: UNKNOWN_SIZE,
+            modified: None,
         });
+        if entries.len() == FIRST_NAMES_BATCH {
+            first_rows(&entries)?;
+        }
     }
     Ok(entries)
+}
+
+pub(crate) fn enrich(entries: &mut [Entry], cancel: &CancelToken) -> Result<(), String> {
+    for entry in entries {
+        cancel.check().map_err(|e| e.to_string())?;
+        if let Ok(metadata) = std::fs::metadata(&entry.path) {
+            entry.directory = metadata.is_dir();
+            entry.size = metadata.len();
+            entry.modified = metadata.modified().ok();
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -49,6 +83,16 @@ pub enum Sort {
     Size,
     Type,
     Modified,
+}
+
+fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        left.bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        left.to_lowercase().cmp(&right.to_lowercase())
+    }
 }
 
 pub fn ordered(
@@ -62,14 +106,14 @@ pub fn ordered(
     let mut result: Vec<_> = entries
         .iter()
         .filter(|e| {
-            e.name.to_lowercase().contains(&query)
+            (query.is_empty() || e.name.to_lowercase().contains(&query))
                 && (e.directory || kind.is_empty() || e.kind == kind)
         })
         .cloned()
         .collect();
     result.sort_by(|a, b| {
         let primary = match sort {
-            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Sort::Name => compare_names(&a.name, &b.name),
             Sort::Size => a.size.cmp(&b.size),
             Sort::Type => a.kind.cmp(&b.kind),
             Sort::Modified => a.modified.cmp(&b.modified),
@@ -79,6 +123,7 @@ pub fn ordered(
             .then_with(|| a.path.cmp(&b.path));
         b.directory
             .cmp(&a.directory)
+            .then_with(|| unknown(a, sort).cmp(&unknown(b, sort)))
             .then_with(|| if descending { order.reverse() } else { order })
     });
     result
@@ -93,7 +138,7 @@ pub(crate) fn sort_entries(
 ) -> Result<(), String> {
     let compare = |a: &Entry, b: &Entry| {
         let primary = match sort {
-            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Sort::Name => compare_names(&a.name, &b.name),
             Sort::Size => a.size.cmp(&b.size),
             Sort::Type => a.kind.cmp(&b.kind),
             Sort::Modified => a.modified.cmp(&b.modified),
@@ -103,6 +148,7 @@ pub(crate) fn sort_entries(
             .then_with(|| a.path.cmp(&b.path));
         b.directory
             .cmp(&a.directory)
+            .then_with(|| unknown(a, sort).cmp(&unknown(b, sort)))
             .then_with(|| if descending { order.reverse() } else { order })
     };
     let mut target = entries.clone();
@@ -130,6 +176,14 @@ pub(crate) fn sort_entries(
         width *= 2;
     }
     cancel.check().map_err(|e| e.to_string())
+}
+
+fn unknown(entry: &Entry, sort: Sort) -> bool {
+    match sort {
+        Sort::Size => entry.size == UNKNOWN_SIZE,
+        Sort::Modified => entry.modified.is_none(),
+        _ => false,
+    }
 }
 
 /// Adjacent image is intentionally separate from the next document tab.
@@ -182,7 +236,7 @@ pub(crate) fn image_candidate(entry: &Entry) -> bool {
 
 pub fn thumbnail_route(path: &Path) -> Result<(), String> {
     match path.extension().and_then(|s| s.to_str()).map(str::to_lowercase).as_deref() {
-        Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "vlys") => Ok(()),
+        Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "vlys" | "raf" | "nef") => Ok(()),
         _ => Err("Thumbnail unavailable: this codec has no bounded Browser preview route. Open in Editor to import.".into()),
     }
 }
@@ -203,6 +257,30 @@ mod tests {
     }
 
     #[test]
+    fn name_sort_matches_unicode_reference_for_five_thousand_entries() {
+        let entries: Vec<_> = (0..5_000)
+            .rev()
+            .map(|index| {
+                let prefix = ["Photo", "PHOTO", "photo", "Ångström", "ΟΣ"][index % 5];
+                entry(&format!("{prefix}-{:04}.jpg", index / 5), 0)
+            })
+            .collect();
+        let mut expected: Vec<_> = entries.iter().map(|entry| &entry.name).collect();
+        expected.sort_by_cached_key(|name| (name.to_lowercase(), *name));
+        let actual = ordered(&entries, "", "", Sort::Name, false);
+        assert!(actual
+            .iter()
+            .map(|entry| &entry.name)
+            .eq(expected.iter().copied()));
+        let mut worker = entries.into_iter().map(std::sync::Arc::new).collect();
+        sort_entries(&mut worker, Sort::Name, false, &CancelToken::default()).unwrap();
+        assert!(worker
+            .iter()
+            .map(|entry| &entry.name)
+            .eq(actual.iter().map(|entry| &entry.name)));
+    }
+
+    #[test]
     fn stable_filter_sort_and_adjacent_do_not_follow_tabs() {
         let entries = [entry("b.jpg", 2), entry("a.png", 4), entry("A.jpg", 2)];
         let sorted = ordered(&entries, "", "", Sort::Size, false);
@@ -216,9 +294,7 @@ mod tests {
         );
         assert!(adjacent(&sorted, Path::new("outside.jpg"), true).is_none());
         assert_eq!(ordered(&entries, "a", "JPG", Sort::Name, true).len(), 1);
-        assert!(thumbnail_route(Path::new("photo.NEF"))
-            .unwrap_err()
-            .contains("no bounded"));
+        assert!(thumbnail_route(Path::new("photo.NEF")).is_ok());
         assert_eq!(
             selection_positions(&sorted, &[PathBuf::from("b.jpg"), "filtered.png".into()]),
             [1]

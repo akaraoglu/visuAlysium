@@ -1,1 +1,10 @@
 /target/
+/results/
+/tests/acceptance/T042-evidence/
+/tests/acceptance/evidence/
+/tests/acceptance/intake-observations.json
+/tests/acceptance/T042-*.md
+/tests/acceptance/audit_native_preservation.py
+/tests/acceptance/run_native_checks.py
+/tests/acceptance/write_native_evidence.py
+/scripts/image

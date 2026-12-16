@@ -21,6 +21,16 @@ plugins=/tmp/visualysium-reference-tools/usr/lib/x86_64-linux-gnu/libheif/plugin
 if [[ -d "$plugins" && -z ${LIBHEIF_PLUGIN_PATH:-} ]]; then
     export LIBHEIF_PLUGIN_PATH="$plugins"
 fi
-nice -n 15 cargo +1.96.0 build --locked --offline --jobs 1 -p visualysium-desktop --bin visualysium
+profile=debug
+cargo_profile=()
+if [[ ${1:-} == --release ]]; then
+    profile=release
+    cargo_profile=(--release)
+    shift
+fi
+if [[ ${1:-} == -- ]]; then
+    shift
+fi
+nice -n 15 cargo +1.96.0 build --locked --offline --jobs 1 -p visualysium-desktop --bin visualysium "${cargo_profile[@]}"
 target_dir="${CARGO_TARGET_DIR:-target}"
-exec "$target_dir/debug/visualysium" "$@"
+exec "$target_dir/$profile/visualysium" "$@"

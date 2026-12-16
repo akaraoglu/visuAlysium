@@ -1,5 +1,5 @@
 use crate::{status, FormatError, NativeLibrary};
-use visualysium_core::{to_working, LinearFrame, ResourceLimits, RgbSpace};
+use visualysium_core::{to_working, CancelToken, CoreError, LinearFrame, ResourceLimits, RgbSpace};
 #[derive(Debug, Clone, Copy)]
 pub struct RawSettings {
     pub exposure_ev: f32,
@@ -10,6 +10,20 @@ impl Default for RawSettings {
     }
 }
 extern "C" {
+    fn vy_raw_thumbnail(
+        bytes: *const u8,
+        length: usize,
+        max_dimension: u32,
+        max_pixels: usize,
+        src_width: *mut u32,
+        src_height: *mut u32,
+        flip: *mut u32,
+        jpeg: *mut u8,
+        capacity: usize,
+        written: *mut usize,
+        cancelled: crate::raster::CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
     fn vy_raw_develop(
         data: *const u8,
         length: usize,
@@ -19,6 +33,77 @@ extern "C" {
         count: usize,
         fallback: *mut u32,
     ) -> i32;
+}
+
+pub(crate) fn embedded_preview(
+    bytes: &[u8],
+    edge: Option<u32>,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(crate::raster::CompactSrgb8, [u32; 2])>, FormatError> {
+    use crate::raster::{cancelled, decode_camera_jpeg};
+    const ENCODED_CAP: usize = 16 << 20;
+    const EXIF_SLACK: usize = 2048;
+    let capacity = bytes.len().min(ENCODED_CAP) + EXIF_SLACK;
+    limits.check_input(bytes.len())?;
+    let _output = limits.resources().scratch.reserve(capacity)?;
+    let mut width = 0;
+    let mut height = 0;
+    let mut flip = 0;
+    let mut written = 0;
+    let mut jpeg = vec![0; capacity];
+    let code = {
+        let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+        let header = bytes
+            .len()
+            .checked_add(4 << 20)
+            .ok_or(CoreError::SizeOverflow)?;
+        let _native = limits.resources().scratch.reserve(
+            header
+                .checked_add(2 * capacity + (1 << 20))
+                .ok_or(CoreError::SizeOverflow)?,
+        )?;
+        // ResourceLimits caps visible pixels (and the normative RGBA-f32 buffer),
+        // with no independent dimension cap beyond LibRaw's unsigned 16-bit sizes.
+        let (mut low, mut high) = (0u32, u32::from(u16::MAX).pow(2));
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if limits.image_bytes(mid, 1, 4, 4).is_ok() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        // SAFETY: input is charged by the caller; all pointers are live for the synchronous call.
+        unsafe {
+            vy_raw_thumbnail(
+                bytes.as_ptr(),
+                bytes.len(),
+                u32::from(u16::MAX),
+                low as usize,
+                &mut width,
+                &mut height,
+                &mut flip,
+                jpeg.as_mut_ptr(),
+                capacity,
+                &mut written,
+                cancelled,
+                std::ptr::from_ref(cancel).cast(),
+            )
+        }
+    };
+    cancel.check()?;
+    if code != 0 || written == 0 || written > capacity {
+        return Ok(None);
+    }
+    decode_camera_jpeg(
+        &jpeg[..written],
+        [width, height],
+        flip,
+        edge,
+        limits,
+        cancel,
+    )
 }
 /// Standard LibRaw linear RGB16. Fixed settings are included in import provenance.
 pub fn develop_rgb16(

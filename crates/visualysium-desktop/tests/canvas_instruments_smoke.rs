@@ -132,12 +132,14 @@ fn horizontal_wipe_matches(
             } else {
                 &after.2[row.clone()]
             };
-            // Native GSK clipping changes 8-bit rasterization by up to two
-            // levels on this renderer. The source texture is checked exactly.
+            // GSK Cairo can round linearly scaled, clipped pixels differently
+            // from the endpoint raster by three RGB levels. Keep alpha exact.
             actual.2[row]
-                .iter()
-                .zip(expected)
-                .all(|(a, b)| a.abs_diff(*b) <= 2)
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(4))
+                .all(|(a, b)| {
+                    a[3] == b[3] && a[..3].iter().zip(&b[..3]).all(|(a, b)| a.abs_diff(*b) <= 3)
+                })
         })
 }
 
@@ -215,24 +217,29 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         canvas.texture().is_some() && status.text().ends_with("Saved")
     });
     let histogram = named(&window, "image-histogram")
-        .downcast::<gtk::ToggleButton>()
+        .downcast::<gtk::CheckButton>()
         .unwrap();
     assert!(histogram.grab_focus());
-    histogram.emit_clicked();
-    let histogram_host = named(&window, "histogram-instrument");
-    until("direct Histogram toggle opens the instrument", || {
-        histogram_host.is_mapped() && histogram.is_active()
+    histogram.activate();
+    let histogram_card = named(&window, "info-histogram-card");
+    until("direct Histogram toggle shows the readout", || {
+        histogram_card.is_mapped() && histogram.is_active() && histogram.has_focus()
     });
-    let close = descendants(&histogram_host)
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-        .find(|button| button.tooltip_text().as_deref() == Some("Close instrument"))
+    histogram.activate();
+    until("Histogram hides without moving focus", || {
+        !histogram_card.is_mapped() && !histogram.is_active() && histogram.has_focus()
+    });
+    let properties = named(&window, "image-properties-toggle")
+        .downcast::<gtk::CheckButton>()
         .unwrap();
-    close.emit_clicked();
-    until(
-        "closing Histogram unchecks its trigger and restores focus",
-        || !histogram_host.is_mapped() && !histogram.is_active() && histogram.has_focus(),
-    );
+    assert_eq!(properties.label().as_deref(), Some("EXIF"));
+    let action = window.lookup_action("properties").unwrap();
+    for _ in 0..2 {
+        let expected = !properties.is_active();
+        action.activate(None);
+        assert_eq!(action.state().and_then(|state| state.get()), Some(expected));
+        assert_eq!(properties.is_active(), expected);
+    }
     until("Navigate has no idle diagnostic strip", || {
         draft_strip_is_clear(&window) == Some(true)
     });
@@ -371,11 +378,21 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                 [rect[0] + rect[2] * 0.25, rect[1] + rect[3] * 0.25]
             };
             let end = [start[0] + rect[2] * 0.2, start[1] + rect[3] * 0.1];
+            let perspective = (tool == "transform").then(|| {
+                descendants(&panel)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+                    .find(|dropdown| dropdown.tooltip_text().as_deref() == Some("Transform"))
+                    .unwrap()
+            });
             let original_value = named(&panel, field)
                 .downcast::<gtk::SpinButton>()
                 .unwrap()
                 .value();
             for completion in 0..3 {
+                if let Some(mode) = &perspective {
+                    mode.set_selected(1);
+                }
                 let untouched_file = std::fs::read(&path).unwrap();
                 drag.emit_by_name::<()>("drag-begin", &[&start[0], &start[1]]);
                 // Emitting drag-begin does not establish GTK's private event
@@ -398,7 +415,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                      start={start:?}, origin={origin:?}, offset={offset:?}, \
                      document_end={:?}, coordinates={}",
                     view.image_point(end, dimensions, viewport, canvas.scale_factor()),
-                    named(&window, "canvas-coordinates")
+                    named(&window, "pointer-coordinates")
                         .downcast::<gtk::Label>()
                         .unwrap()
                         .text()
@@ -407,8 +424,8 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     if completion == 0 {
                         key(canvas.upcast_ref(), gdk::Key::Escape);
                     } else {
-                        drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
                         button(&panel, "Cancel").emit_clicked();
+                        drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
                     }
                     assert!(!button(&panel, apply).is_sensitive());
                     assert_eq!(
@@ -422,8 +439,6 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     assert_eq!(std::fs::read(&path).unwrap(), untouched_file);
                 } else {
                     drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
-                    assert!(button(&panel, apply).is_sensitive());
-                    button(&panel, apply).emit_clicked();
                     for dialog in gtk::Window::list_toplevels()
                         .into_iter()
                         .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
@@ -504,13 +519,100 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .downcast::<gtk::SpinButton>()
         .unwrap()
         .set_value(9.);
-    assert!(named(&window, "canvas-coordinates")
+    assert!(named(&window, "pointer-coordinates")
         .downcast::<gtk::Label>()
         .unwrap()
         .text()
-        .contains("x 7.00 y 9.00"));
+        .contains("x 7 y 9 ·"));
     assert!(!button(&sampler, "Sample / Pin / Remove").is_sensitive());
+    let guide_menu = named(&window, "image-guides")
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    activate(&window, "photography");
+    let exposure = named(&window, "photo-value-0-0");
+    until("Photo Edit mapped before Guides", || exposure.is_mapped());
     activate(&window, "guides");
+    until("Guides mapped over Photo Edit", || {
+        named(&window, "panel-guides").is_mapped()
+    });
+    assert!(exposure.is_mapped());
+    assert_eq!(exposure, named(&window, "photo-value-0-0"));
+    guide_menu.popdown();
+    activate(&window, "crop");
+    let crop = named(&window, "panel-crop");
+    until("Crop mapped before Guides", || crop.is_mapped());
+    let crop_parent = crop.parent().unwrap();
+    guide_menu.popup();
+    until("Guides mapped over Crop", || {
+        named(&window, "panel-guides").is_mapped()
+    });
+    assert!(crop.is_mapped());
+    assert_eq!(crop.parent().as_ref(), Some(&crop_parent));
+    guide_menu.popdown();
+    let crop_width = named(&crop, "geometry-width")
+        .downcast::<gtk::SpinButton>()
+        .unwrap();
+    let original_width = crop_width.value();
+    let width = original_width - 1.;
+    crop_width.set_value(width);
+    assert!(button(&crop, "Apply crop").is_sensitive());
+    guide_menu.popup();
+    until("direct Guides preserves the in-flight Crop", || {
+        guide_menu.popover().unwrap().is_mapped()
+    });
+    assert_eq!(crop_width.value(), width);
+    assert!(button(&crop, "Apply crop").is_sensitive());
+    guide_menu.popdown();
+
+    let search_guides = || {
+        activate(&window, "search");
+        let search = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("Search editor actions"))
+            .unwrap();
+        until("modal Search deactivates the editor", || {
+            search.is_active() && !window.is_active()
+        });
+        let entry = descendants(search.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::SearchEntry>().ok())
+            .unwrap();
+        entry.set_text("Guides");
+        entry.emit_by_name::<()>("activate", &[]);
+        until("Search Actions maps Guides over Crop", || {
+            guide_menu.popover().unwrap().is_mapped()
+        });
+        assert!(crop.is_mapped());
+        assert_eq!(crop.parent().as_ref(), Some(&crop_parent));
+    };
+    search_guides();
+    assert_eq!(crop_width.value(), original_width);
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    guide_menu.popdown();
+
+    crop_width.set_value(width);
+    button(&crop, "Apply crop").emit_clicked();
+    until("Crop renders its committed width and settles", || {
+        !button(&crop, "Apply crop").is_sensitive()
+            && canvas
+                .texture()
+                .is_some_and(|texture| texture.width() == width as i32)
+    });
+    search_guides();
+    assert_eq!(crop_width.value(), width);
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+    assert!(window.lookup_action("undo").unwrap().is_enabled());
+    guide_menu.popdown();
+    activate(&window, "undo");
+    until("Undo restores original canvas", || {
+        canvas
+            .texture()
+            .is_some_and(|texture| texture.width() == original_width as i32)
+    });
+    activate(&window, "navigate");
+    guide_menu.popup();
     let navigate = named(&window, "panel-guides");
     let guide_details = named(&navigate, "session-guides-details")
         .downcast::<gtk::Expander>()
@@ -543,10 +645,12 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
             .unwrap()
             .string()
     };
-    assert!(guide_text().contains("10.00"));
+    assert!(guide_text().contains("10 px"));
+    guide_menu.popdown();
+    until("Guides popover closed", || !navigate.is_mapped());
     canvas.grab_focus();
     key(canvas.upcast_ref(), gdk::Key::Right);
-    assert!(guide_text().contains("11.00"));
+    assert!(guide_text().contains("11 px"));
     let rulers = descendants(&navigate)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
@@ -573,7 +677,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     // Synthetic gestures do not supply GTK's private start_point.
     drag.emit_by_name::<()>("drag-update", &[&(x + offset), &y]);
     drag.emit_by_name::<()>("drag-end", &[&offset, &0f64]);
-    assert!(guide_text().contains("14.00"));
+    assert!(guide_text().contains("14 px"));
     key(canvas.upcast_ref(), gdk::Key::Delete);
     assert_eq!(guides.model().unwrap().n_items(), 0);
     button(&navigate, "Add guide").emit_clicked();
@@ -582,126 +686,98 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "photography");
-    button(&window, "Curves…").emit_clicked();
-    let host = named(&window, "curve-instrument");
-    until("floating curve allocation", || {
-        host.is_mapped() && host.width() == 420 && host.height() == 304
-    });
-    for (items, selected) in [(3, 1), (4, 1), (3, 0), (4, 0)] {
-        let selector = descendants(&host)
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
-            .find(|w| w.model().is_some_and(|m| m.n_items() == items))
-            .unwrap();
-        selector.set_selected(selected);
-        until("virtual Curves remains mounted", || host.is_mapped());
-        assert_eq!(
-            descendants(&host)
-                .into_iter()
-                .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
-                .find(|w| w.model().is_some_and(|m| m.n_items() == items))
-                .unwrap()
-                .selected(),
-            selected
-        );
-        assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    }
-    let position = (host.margin_start(), host.margin_top());
-    let title = named(&host, "curve-title");
-    let controllers = title.observe_controllers();
-    let drag = (0..controllers.n_items())
-        .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
-        .unwrap();
-    drag.emit_by_name::<()>("drag-begin", &[&4f64, &4f64]);
-    drag.emit_by_name::<()>("drag-update", &[&-8f64, &0f64]);
-    assert_eq!(host.margin_start(), position.0 - 8);
-    assert!(key(&title, gdk::Key::Escape));
-    assert_eq!((host.margin_start(), host.margin_top()), position);
-    drag.emit_by_name::<()>("drag-end", &[&-8f64, &0f64]);
-    until(
-        "expanded instrument allocated before collapse baseline",
-        || host.is_mapped() && host.height() == 304,
-    );
-    let expanded_height = host.height();
-    let collapse = named(&host, "instrument-expand")
-        .downcast::<gtk::Button>()
-        .unwrap();
-    assert_eq!(collapse.tooltip_text().as_deref(), Some("Collapse"));
-    collapse.emit_clicked();
-    let scroller = named(&host, "curve-shell");
-    let title = named(&host, "curve-title");
-    let shell = title.parent().unwrap();
-    let expand = named(&title, "instrument-expand")
-        .downcast::<gtk::Button>()
-        .unwrap();
-    assert_eq!(expand.tooltip_text().as_deref(), Some("Expand"));
-    let observed = || {
-        format!(
-            "host={}x{} minimum={:?} expanded_height={} margins=({}, {}); \
-             scroller={}x{} request={:?} minimum={:?}; shell_children={}; title={}x{}; \
-             expand mapped={} sensitive={} focusable={} bounds={:?}",
-            host.width(),
-            host.height(),
-            host.measure(gtk::Orientation::Vertical, host.width()),
-            expanded_height,
-            host.margin_start(),
-            host.margin_top(),
-            scroller.width(),
-            scroller.height(),
-            scroller.size_request(),
-            scroller.measure(gtk::Orientation::Vertical, scroller.width()),
-            shell.observe_children().n_items(),
-            title.width(),
-            title.height(),
-            expand.is_mapped(),
-            expand.is_sensitive(),
-            expand.is_focusable(),
-            expand.compute_bounds(&host),
-        )
+    activate(&window, "curves");
+    let curve_section = || {
+        named(&window, "photo-section-curves")
+            .downcast::<gtk::Expander>()
+            .unwrap()
     };
-    until_observed(
-        "collapsed instrument",
-        || {
-            // 40 is the scroller's request, not a promise about the host's
-            // allocation: GTK also measures native header/scrollbar minimums.
-            scroller.height_request() == 40
-                && shell.first_child().as_ref() == Some(&title)
-                && title.next_sibling().is_none()
-                && host.is_mapped()
-                && host.height()
-                    == scroller
-                        .measure(gtk::Orientation::Vertical, scroller.width())
-                        .0
-                && host.height() < expanded_height
-                && title.height() > 0
-                && expand.is_mapped()
-                && expand.is_sensitive()
-                && expand.is_focusable()
-        },
-        observed,
-    );
-    expand.emit_clicked();
-    until("expanded instrument", || host.height() == 304);
-    let dock = descendants(&host)
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| b.tooltip_text().as_deref() == Some("Dock"))
+    assert!(curve_section().is_expanded());
+    for scope in 0..3 {
+        named(&window, "curve-scope")
+            .downcast::<gtk::DropDown>()
+            .unwrap()
+            .set_selected(scope);
+        for channel in 0..4 {
+            let channel_name = format!("curve-channel-{channel}");
+            named(&window, &channel_name)
+                .downcast::<gtk::ToggleButton>()
+                .unwrap()
+                .set_active(true);
+            assert!(named(&window, &channel_name)
+                .downcast::<gtk::ToggleButton>()
+                .unwrap()
+                .is_active());
+            let mut settled_plot = None;
+            until("inline curve graph allocated", || {
+                let plot = named(&window, "curve-canvas");
+                let width = plot.width();
+                if !plot.is_mapped()
+                    || width <= 0
+                    || plot.height() != (width * 3 / 4).clamp(180, 210)
+                {
+                    return false;
+                }
+                settled_plot = Some(plot);
+                true
+            });
+            let plot = settled_plot.unwrap();
+            assert!(plot.width() <= 280);
+            assert_eq!(plot.height(), (plot.width() * 3 / 4).clamp(180, 210));
+            assert!(plot.is_ancestor(&curve_section()));
+            assert!(!window.lookup_action("undo").unwrap().is_enabled());
+        }
+    }
+    let plot = named(&window, "curve-canvas");
+    let summary = named(&window, "curve-selection-summary")
+        .downcast::<gtk::Label>()
         .unwrap();
-    dock.emit_clicked();
-    until_observed(
-        "curve docks in shared inspector",
-        || host.is_mapped() && host.ancestor(gtk::ScrolledWindow::static_type()).is_some(),
-        observed,
-    );
-    let float = descendants(&host)
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| b.tooltip_text().as_deref() == Some("Float"))
+    let original_point = summary.text();
+    let controllers = plot.observe_controllers();
+    let keys = (0..controllers.n_items())
+        .find_map(|i| {
+            controllers
+                .item(i)
+                .and_downcast::<gtk::EventControllerKey>()
+        })
         .unwrap();
-    float.emit_clicked();
-    until("floating restored", || {
-        host.is_mapped() && host.height() == 304
-    });
+    let drag = (0..controllers.n_items())
+        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+    let stamp = canvas.published_stamp();
+    let args: [&dyn glib::value::ToValue; 3] =
+        [&gdk::Key::Up, &111u32, &gdk::ModifierType::empty()];
+    assert!(keys.emit_by_name::<bool>("key-pressed", &args));
+    assert_ne!(summary.text(), original_point);
+    assert!(key(&plot, gdk::Key::Escape));
+    assert!(keys.emit_by_name::<bool>("key-pressed", &args));
+    keys.emit_by_name::<()>("key-released", &args);
+    assert_eq!(summary.text(), original_point);
+    let x = 24.;
+    let y = f64::from(plot.height() - 16);
+    drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+    assert!(key(&plot, gdk::Key::Escape));
+    drag.emit_by_name::<()>("drag-update", &[&10f64, &-10f64]);
+    drag.emit_by_name::<()>("drag-end", &[&10f64, &-10f64]);
+    assert_eq!(summary.text(), original_point);
+    assert_eq!(canvas.published_stamp(), stamp);
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    let visibility = window.lookup_action("curve-visibility").unwrap();
+    activate(&window, "curve-visibility");
+    assert!(!curve_section().is_expanded());
+    assert_eq!(
+        visibility.state().and_then(|state| state.get()),
+        Some(false)
+    );
+    activate(&window, "curve-visibility");
+    assert!(curve_section().is_expanded());
+    assert_eq!(visibility.state().and_then(|state| state.get()), Some(true));
+    assert!(descendants(window.upcast_ref())
+        .iter()
+        .all(|widget| !matches!(
+            widget.widget_name().as_str(),
+            "curve-instrument" | "instrument-dock" | "image-curves"
+        )));
     until("reference ready", || {
         window.lookup_action("wipe").unwrap().is_enabled()
     });
@@ -710,6 +786,14 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .downcast::<gtk::SpinButton>()
         .unwrap();
     exposure.set_value(1.25);
+    exposure.emit_by_name::<()>("activate", &[]);
+    let branch = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<adw::MessageDialog>().ok())
+        .find(|dialog| dialog.widget_name() == "redo-branch-prompt")
+        .expect("exposure replaces the undone Crop history");
+    assert!(!branch.has_css_class("error"));
+    branch.response("continue");
     until("distinct edited comparison pixels", || {
         pixels(&canvas.texture().unwrap()) != original_pixels
     });
@@ -844,8 +928,12 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                         }
                     }
                 }
-                format!("position={position} grip={:?} canvas={}x{} local_y={local_y} origin={grip_origin:?} current_origin={local_origin:?} max_delta={max_delta} first_mismatches={mismatches:?}",
-                    grip.tooltip_text(), canvas.width(), canvas.height())
+                format!(
+                    "position={position} grip={:?} canvas={}x{} local_y={local_y} origin={grip_origin:?} current_origin={local_origin:?} max_delta={max_delta} first_mismatches={mismatches:?}",
+                    grip.tooltip_text(),
+                    canvas.width(),
+                    canvas.height()
+                )
             },
         );
         assert_eq!(
@@ -870,9 +958,41 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         canvas_pixels(&window, &canvas, &paintable)
             .is_some_and(|p| horizontal_wipe_matches(&p, &before, &after, 0.))
     });
+    let history_cursor = || {
+        named(&window, "history-states")
+            .downcast::<gtk::ListBox>()
+            .unwrap()
+            .selected_row()
+            .unwrap()
+            .index()
+    };
+    let committed_cursor = history_cursor();
+    let live_exposure = || {
+        named(&window, "photo-value-0-0")
+            .downcast::<gtk::SpinButton>()
+            .unwrap()
+    };
+    let exposure = live_exposure();
+    assert_eq!(exposure.value(), 1.25);
+    exposure.set_text("2.0");
+    assert_eq!(exposure.text(), "2.0");
+    assert_eq!(history_cursor(), committed_cursor);
     assert!(key(exposure.upcast_ref(), gdk::Key::Escape));
+    let exposure = live_exposure();
+    assert_eq!(exposure.value(), 1.25);
+    assert_eq!(exposure.text(), "1.25");
+    assert_eq!(history_cursor(), committed_cursor);
+    assert!(window.lookup_action("undo").unwrap().is_enabled());
+    let edited_stamp = canvas.published_stamp();
+    activate(&window, "undo");
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    until("Undo restores the pre-Exposure preview", || {
+        canvas.published_stamp() > edited_stamp
+    });
     geometry_smoke();
+    // Restore a dirty cursor for the close check without saving over the fixture.
+    activate(&window, "redo");
+    assert!(status.text().ends_with("Unsaved"));
     window.close();
     until("owned dirty close", || {
         for w in gtk::Window::list_toplevels() {

@@ -17,6 +17,7 @@ pub struct Session {
     pub save_options: SaveOptions,
     pub warnings: Vec<String>,
     pub provenance: String,
+    pub(crate) opened_file: Option<crate::worker::viewing::FileStamp>,
     /// Raster imports have an opening content baseline, but still need Save As.
     pub(crate) clean_opening: bool,
     draft: Option<TransactionId>,
@@ -45,6 +46,7 @@ impl Session {
             save_options,
             warnings,
             provenance,
+            opened_file: None,
             clean_opening: false,
             draft: None,
             preview: None,
@@ -690,7 +692,7 @@ pub fn photo_neutral(kind: &OperationKind) -> bool {
         OperationKind::Curves { scopes } => scopes
             .iter()
             .flatten()
-            .all(|curve| curve.nodes.iter().all(|point| point[0] == point[1])),
+            .all(|curve| curve.nodes.as_slice() == [[0., 0.], [1., 1.]]),
         _ => reset_operation(kind).is_some_and(|neutral| {
             parameters(kind)
                 .iter()

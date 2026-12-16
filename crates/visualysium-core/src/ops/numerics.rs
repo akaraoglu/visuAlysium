@@ -152,12 +152,12 @@ fn temperature(t: f32, tint: f32, baseline: f32, baseline_tint: f32) -> Result<M
     ))
 }
 
-struct Spline {
+pub(crate) struct Spline {
     nodes: Vec<[f64; 2]>,
     slopes: Vec<f64>,
 }
 impl Spline {
-    fn new(curve: &Curve) -> Self {
+    pub(crate) fn new(curve: &Curve) -> Self {
         let nodes: Vec<_> = curve.nodes.iter().map(|p| p.map(f64::from)).collect();
         let secants: Vec<_> = nodes
             .windows(2)
@@ -192,7 +192,7 @@ impl Spline {
         }
         Self { nodes, slopes }
     }
-    fn at(&self, v: f64) -> f64 {
+    pub(crate) fn at(&self, v: f64) -> f64 {
         let last = self.nodes.len() - 1;
         if v <= self.nodes[0][0] {
             return self.nodes[0][1] + (v - self.nodes[0][0]) * self.slopes[0];

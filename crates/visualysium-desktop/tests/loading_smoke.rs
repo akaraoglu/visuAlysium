@@ -1,7 +1,7 @@
 //! Narrow native loading smoke. Compile in the worker; Lead runs on its
 //! existing owned private display. No timing threshold is a performance claim.
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use std::time::{Duration, Instant};
 use visualysium_desktop::canvas::Canvas;
 
@@ -234,6 +234,143 @@ fn real_folder_thumbnails_open_first_frame_and_respond_to_input() {
         1,
         profiled_pixels.to_vec(),
     );
+    held_arrow_navigation(&app, &window, &status, &folder);
+
+    let large = folder.join("large");
+    std::fs::create_dir(&large).unwrap();
+    for index in 0..5_000 {
+        std::fs::copy(
+            fixtures.join("baseline.jpg"),
+            large.join(format!("{index:04}.jpg")),
+        )
+        .unwrap();
+    }
+    app.open(&[gio::File::for_path(&large)], "");
+    until(
+        "5,000-image folder publishes rows and paints visible thumbnails",
+        || {
+            grid.is_mapped()
+                && grid.model().is_some_and(|model| model.n_items() == 5_000)
+                && thumbnails() >= 2
+        },
+    );
+    app.open(&[gio::File::for_path(&folder)], "");
+    until("Browse switches away from the large folder", || {
+        grid.is_mapped() && grid.model().is_some_and(|model| model.n_items() == 12)
+    });
     window.close();
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn held_arrow_navigation(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    status: &gtk::Label,
+    folder: &std::path::Path,
+) {
+    let folder = folder.join("held-arrows");
+    std::fs::create_dir(&folder).unwrap();
+    for (index, width) in [320, 6000, 322, 5999, 324].into_iter().enumerate() {
+        let height = if width > 1_000 { 4000 } else { 120 };
+        let image =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, width, height)
+                .unwrap();
+        image.fill(0x305080ff);
+        image
+            .savev(folder.join(format!("{index}.png")), "png", &[])
+            .unwrap();
+    }
+    app.open(&[gio::File::for_path(folder.join("0.png"))], "");
+    until("first held-arrow photograph", || {
+        window.is_active()
+            && status.text().starts_with("320 × 120")
+            && window
+                .lookup_action("next-image")
+                .is_some_and(|action| action.is_enabled())
+    });
+    let controllers = window.observe_controllers();
+    let key = |key: gdk::Key, pressed: bool| {
+        let modifiers = gdk::ModifierType::empty();
+        let controllers = (0..controllers.n_items()).filter_map(|index| {
+            controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()
+        });
+        if pressed {
+            assert!(controllers.into_iter().any(|controller| {
+                controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &modifiers])
+            }));
+        } else {
+            for controller in controllers {
+                controller.emit_by_name::<()>("key-released", &[&key, &0u32, &modifiers]);
+            }
+        }
+    };
+    let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observe = observed.clone();
+    let handler = status.connect_label_notify(move |status| {
+        if status.text().starts_with("6000 × 4000") {
+            observe.set(true);
+        }
+    });
+    for _ in 0..4 {
+        key(gdk::Key::Right, true);
+    }
+    until("held Right resumes after the cold image commits", || {
+        status.text().starts_with("322 × 120")
+    });
+    assert!(observed.get(), "the cold intermediate image must commit");
+    key(gdk::Key::Right, false);
+
+    // Refresh 3.png so parallel lookahead prefetch does not make it an instant warm hit
+    // before exercising the in-flight key-release cancellation path.
+    let cold = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 5999, 4000)
+        .unwrap();
+    cold.fill(0x315181ff);
+    cold.savev(folder.join("3.png"), "png", &[]).unwrap();
+
+    key(gdk::Key::Right, true);
+    key(gdk::Key::Right, true);
+    key(gdk::Key::Right, false);
+    until("released Right commits only the in-flight image", || {
+        status.text().starts_with("5999 × 4000")
+    });
+    let released = Instant::now();
+    until("released Right queues no extra step", || {
+        assert!(status.text().starts_with("5999 × 4000"));
+        released.elapsed() >= Duration::from_millis(200)
+    });
+    key(gdk::Key::Left, true);
+    key(gdk::Key::Left, false);
+    until("distinct Left tap still navigates immediately", || {
+        status.text().starts_with("322 × 120")
+    });
+
+    observed.set(false);
+    key(gdk::Key::Left, true);
+    key(gdk::Key::Left, true);
+    until("held Left resumes after the cold image commits", || {
+        status.text().starts_with("320 × 120")
+    });
+    key(gdk::Key::Left, false);
+    assert!(observed.get(), "the reverse cold step must commit");
+
+    // X11 synthetic auto-repeat emits KeyRelease immediately before KeyPress.
+    // Coalescing that pair must keep advancing frames without stalling until real key lift.
+    observed.set(false);
+    key(gdk::Key::Right, true);
+    for _ in 0..3 {
+        key(gdk::Key::Right, false);
+        key(gdk::Key::Right, true);
+    }
+    until(
+        "X11 synthetic repeat advances continuously past intermediate frame",
+        || status.text().starts_with("322 × 120"),
+    );
+    assert!(
+        observed.get(),
+        "synthetic auto-repeat must still present the intermediate image"
+    );
+    key(gdk::Key::Right, false);
+    status.disconnect(handler);
 }

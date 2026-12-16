@@ -1,35 +1,47 @@
 //! Canvas gestures and local geometry drafts; selection coverage is prepared by Core.
+use super::info_overlay::{Data, ExifFacts, HistogramReadout, InfoModel};
 use super::inspector::body;
+use super::inspector::numeric_text;
 use super::*;
 
-type Bins = [[u64; 256]; 4];
 pub(super) const HISTOGRAM_RENDER_TAB: TabId = u64::MAX - 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadoutKey {
+    Preview(TabId, u64),
+    Edit(
+        TabId,
+        DocumentId,
+        Revision,
+        StateId,
+        Option<PreviewId>,
+        ContentHash,
+    ),
+}
+
+impl From<&FrameIdentity> for ReadoutKey {
+    fn from(frame: &FrameIdentity) -> Self {
+        Self::Edit(
+            frame.tab,
+            frame.document,
+            frame.revision,
+            frame.state,
+            frame.preview,
+            frame.colour,
+        )
+    }
+}
+
+pub(super) type ReadoutFrame = (ReadoutKey, crate::canvas::DisplayFrame);
 
 #[derive(Default)]
 pub(super) struct HistogramState {
-    pub frame: Option<(TabId, u64, crate::canvas::DisplayFrame)>,
-    result: Option<(TabId, u64, Box<Bins>)>,
+    pub frame: Option<ReadoutFrame>,
+    result: Option<(ReadoutKey, Data<Rc<HistogramReadout>>)>,
     running: bool,
-    channel: u32,
-    full_render: Option<(TabId, u64, CancelToken)>,
-    render_failed: Option<(TabId, u64)>,
-}
-
-fn histogram_bins(frame: &crate::canvas::DisplayFrame) -> Box<Bins> {
-    let mut bins = Box::new([[0; 256]; 4]);
-    for pixel in frame.rgba_rows().flat_map(|row| row.chunks_exact(4)) {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 {
-            continue;
-        }
-        let [red, green, blue] = [pixel[0], pixel[1], pixel[2]]
-            .map(|value| (u32::from(value) * 255 + alpha / 2) / alpha);
-        let luma = (2126 * red + 7152 * green + 722 * blue + 5000) / 10_000;
-        for (channel, value) in [red, green, blue, luma].into_iter().enumerate() {
-            bins[channel][value as usize] += 1;
-        }
-    }
-    bins
+    exif: Option<(TabId, PathBuf, Data<ExifFacts>)>,
+    full_render: Option<(ReadoutKey, u64, CancelToken)>,
+    render_failed: Option<ReadoutKey>,
 }
 
 impl Workspace {
@@ -46,16 +58,16 @@ impl Workspace {
         else {
             return;
         };
-        let key = (tab.id, tab.current_stamp);
+        let key = ReadoutKey::from(expected);
         let mut state = self.histogram.borrow_mut();
         if state
             .frame
             .as_ref()
-            .is_some_and(|(id, stamp, _)| (*id, *stamp) == key)
+            .is_some_and(|(cached, _)| *cached == key)
             || state
                 .full_render
                 .as_ref()
-                .is_some_and(|(id, stamp, _)| (*id, *stamp) == key)
+                .is_some_and(|(pending, _, _)| *pending == key)
             || state.render_failed == Some(key)
         {
             return;
@@ -67,8 +79,7 @@ impl Workspace {
         if current.revision != expected.revision || current.state_id != expected.state {
             return;
         }
-        let viewport =
-            [self.canvas.width(), self.canvas.height()].map(|extent| f64::from(extent.max(1)));
+        let viewport = self.render_viewport();
         let region = crate::view::View::default().render_region(
             dimensions,
             viewport,
@@ -80,9 +91,10 @@ impl Workspace {
         if let Some((_, _, previous)) = state.full_render.take() {
             previous.cancel();
         }
+        let serial = identity.serial;
         let result = self.worker.borrow_mut().enqueue(Job {
             tab: HISTOGRAM_RENDER_TAB,
-            ticket: key.1,
+            ticket: identity.serial,
             cancel: cancel.clone(),
             task: Task::Render {
                 identity,
@@ -91,7 +103,7 @@ impl Workspace {
             },
         });
         if result.is_ok() {
-            state.full_render = Some((key.0, key.1, cancel));
+            state.full_render = Some((key, serial, cancel));
         } else {
             state.render_failed = Some(key);
         }
@@ -99,238 +111,186 @@ impl Workspace {
 
     pub(super) fn histogram_frame_ready(self: &Rc<Self>, done: Finished) {
         if let Completion::Render { identity, frames } = done.completion {
-            let key = (identity.tab, identity.serial);
+            let key = ReadoutKey::from(&identity);
             let mut state = self.histogram.borrow_mut();
             if state
                 .full_render
                 .as_ref()
-                .is_none_or(|(id, stamp, _)| (*id, *stamp) != key)
+                .is_none_or(|(pending, serial, _)| *pending != key || *serial != identity.serial)
             {
                 return;
             }
             state.full_render = None;
-            if self.tabs.borrow().active().is_some_and(|tab| {
-                (tab.id, tab.current_stamp) == key && tab.pending_since.is_none()
-            }) {
+            if self
+                .tabs
+                .borrow()
+                .active()
+                .is_some_and(|tab| tab.expected.as_ref().map(ReadoutKey::from) == Some(key))
+            {
                 match frames {
-                    Ok((frame, _)) => state.frame = Some((key.0, key.1, frame)),
+                    Ok((frame, _)) => state.frame = Some((key, frame)),
                     Err(_) => state.render_failed = Some(key),
                 }
             }
             drop(state);
-            self.refresh_histogram();
+            self.refresh_image_info();
         }
     }
 
-    pub(super) fn refresh_histogram(self: &Rc<Self>) {
-        if !self.instruments[1].visible.get() || !self.instruments[1].is_expanded() {
+    pub(super) fn refresh_image_info(self: &Rc<Self>) {
+        let (show_histogram, show_exif) = self.image_info_checks();
+        let on_photo = self.pages.visible_child_name().as_deref() == Some("editor")
+            && self.stack.visible_child_name().as_deref() == Some("canvas");
+        self.image_info
+            .set_checks(on_photo && show_histogram, on_photo && show_exif);
+        if !on_photo || !(show_histogram || show_exif) {
+            self.allocate_image_info();
             return;
         }
-        self.request_histogram_frame();
-        let active = self.tabs.borrow().active;
-        let job = {
-            let mut state = self.histogram.borrow_mut();
-            let job = state
-                .frame
-                .as_ref()
-                .filter(|(tab, stamp, _)| {
-                    Some(*tab) == active
-                        && !state.running
-                        && !state
-                            .result
-                            .as_ref()
-                            .is_some_and(|(found, revision, _)| found == tab && revision == stamp)
-                })
-                .cloned();
-            state.running |= job.is_some();
-            job
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.active() else { return };
+        if self.replacement_load.get().is_some() {
+            self.image_info.present(&InfoModel {
+                source: self.replacement_load.get().unwrap_or_default(),
+                histogram: &Data::Waiting,
+                exif: &Data::Waiting,
+                dimensions: None,
+            });
+            self.allocate_image_info();
+            return;
+        }
+        let edited = tab.session.is_some();
+        if show_histogram && edited {
+            drop(tabs);
+            self.request_histogram_frame();
+        } else {
+            drop(tabs);
+        }
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.active() else { return };
+        let mut state = self.histogram.borrow_mut();
+        let key = tab
+            .expected
+            .as_ref()
+            .filter(|_| edited)
+            .map(ReadoutKey::from);
+        let full_frame = state.frame.as_ref().filter(|(cached, _)| match cached {
+            ReadoutKey::Preview(id, _) => !edited && *id == tab.id,
+            ReadoutKey::Edit(..) => key == Some(*cached),
+        });
+        let result = state
+            .result
+            .as_ref()
+            .filter(|(cached, _)| full_frame.is_some_and(|(frame_key, _)| cached == frame_key));
+        let histogram = if let Some((_, readout)) = result {
+            readout
+        } else if (key.is_some() && state.render_failed == key)
+            || tab.error.is_some()
+            || (full_frame.is_none() && !edited)
+        {
+            &Data::Unavailable
+        } else {
+            &Data::Waiting
         };
-        self.paint_histogram();
-        if let Some((tab, stamp, frame)) = job {
+        let histogram_job = if show_histogram && !state.running && result.is_none() {
+            full_frame.cloned()
+        } else {
+            None
+        };
+        let histogram = histogram.clone();
+        state.running |= histogram_job.is_some();
+        let mut exif_job = None;
+        if let Some(path) = tab.source.as_ref().filter(|_| show_exif) {
+            if state
+                .exif
+                .as_ref()
+                .is_none_or(|(id, source, _)| *id != tab.id || source != path)
+            {
+                let exif = if let Some(stamp) = tab.opened_file {
+                    exif_job = Some((tab.id, path.clone(), stamp));
+                    Data::Waiting
+                } else {
+                    Data::Unavailable
+                };
+                state.exif = Some((tab.id, path.clone(), exif));
+            }
+        }
+        self.image_info.present(&InfoModel {
+            source: tab.id,
+            histogram: &histogram,
+            exif: state
+                .exif
+                .as_ref()
+                .filter(|(id, path, _)| *id == tab.id && tab.source.as_ref() == Some(path))
+                .map_or(&Data::Empty, |(_, _, exif)| exif),
+            dimensions: tab.dimensions(),
+        });
+        drop(state);
+        drop(tabs);
+        self.allocate_image_info();
+        if let Some((key, frame)) = histogram_job {
             let weak = Rc::downgrade(self);
             glib::MainContext::default().spawn_local(async move {
-                let result = gio::spawn_blocking(move || histogram_bins(&frame)).await;
+                let result =
+                    gio::spawn_blocking(move || HistogramReadout::calculate(&frame, edited)).await;
                 if let Some(ui) = weak.upgrade() {
+                    let mut state = ui.histogram.borrow_mut();
+                    state.running = false;
+                    if state
+                        .frame
+                        .as_ref()
+                        .is_some_and(|(cached, _)| *cached == key)
                     {
-                        let mut state = ui.histogram.borrow_mut();
-                        state.running = false;
-                        if state.frame.as_ref().is_some_and(|(current, revision, _)| {
-                            *current == tab && *revision == stamp
-                        }) {
-                            match result {
-                                Ok(bins) => state.result = Some((tab, stamp, bins)),
-                                Err(_) => state.frame = None,
-                            }
-                        }
+                        let result = match result {
+                            Ok(Data::Ready(readout)) => Data::Ready(Rc::new(readout)),
+                            Ok(Data::Empty) => Data::Empty,
+                            _ => Data::Unavailable,
+                        };
+                        state.result = Some((key, result));
                     }
-                    ui.refresh_histogram();
+                    drop(state);
+                    ui.refresh_image_info();
+                }
+            });
+        }
+        if let Some((id, path, stamp)) = exif_job {
+            let weak = Rc::downgrade(self);
+            glib::MainContext::default().spawn_local(async move {
+                let result = ExifFacts::read(path.clone(), stamp).await;
+                if let Some(ui) = weak.upgrade() {
+                    let mut state = ui.histogram.borrow_mut();
+                    if let Some((_, _, cached)) = state
+                        .exif
+                        .as_mut()
+                        .filter(|(tab, source, _)| *tab == id && *source == path)
+                    {
+                        *cached = result;
+                    }
+                    drop(state);
+                    ui.refresh_image_info();
                 }
             });
         }
     }
 
-    fn paint_histogram(&self) {
-        let state = self.histogram.borrow();
-        let tabs = self.tabs.borrow();
-        let bins = tabs
-            .active()
-            .filter(|tab| tab.pending_since.is_none())
-            .and_then(|tab| state.bins(tab.id, tab.current_stamp, tab.session.is_some()));
-        let summary = match bins {
-            Some(bins) if bins[3].iter().any(|count| *count > 0) => {
-                let channel = if state.channel == 0 {
-                    3
-                } else {
-                    state.channel as usize - 1
-                };
-                format!(
-                    "Shadows {} · Highlights {}",
-                    bins[channel][0], bins[channel][255]
-                )
-            }
-            Some(_) => "No visible pixels".into(),
-            None if tabs.active().is_some_and(|tab| {
-                tab.pending_since.is_some() || state.running || state.full_render.is_some()
-            }) =>
-            {
-                "Updating histogram…".into()
-            }
-            None if tabs.active().is_some_and(|tab| tab.current.is_some()) => {
-                "Histogram unavailable".into()
-            }
-            None => "Waiting for image".into(),
+    pub(super) fn allocate_image_info(&self) {
+        let chip_shelf = if self.before_chip.is_visible() || self.after_chip.is_visible() {
+            self.before_chip
+                .measure(gtk::Orientation::Vertical, -1)
+                .1
+                .max(self.after_chip.measure(gtk::Orientation::Vertical, -1).1)
+                + 24
+        } else {
+            0
         };
-        for widget in widgets(self.instruments[1].host.upcast_ref()) {
-            match widget.widget_name().as_str() {
-                "histogram-summary" => {
-                    if let Ok(label) = widget.downcast::<gtk::Label>() {
-                        label.set_text(&summary);
-                    }
-                }
-                "image-histogram" => {
-                    widget.update_property(&[
-                        gtk::accessible::Property::Label("Current image · Whole image histogram"),
-                        gtk::accessible::Property::Description(&summary),
-                    ]);
-                    widget.queue_draw();
-                }
-                _ => {}
-            }
+        let was_suppressed = self.image_info.suppressed();
+        self.image_info
+            .allocate(self.canvas.width(), self.canvas.height() - chip_shelf);
+        if was_suppressed != self.image_info.suppressed()
+            && self.pages.visible_child_name().as_deref() == Some("editor")
+        {
+            self.update_status();
         }
-    }
-
-    pub(super) fn mount_histogram(self: &Rc<Self>, body: &gtk::Box) {
-        body.append(&super::inspector::body("Current image · Whole image"));
-        let selector = gtk::DropDown::from_strings(&["RGB + Luma", "R", "G", "B", "Luma"]);
-        selector.set_selected(self.histogram.borrow().channel);
-        selector.set_height_request(32);
-        selector.update_property(&[gtk::accessible::Property::Label("Histogram channel")]);
-        let weak = Rc::downgrade(self);
-        selector.connect_selected_notify(move |selector| {
-            if let Some(ui) = weak.upgrade() {
-                ui.histogram.borrow_mut().channel = selector.selected();
-                ui.paint_histogram();
-            }
-        });
-        body.append(&selector);
-        let plot = gtk::DrawingArea::new();
-        plot.set_widget_name("image-histogram");
-        plot.set_content_height(104);
-        let weak = Rc::downgrade(self);
-        plot.set_draw_func(move |plot, cr, width, height| {
-            let Some(ui) = weak.upgrade() else { return };
-            let ink = plot.color();
-            let line = gdk::RGBA::new(ink.red(), ink.green(), ink.blue(), 0.55);
-            let (width, height) = (f64::from(width) - 2., f64::from(height) - 4.);
-            cr.set_source_rgba(
-                line.red().into(),
-                line.green().into(),
-                line.blue().into(),
-                line.alpha().into(),
-            );
-            cr.set_line_width(1.);
-            for division in 0..=4 {
-                let x = 1. + width * f64::from(division) / 4.;
-                cr.move_to(x, 1.);
-                cr.line_to(x, height + 2.);
-            }
-            let _ = cr.stroke();
-            let tabs = ui.tabs.borrow();
-            let state = ui.histogram.borrow();
-            let Some(bins) = tabs
-                .active()
-                .filter(|tab| tab.pending_since.is_none())
-                .and_then(|tab| state.bins(tab.id, tab.current_stamp, tab.session.is_some()))
-            else {
-                return;
-            };
-            let max = bins.iter().flatten().copied().max().unwrap_or(0);
-            if max == 0 {
-                return;
-            }
-            let colors = if ui.theme.get() == 2 {
-                ["#A12A39", "#23663D", "#245DA5"]
-            } else {
-                ["#FFA3A3", "#A8E0AB", "#A8CAFF"]
-            };
-            for (channel, counts) in bins.iter().enumerate() {
-                if state.channel != 0 && state.channel as usize != channel + 1 {
-                    continue;
-                }
-                let color =
-                    if channel < 3 && ui.theme.get() != 3 && !crate::app::effective_high_contrast()
-                    {
-                        gdk::RGBA::parse(colors[channel]).unwrap_or(ink)
-                    } else {
-                        ink
-                    };
-                cr.set_source_rgba(
-                    color.red().into(),
-                    color.green().into(),
-                    color.blue().into(),
-                    color.alpha().into(),
-                );
-                cr.set_dash(
-                    match channel {
-                        1 => &[5., 2.],
-                        2 => &[1., 2.],
-                        _ => &[],
-                    },
-                    0.,
-                );
-                cr.set_line_width(if channel == 3 && state.channel == 0 {
-                    2.
-                } else {
-                    1.5
-                });
-                for (bin, count) in counts.iter().enumerate() {
-                    let x = 1. + width * bin as f64 / 255.;
-                    let y = 1. + height * (1. - *count as f64 / max as f64);
-                    if bin == 0 {
-                        cr.move_to(x, y);
-                    } else {
-                        cr.line_to(x, y);
-                    }
-                }
-                let _ = cr.stroke();
-            }
-        });
-        body.append(&plot);
-        let summary = super::inspector::body("Waiting for image");
-        summary.set_widget_name("histogram-summary");
-        body.append(&summary);
-    }
-}
-
-impl HistogramState {
-    fn bins(&self, active: TabId, current_stamp: u64, editable: bool) -> Option<&Bins> {
-        let (tab, stamp, _) = self.frame.as_ref()?;
-        let (result_tab, result_stamp, bins) = self.result.as_ref()?;
-        (*tab == active
-            && (!editable || *stamp == current_stamp)
-            && tab == result_tab
-            && stamp == result_stamp)
-            .then_some(bins.as_ref())
     }
 }
 
@@ -347,7 +307,7 @@ pub(super) struct LocalDraft {
     selected_guide: Option<usize>,
     rulers: bool,
     diameter: f64,
-    numbers: Vec<(String, f64)>,
+    pub(super) numbers: Vec<(String, f64)>,
     pub(super) closed: bool,
     constrain: bool,
     from_center: bool,
@@ -387,7 +347,7 @@ impl LocalDraft {
             return None;
         }
         Some(match self.tool {
-            "crop" | "rotate" => "Geometry draft · Apply to commit",
+            "crop" | "rotate" | "transform" => "Geometry pending · Release to apply",
             "region" => "Zoom region · release to zoom",
             "marquee" | "freehand" | "contiguous" => {
                 "Selection draft · Select applies · Esc cancels"
@@ -406,16 +366,13 @@ pub(super) fn widgets(root: &gtk::Widget) -> Vec<gtk::Widget> {
     }
     result
 }
-pub(super) fn curve_plots(host: &gtk::Box) -> Vec<gtk::DrawingArea> {
-    widgets(host.upcast_ref())
-        .into_iter()
-        .filter_map(|w| w.downcast().ok())
-        .collect()
+
+fn has_mapped_popover(root: &gtk::Widget) -> bool {
+    std::iter::successors(root.first_child(), gtk::Widget::next_sibling).any(|child| {
+        child.is_mapped() && (child.is::<gtk::Popover>() || has_mapped_popover(&child))
+    })
 }
-#[cfg(test)]
-fn bounded_position(position: [f64; 2], size: [f64; 2], shell: [f64; 2]) -> [f64; 2] {
-    std::array::from_fn(|i| position[i].clamp(16., (size[i] - shell[i] - 16.).max(16.)))
-}
+
 fn region_intersection(a: [f64; 2], b: [f64; 2], d: [u32; 2]) -> Option<[f64; 4]> {
     let x = a[0].min(b[0]).clamp(0., f64::from(d[0]));
     let y = a[1].min(b[1]).clamp(0., f64::from(d[1]));
@@ -468,10 +425,10 @@ impl Workspace {
             });
             chip.add_css_class("osd");
             chip.set_halign(align);
-            chip.set_valign(gtk::Align::Start);
+            chip.set_valign(gtk::Align::End);
             chip.set_margin_start(24);
             chip.set_margin_end(24);
-            chip.set_margin_top(24);
+            chip.set_margin_bottom(88);
             chip.set_height_request(24);
             chip.set_can_target(false);
         }
@@ -614,48 +571,6 @@ impl Workspace {
         self.comparison_grip
             .set_margin_top((p[1] - 16.).clamp(0., (size[1] - 32.).max(0.)) as i32);
     }
-    pub(super) fn mount_curves(
-        self: &Rc<Self>,
-        panel: &gtk::Box,
-        numbers: &gtk::Box,
-        plot: &gtk::DrawingArea,
-    ) {
-        let shell = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        shell.set_margin_start(12);
-        shell.set_margin_end(12);
-        let title = self.instrument_title(0);
-        shell.append(&title);
-        if self.instruments[0].is_expanded() {
-            shell.append(panel);
-            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let numeric = gtk::MenuButton::builder().label("Points / numeric").build();
-            let popover = gtk::Popover::new();
-            let scroll = gtk::ScrolledWindow::builder()
-                .min_content_width(280)
-                .max_content_height(360)
-                .propagate_natural_height(true)
-                .child(numbers)
-                .build();
-            popover.set_child(Some(&scroll));
-            numeric.set_popover(Some(&popover));
-            footer.append(&numeric);
-            let status = body("Curve points · Histogram unavailable");
-            status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            footer.append(&status);
-            shell.append(&footer);
-        }
-        let scroller = gtk::ScrolledWindow::builder().child(&shell).build();
-        scroller.set_widget_name("curve-shell");
-        plot.set_content_height(if self.canvas_overlay.width() >= 1000 {
-            216
-        } else {
-            184
-        });
-        self.curve_host.append(&scroller);
-        self.mount_instrument(0);
-        self.place_instruments();
-    }
-
     pub(super) fn connect_instruments(self: &Rc<Self>) {
         let overlay = &self.draft_overlay;
         overlay.set_widget_name("canvas-draft-overlay");
@@ -691,11 +606,10 @@ impl Workspace {
             ui.selection_tick();
             glib::ControlFlow::Continue
         });
-        // This overlay only draws. GTK still routes input to canvas and curves.
+        // This overlay only draws. GTK still routes input to the canvas.
         self.canvas_overlay.add_overlay(overlay);
         self.install_comparison_grip();
-        self.canvas_overlay.remove_overlay(&self.curve_host);
-        self.canvas_overlay.add_overlay(&self.curve_host);
+
         let click = gtk::GestureClick::new();
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |_, n, x, y| {
@@ -710,7 +624,7 @@ impl Workspace {
                     ui.local.borrow_mut().selected_guide = Some(i);
                     ui.refresh_guide_list();
                     ui.show_guide_controls();
-                    if let Some(spin) = ui.tool_spin("guides", "Guide position (document px)") {
+                    if let Some(spin) = ui.guide_position() {
                         spin.grab_focus();
                     }
                 }
@@ -723,11 +637,20 @@ impl Workspace {
                 if let Some(ui) = weak.upgrade() {
                     ui.temporary_pan.set(false);
                     ui.hold_before(false);
-                    ui.cancel_local();
+                    // X11 can deactivate the main surface while an attached
+                    // popover holds focus. The editor still owns that input.
+                    if !has_mapped_popover(window.upcast_ref()) {
+                        ui.cancel_pending_numeric();
+                        if ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
+                        {
+                            ui.cancel_geometry_values(ui.active_tool.get());
+                        } else {
+                            ui.cancel_local();
+                        }
+                    }
                     if ui.drag_active.replace(false) && ui.drag_wipe.get() {
                         ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
                     }
-                    ui.cancel_instrument_moves();
                 }
             }
         });
@@ -777,8 +700,10 @@ impl Workspace {
         let point = draft.cursor.or_else(|| draft.points.last().copied());
         if let Some(p) = point {
             let text = format!(
-                "Document x {:.2} y {:.2} · local {}",
-                p[0], p[1], draft.tool
+                "Document x {} y {} · local {}",
+                numeric_text(p[0], 2),
+                numeric_text(p[1], 2),
+                draft.tool
             );
             self.coordinates.set_text(&text);
             self.canvas
@@ -829,25 +754,34 @@ impl Workspace {
             pins,
             ..Default::default()
         };
-        if id == "transform" {
-            if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
-                draft.corners = Some([
-                    [0., 0.],
-                    [f64::from(d[0]), 0.],
-                    [f64::from(d[0]), f64::from(d[1])],
-                    [0., f64::from(d[1])],
-                ]);
-            }
-        }
         drop(draft);
         if [
-            "crop", "rotate", "marquee", "sampler", "brush", "eraser", "gradient", "clone", "heal",
+            "crop",
+            "rotate",
+            "transform",
+            "marquee",
+            "sampler",
+            "brush",
+            "eraser",
+            "gradient",
+            "clone",
+            "heal",
         ]
         .contains(&id)
         {
             self.read_local_numbers(id);
         }
         self.sync_local_numbers();
+        self.update_local_overlay();
+    }
+
+    pub(super) fn clear_geometry_overlay(&self) {
+        let mut draft = self.local.borrow_mut();
+        draft.rect = None;
+        draft.corners = None;
+        draft.points.clear();
+        self.local_handle.set(None);
+        drop(draft);
         self.update_local_overlay();
     }
 
@@ -871,11 +805,17 @@ impl Workspace {
             return false;
         };
         let tool = self.active_tool.get();
+        if tool == "transform" && self.tool_choice_index(tool, "Transform") == 0 && !region {
+            return false;
+        }
         let hit_guide = if tool == "navigate" && !region {
             self.guide_at(point)
         } else {
             None
         };
+        if ["crop", "rotate", "transform"].contains(&tool) && !region {
+            p = self.snap_to_guides(p);
+        }
         if tool == "crop" {
             if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
                 p = [
@@ -911,6 +851,12 @@ impl Workspace {
         {
             return false;
         }
+        if !region && matches!(tool, "crop" | "rotate" | "transform") {
+            self.stage_geometry();
+            if tool == "transform" && self.local.borrow().corners.is_none() {
+                self.read_local_numbers(tool);
+            }
+        }
         self.local_before.replace(Some(self.local.borrow().clone()));
         self.local_drag.set(Some(p));
         self.local_handle.set(None);
@@ -942,7 +888,9 @@ impl Workspace {
             self.local_handle.set(Some(8));
         } else if draft.setting_source {
             draft.source = Some(p);
-        } else if tool == "crop" || tool == "transform" {
+        } else if tool == "crop"
+            || (tool == "transform" && self.tool_choice_index(tool, "Transform") == 1)
+        {
             let handles = draft.rect.map(rect_handles).unwrap_or_default();
             let factor = self.tabs.borrow().active().map_or(1., |t| {
                 t.view().factor(
@@ -1004,6 +952,9 @@ impl Workspace {
         let Some(start) = self.local_drag.get() else {
             return;
         };
+        if ["crop", "rotate", "transform"].contains(&self.local.borrow().tool) {
+            p = self.snap_to_guides(p);
+        }
         let mut draft = self.local.borrow_mut();
         if draft.tool == "crop" {
             if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
@@ -1119,6 +1070,10 @@ impl Workspace {
             self.local.borrow_mut().closed = true;
         }
         self.local_before.take();
+        match draft.tool {
+            "crop" | "rotate" | "transform" => self.finish_geometry_gesture(draft.tool, true),
+            _ => {}
+        }
         self.render_path_rows();
         self.refresh_guide_list();
         if ["marquee", "contiguous"].contains(&draft.tool)
@@ -1236,16 +1191,20 @@ impl Workspace {
                 return true;
             }
         }
+        let perspective = self.tool_choice_index("transform", "Transform") == 1;
+        let navigate = self.active_tool.get() == "navigate";
         let mut draft = self.local.borrow_mut();
         if key == gdk::Key::Return && draft.tool == "freehand" {
             draft.closed = true;
         } else if key == gdk::Key::BackSpace && draft.tool == "freehand" {
             draft.points.pop();
             draft.closed = false;
-        } else if key == gdk::Key::Delete && draft.selected_guide.is_some() {
+        } else if key == gdk::Key::Delete && navigate && draft.selected_guide.is_some() {
             let i = draft.selected_guide.take().unwrap();
             draft.guides.remove(i);
-        } else if key == gdk::Key::Tab && (draft.rect.is_some() || draft.corners.is_some()) {
+        } else if key == gdk::Key::Tab
+            && (draft.rect.is_some() || perspective && draft.corners.is_some())
+        {
             let n = if draft.tool == "transform" { 5 } else { 8 };
             self.local_handle
                 .set(Some((self.local_handle.get().unwrap_or(n - 1) + 1) % n));
@@ -1253,10 +1212,13 @@ impl Workspace {
             key,
             gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
         ) && (draft.rect.is_some()
-            || draft.corners.is_some()
+            || perspective && draft.corners.is_some()
             || draft.cursor.is_some() && self.active_tool.get() == "sampler"
-            || draft.selected_guide.is_some())
+            || navigate && draft.selected_guide.is_some())
         {
+            if matches!(draft.tool, "crop" | "rotate" | "transform") {
+                self.stage_geometry();
+            }
             let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
                 10.
             } else if state.contains(gdk::ModifierType::ALT_MASK) {
@@ -1278,7 +1240,7 @@ impl Workspace {
             } else {
                 0.
             };
-            if let Some(i) = draft.selected_guide {
+            if let Some(i) = draft.selected_guide.filter(|_| navigate) {
                 let (horizontal, value) = &mut draft.guides[i];
                 *value += if *horizontal { dy } else { dx };
             } else if let Some(corners) = &mut draft.corners {
@@ -1373,9 +1335,21 @@ impl Workspace {
             }
             let _ = cr.stroke();
         }
+        if self.show_grid.get() {
+            cr.set_source_rgba(0.75, 0.8, 0.85, 0.45);
+            for i in 1..4 {
+                let x = rect[0] + rect[2] * f64::from(i) / 4.;
+                let y = rect[1] + rect[3] * f64::from(i) / 4.;
+                cr.move_to(x, rect[1]);
+                cr.line_to(x, rect[1] + rect[3]);
+                cr.move_to(rect[0], y);
+                cr.line_to(rect[0] + rect[2], y);
+            }
+            let _ = cr.stroke();
+        }
         cr.set_source_rgb(0.5, 0.8, 1.);
         cr.set_dash(&[5., 3.], 0.);
-        for (horizontal, position) in &draft.guides {
+        for (horizontal, position) in draft.guides.iter().filter(|_| self.show_guides.get()) {
             if *horizontal {
                 let y = map([0., *position])[1];
                 cr.move_to(0., y);
@@ -1404,10 +1378,12 @@ impl Workspace {
                 }
                 cr.close_path();
                 dual_stroke(cr);
-                for p in corners.into_iter().chain([corner_center(corners)]) {
-                    let p = map(p);
-                    cr.rectangle(p[0] - 6., p[1] - 6., 12., 12.);
-                    dual_stroke(cr);
+                if self.tool_choice_index("transform", "Transform") == 1 {
+                    for p in corners.into_iter().chain([corner_center(corners)]) {
+                        let p = map(p);
+                        cr.rectangle(p[0] - 6., p[1] - 6., 12., 12.);
+                        dual_stroke(cr);
+                    }
                 }
             }
             if let Some(r) = draft.rect {
@@ -1539,7 +1515,46 @@ impl Workspace {
             })
             .map_or(0, |d| d.selected())
     }
+    fn snap_to_guides(&self, mut point: [f64; 2]) -> [f64; 2] {
+        if !self.snap_guides.get() || !self.show_guides.get() {
+            return point;
+        }
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.active() else {
+            return point;
+        };
+        let Some(dimensions) = tab.dimensions() else {
+            return point;
+        };
+        let threshold = 6.
+            / tab.view().factor(
+                dimensions,
+                [
+                    f64::from(self.canvas.width()),
+                    f64::from(self.canvas.height()),
+                ],
+                self.canvas.scale_factor(),
+            );
+        let draft = self.local.borrow();
+        for (axis, coordinate) in point.iter_mut().enumerate() {
+            if let Some(nearest) = draft
+                .guides
+                .iter()
+                .filter(|(horizontal, _)| usize::from(*horizontal) == axis)
+                .map(|(_, position)| *position)
+                .filter(|position| (*position - *coordinate).abs() <= threshold)
+                .min_by(|a, b| (a - *coordinate).abs().total_cmp(&(b - *coordinate).abs()))
+            {
+                *coordinate = nearest;
+            }
+        }
+        point
+    }
+
     fn guide_at(&self, point: [f64; 2]) -> Option<usize> {
+        if !self.show_guides.get() {
+            return None;
+        }
         let p = self.image_point(point)?;
         let tabs = self.tabs.borrow();
         let tab = tabs.active()?;
@@ -1761,45 +1776,30 @@ impl Workspace {
     }
     fn transform_numbers(&self, changed: &str) {
         let id = "transform";
-        if changed.starts_with("Top ") || changed.starts_with("Bottom ") {
-            self.read_local_numbers(id);
-            self.sync_local_numbers();
-            return;
-        }
-        let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) else {
-            return;
-        };
-        let v = |name| self.tool_value(id, name);
-        let mut draft = self.local.borrow_mut();
-        if changed == "Center x" || changed == "Center y" {
+        if self.tool_choice_index(id, "Transform") == 1
+            && ["Center x", "Center y"].contains(&changed)
+        {
+            let mut draft = self.local.borrow_mut();
             if let Some(corners) = draft.corners.as_mut() {
                 let old = corner_center(*corners);
-                let delta = [v("Center x") - old[0], v("Center y") - old[1]];
+                let delta = [
+                    self.tool_value(id, "Center x") - old[0],
+                    self.tool_value(id, "Center y") - old[1],
+                ];
                 for p in corners {
                     p[0] += delta[0];
                     p[1] += delta[1];
                 }
             }
+            drop(draft);
+            self.sync_local_numbers();
+            self.update_local_overlay();
         } else {
-            let cx = f64::from(d[0]) / 2.;
-            let cy = f64::from(d[1]) / 2.;
-            let angle = v("Rotation (degrees)").to_radians();
-            let (sin, cos) = angle.sin_cos();
-            let sx = v("Scale x (%)") / 100.;
-            let sy = v("Scale y (%)") / 100.;
-            let tx = v("Translation x (px)");
-            let ty = v("Translation y (px)");
-            let shx = v("Shear x");
-            let shy = v("Shear y");
-            draft.corners = Some([[-cx, -cy], [cx, -cy], [cx, cy], [-cx, cy]].map(|p| {
-                let x = p[0] * sx + p[1] * shx;
-                let y = p[1] * sy + p[0] * shy;
-                [cx + tx + x * cos - y * sin, cy + ty + x * sin + y * cos]
-            }));
+            self.read_local_numbers(id);
+            if self.tool_choice_index(id, "Transform") == 1 {
+                self.sync_local_numbers();
+            }
         }
-        drop(draft);
-        self.sync_local_numbers();
-        self.update_local_overlay();
     }
     pub(super) fn read_local_numbers(&self, id: &'static str) {
         let mut draft = self.local.borrow_mut();
@@ -1814,12 +1814,29 @@ impl Workspace {
                 v("geometry-height"),
             ]);
         } else if id == "transform" {
-            draft.corners = Some([
-                [v("Top left x"), v("Top left y")],
-                [v("Top right x"), v("Top right y")],
-                [v("Bottom right x"), v("Bottom right y")],
-                [v("Bottom left x"), v("Bottom left y")],
-            ]);
+            draft.rect = None;
+            draft.corners =
+                if self.tool_choice_index(id, "Transform") == 0 {
+                    self.tabs
+                        .borrow()
+                        .active()
+                        .and_then(|t| t.dimensions())
+                        .and_then(|size| {
+                            let homography = self.transform_delta(size).ok()?;
+                            let m = homography.matrix();
+                            let [w, h] = size.map(f64::from);
+                            Some([[0., 0.], [w, 0.], [w, h], [0., h]].map(|[x, y]| {
+                                [m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]]
+                            }))
+                        })
+                } else {
+                    Some([
+                        [v("Top left x"), v("Top left y")],
+                        [v("Top right x"), v("Top right y")],
+                        [v("Bottom right x"), v("Bottom right y")],
+                        [v("Bottom left x"), v("Bottom left y")],
+                    ])
+                };
         } else if id == "rotate" {
             if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
                 let (sin, cos) = v("Angle (degrees)").to_radians().sin_cos();
@@ -1862,7 +1879,10 @@ impl Workspace {
                 spin.set_value(value);
             }
         };
-        if let Some(corners) = draft.corners {
+        if let Some(corners) = draft
+            .corners
+            .filter(|_| self.tool_choice_index(id, "Transform") == 1)
+        {
             for (names, p) in [
                 ["Top left x", "Top left y"],
                 ["Top right x", "Top right y"],
@@ -1930,23 +1950,42 @@ impl Workspace {
         self.update_geometry_actions();
     }
 
-    pub(super) fn show_guide_controls(&self) {
-        self.tool_pages.set_visible_child_name("guides");
-        self.selected_action_pages.set_visible_child_name("tool");
-        self.inspector_pages
-            .set_visible_child_name("selected-action");
-        self.show_inspector(true);
+    pub(super) fn show_guide_controls(self: &Rc<Self>) {
+        self.ensure_guides_popover();
+        self.image_guides.popup();
     }
 
     pub(super) fn navigation_instruments(self: &Rc<Self>, panel: &gtk::Box) {
-        let guides = gtk::Expander::builder().label("Guides").build();
+        let guides = gtk::Expander::builder()
+            .label("Guides")
+            .expanded(true)
+            .build();
         guides.set_widget_name("session-guides-details");
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
         guides.set_child(Some(&fields));
         panel.append(&guides);
         let panel = &fields;
-        tools::choice(panel, "Guide orientation", &["Vertical", "Horizontal"]);
-        tools::number(panel, "Guide position (document px)", 0., 131072., 0., 1.);
+        let orientation = tools::choice(panel, "Guide orientation", &["Vertical", "Horizontal"]);
+        let position = tools::number(panel, "Guide position (document px)", 0., 131072., 0., 1.);
+        for (label, setting) in [
+            ("Grid", &self.show_grid),
+            ("Guides", &self.show_guides),
+            ("Snap to guides", &self.snap_guides),
+        ] {
+            let toggle = tools::check(panel, label, setting.get());
+            let weak = Rc::downgrade(self);
+            toggle.connect_toggled(move |toggle| {
+                if let Some(ui) = weak.upgrade() {
+                    let setting = match label {
+                        "Grid" => &ui.show_grid,
+                        "Guides" => &ui.show_guides,
+                        _ => &ui.snap_guides,
+                    };
+                    setting.set(toggle.is_active());
+                    ui.update_local_overlay();
+                }
+            });
+        }
         let rulers = tools::check(panel, "Session rulers / guides", false);
         let weak = Rc::downgrade(self);
         rulers.connect_toggled(move |c| {
@@ -1959,16 +1998,17 @@ impl Workspace {
         list.set_widget_name("session-guides");
         panel.append(&list);
         let weak = Rc::downgrade(self);
+        let selected_orientation = orientation.downgrade();
         list.connect_selected_notify(move |d| {
             if let Some(ui) = weak.upgrade() {
-                if ui.active_tool.get() != "navigate" {
-                    return;
-                }
                 let guide = ui.local.borrow().guides.get(d.selected() as usize).copied();
-                if let Some((_, value)) = guide {
-                    ui.local.borrow_mut().selected_guide = Some(d.selected() as usize);
-                    if let Some(spin) = ui.tool_spin("guides", "Guide position (document px)") {
+                ui.local.borrow_mut().selected_guide = guide.map(|_| d.selected() as usize);
+                if let Some((horizontal, value)) = guide {
+                    if let Some(spin) = ui.guide_position() {
                         spin.set_value(value);
+                    }
+                    if let Some(orientation) = selected_orientation.upgrade() {
+                        orientation.set_selected(u32::from(horizontal));
                     }
                 }
             }
@@ -1981,21 +2021,22 @@ impl Workspace {
             let button = gtk::Button::with_label(label);
             panel.append(&button);
             let weak = Rc::downgrade(self);
-            let list = list.clone();
+            let list = list.downgrade();
+            let position = position.downgrade();
+            let orientation = orientation.downgrade();
             button.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    let horizontal = ui
-                        .tool_pages
-                        .child_by_name("guides")
-                        .and_then(|p| {
-                            widgets(&p).into_iter().find_map(|w| {
-                                w.downcast::<gtk::DropDown>().ok().filter(|d| {
-                                    d.tooltip_text().as_deref() == Some("Guide orientation")
-                                })
-                            })
-                        })
-                        .is_some_and(|d| d.selected() == 1);
-                    let value = ui.tool_value("guides", "Guide position (document px)");
+                if let (Some(ui), Some(list), Some(position), Some(orientation)) = (
+                    weak.upgrade(),
+                    list.upgrade(),
+                    position.upgrade(),
+                    orientation.upgrade(),
+                ) {
+                    position.update();
+                    if position.has_css_class("error") && label != "Remove selected guide" {
+                        return;
+                    }
+                    let horizontal = orientation.selected() == 1;
+                    let value = position.value();
                     let mut draft = ui.local.borrow_mut();
                     let selected = list.selected() as usize;
                     match label {
@@ -2024,25 +2065,18 @@ impl Workspace {
             "Store guides in document",
             "The document contract has no guide fields. Guides are session-only and are not saved or undoable.",
         );
-        let scopes = gtk::Expander::builder()
-            .label("Scopes / scene / proof instruments")
-            .build();
-        let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        tools::choice(&fields, "Scope", &["Histogram", "Waveform", "Vectorscope"]);
-        tools::choice(&fields, "Domain", &["Scene linear", "Output"]);
-        for name in ["Scene range", "Output clipping", "Proof gamut"] {
-            let c = tools::check(&fields, name, false);
-            c.set_sensitive(false);
-            c.set_tooltip_text(Some(
-                "Revision-bound instrument data / masks are unconnected. No overlay is fabricated.",
-            ));
-        }
-        fields.append(&body("No instrument data connected. Scene HDR is not an automatic error. Proof-gamut masks require a proof profile and processing service."));
-        scopes.set_child(Some(&fields));
-        panel.append(&scopes);
     }
-    fn refresh_guide_list(&self) {
-        let Some(panel) = self.tool_pages.child_by_name("guides") else {
+
+    fn guide_position(&self) -> Option<gtk::SpinButton> {
+        widgets(&self.image_guides.popover()?.child()?)
+            .into_iter()
+            .find(|w| w.widget_name() == "Guide position (document px)")?
+            .downcast()
+            .ok()
+    }
+
+    pub(super) fn refresh_guide_list(&self) {
+        let Some(panel) = self.image_guides.popover().and_then(|p| p.child()) else {
             return;
         };
         let Some(list) = widgets(&panel)
@@ -2058,7 +2092,12 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, (h, p))| {
-                format!("Guide {} · {} {p:.2} px", i + 1, if *h { "Y" } else { "X" })
+                format!(
+                    "Guide {} · {} {} px",
+                    i + 1,
+                    if *h { "Y" } else { "X" },
+                    numeric_text(*p, 2)
+                )
             })
             .collect::<Vec<_>>();
         let selected = draft.selected_guide;
@@ -2099,7 +2138,12 @@ impl Workspace {
                         .iter()
                         .enumerate()
                         .map(|(i, p)| {
-                            format!("P{} · x {:.2} y {:.2} · no colour data", i + 1, p[0], p[1])
+                            format!(
+                                "P{} · x {} y {} · no colour data",
+                                i + 1,
+                                numeric_text(p[0], 2),
+                                numeric_text(p[1], 2)
+                            )
                         })
                         .collect::<Vec<_>>();
                     drop(draft);
@@ -2199,6 +2243,34 @@ fn crosshair(cr: &gtk::cairo::Context, p: [f64; 2], radius: f64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn whole_image_readout_identity_ignores_view_but_not_content() {
+        let mut identity = FrameIdentity {
+            tab: 1,
+            serial: 1,
+            document: DocumentId::new(),
+            revision: Revision(1),
+            state: StateId(ContentHash([1; 32])),
+            preview: None,
+            view: 0,
+            colour: ContentHash([0; 32]),
+            region: crate::view::RenderRegion::full([64, 64]),
+        };
+        let key = ReadoutKey::from(&identity);
+        identity.serial += 1;
+        identity.view += 1;
+        identity.region = crate::view::RenderRegion::full([32, 32]);
+        assert_eq!(ReadoutKey::from(&identity), key);
+        identity.preview = Some(PreviewId::new());
+        assert_ne!(ReadoutKey::from(&identity), key);
+        identity.preview = None;
+        identity.revision = Revision(2);
+        assert_ne!(ReadoutKey::from(&identity), key);
+        identity.revision = Revision(1);
+        identity.tab = 2;
+        assert_ne!(ReadoutKey::from(&identity), key);
+    }
+
+    #[test]
     fn histogram_bins_count_straight_colors_and_skip_transparent_pixels() {
         let frame = crate::canvas::DisplayFrame::new(
             5,
@@ -2210,7 +2282,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let bins = super::histogram_bins(&frame);
+        let bins = super::super::info_overlay::histogram_bins(&frame);
         for channel in &*bins {
             assert_eq!(channel.iter().sum::<u64>(), 4);
             assert_eq!(channel[255], if channel[0] == 0 { 1 } else { 2 });
@@ -2265,7 +2337,7 @@ mod tests {
         draft.rect = Some([1., 2., 20., 10.]);
         assert_eq!(
             draft.explanation("crop"),
-            Some("Geometry draft · Apply to commit")
+            Some("Geometry pending · Release to apply")
         );
         assert_eq!(draft.explanation("navigate"), None);
         draft.rect = None;
@@ -2288,17 +2360,6 @@ mod tests {
             );
             draft.points.clear();
         }
-    }
-    #[test]
-    fn floating_shell_stays_inside_drawable_center_and_resets_to_anchor() {
-        assert_eq!(
-            bounded_position([900., -40.], [1000., 700.], [520., 344.]),
-            [464., 16.]
-        );
-        assert_eq!(
-            bounded_position([104., 280.], [640., 600.], [420., 304.]),
-            [104., 280.]
-        );
     }
     #[test]
     fn region_zoom_intersects_image_and_rejects_empty() {

@@ -2,7 +2,113 @@
 use super::inspector::{heading, NumericTarget};
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum PhotoDisclosure {
+    Section(usize),
+    Settings(u32),
+    Curves,
+    CurvePoints,
+    Stack,
+    Source,
+    Technical,
+    Opacity,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum PhotoScrollRestore {
+    #[default]
+    Idle,
+    AwaitLayout,
+    Ready,
+}
+
+pub(super) struct PhotoDisclosures(std::collections::HashSet<PhotoDisclosure>);
+
+impl Default for PhotoDisclosures {
+    fn default() -> Self {
+        Self([PhotoDisclosure::Section(0)].into())
+    }
+}
+
+impl PhotoDisclosures {
+    pub(super) fn is_open(&self, key: PhotoDisclosure) -> bool {
+        self.0.contains(&key)
+    }
+
+    fn set_open(&mut self, key: PhotoDisclosure, open: bool) {
+        if open {
+            self.0.insert(key);
+        } else {
+            self.0.remove(&key);
+        }
+    }
+}
+
 impl Workspace {
+    pub(super) fn sync_photo_presentation_tab(&self) {
+        let tab = self.tabs.borrow().active;
+        if self.photo_presentation_tab.replace(tab) != tab {
+            self.photo_disclosures.replace(PhotoDisclosures::default());
+            self.photo_scroll.set(0.);
+            self.levels_channel.set(0);
+        }
+    }
+
+    pub(super) fn photo_disclosure(
+        self: &Rc<Self>,
+        key: PhotoDisclosure,
+        label: &str,
+    ) -> gtk::Expander {
+        let expander = gtk::Expander::builder()
+            .label(label)
+            .expanded(self.photo_disclosures.borrow().is_open(key))
+            .build();
+        let tab = self.photo_presentation_tab.get();
+        let weak = Rc::downgrade(self);
+        expander.connect_expanded_notify(move |expander| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.tabs.borrow().active == tab) {
+                ui.photo_disclosures
+                    .borrow_mut()
+                    .set_open(key, expander.is_expanded());
+                if key == PhotoDisclosure::Curves {
+                    ui.update_instrument_actions();
+                }
+            }
+        });
+        expander
+    }
+
+    pub(super) fn restore_photo_scroll(self: &Rc<Self>) {
+        self.sync_photo_presentation_tab();
+        if !self.inspector.is_mapped() {
+            return;
+        }
+        if self
+            .photo_scroll_restore
+            .replace(PhotoScrollRestore::AwaitLayout)
+            != PhotoScrollRestore::Idle
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.inspector.add_tick_callback(move |_, _| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            // The first tick precedes allocation of the rebuilt contents.
+            if ui.photo_scroll_restore.replace(PhotoScrollRestore::Ready)
+                == PhotoScrollRestore::AwaitLayout
+            {
+                return glib::ControlFlow::Continue;
+            }
+            ui.sync_photo_presentation_tab();
+            let scroll = ui.inspector_scroll.vadjustment();
+            scroll.set_value(ui.photo_scroll.get());
+            ui.photo_scroll_restore.set(PhotoScrollRestore::Idle);
+            glib::ControlFlow::Break
+        });
+    }
+
     pub(super) fn direct_photo(
         self: &Rc<Self>,
         tab: TabId,
@@ -14,30 +120,26 @@ impl Workspace {
             return;
         };
         let ops = ops.unwrap();
-        for (section_index, (title, families)) in [
-            ("Light", &[0, 1, 2, 3, 6, 7, 5, 11][..]),
-            ("Colour", &[8, 4, 9, 10][..]),
-            ("Detail", &[12, 13, 14][..]),
-            ("Effects", &[15][..]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let section = gtk::Expander::builder()
-                .label(title)
-                .expanded(self.photo_sections.get()[section_index])
-                .build();
-            section.set_widget_name(&format!("photo-section-{section_index}"));
+        for (key, title, families) in [
+            (
+                PhotoDisclosure::Section(0),
+                "Light",
+                &[0, 1, 2, 3, 6, 7, 5][..],
+            ),
+            (PhotoDisclosure::Curves, "Curves", &[11][..]),
+            (PhotoDisclosure::Section(1), "Colour", &[8, 4, 9, 10][..]),
+            (PhotoDisclosure::Section(2), "Detail", &[12, 13, 14][..]),
+            (PhotoDisclosure::Section(3), "Effects", &[15][..]),
+        ] {
+            let section = self.photo_disclosure(key, title);
+            let name = match key {
+                PhotoDisclosure::Section(index) => format!("photo-section-{index}"),
+                _ => "photo-section-curves".into(),
+            };
+            section.set_widget_name(&name);
+            section.add_css_class("photo-section");
             let fields = gtk::Box::new(gtk::Orientation::Vertical, 0);
             fields.add_css_class("direct-photo");
-            let weak = Rc::downgrade(self);
-            section.connect_expanded_notify(move |section| {
-                if let Some(ui) = weak.upgrade() {
-                    let mut values = ui.photo_sections.get();
-                    values[section_index] = section.is_expanded();
-                    ui.photo_sections.set(values);
-                }
-            });
             for &family in families {
                 let tag = editor::default_operation(family).tag();
                 let instances = ops
@@ -63,7 +165,8 @@ impl Workspace {
                     .and_then(|s| s.photo_operation(family, instance).ok())
                     .map(|(_, op)| op.kind)
                     .unwrap_or_else(|| editor::default_operation(family));
-                let control = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                let control =
+                    gtk::Box::new(gtk::Orientation::Vertical, if family == 11 { 6 } else { 2 });
                 control.set_widget_name(&format!("photo-family-{family}"));
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                 let title = heading(editor::ADJUSTMENTS[family as usize]);
@@ -104,19 +207,46 @@ impl Workspace {
                     });
                     control.append(&choice);
                 }
-                let reset = gtk::Button::from_icon_name("edit-undo-symbolic");
+                let reset = gtk::Button::new();
+                let face = gtk::Overlay::new();
+                let glyph = gtk::Image::from_icon_name("edit-undo-symbolic");
+                glyph.set_pixel_size(16);
+                face.set_child(Some(&glyph));
+                let dirty = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                dirty.add_css_class("photo-dirty-dot");
+                dirty.set_halign(gtk::Align::End);
+                dirty.set_valign(gtk::Align::Start);
+                dirty.set_can_target(false);
+                face.add_overlay(&dirty);
+                face.set_measure_overlay(&dirty, false);
+                reset.set_child(Some(&face));
                 reset.add_css_class("flat");
-                reset.set_tooltip_text(Some("Reset values"));
+                reset.set_tooltip_text(Some(if family == 11 {
+                    "Reset all curves"
+                } else {
+                    "Reset values"
+                }));
                 reset.update_property(&[gtk::accessible::Property::Label(&format!(
                     "Reset {}",
-                    editor::ADJUSTMENTS[family as usize]
+                    if family == 11 {
+                        "all curves"
+                    } else {
+                        editor::ADJUSTMENTS[family as usize]
+                    }
                 ))]);
-                reset.set_sensitive(editable && instance.is_some());
+                reset.set_widget_name(&format!("photo-reset-{family}"));
+                set_photo_reset(&reset, &kind, editable);
                 let weak = Rc::downgrade(self);
-                reset.connect_clicked(move |_| {
-                    if let Some(ui) = weak.upgrade() {
+                reset.connect_clicked(move |button| {
+                    if let Some(ui) = weak.upgrade().filter(|_| button.is_sensitive()) {
+                        if ui.tabs.borrow().active != Some(tab) {
+                            return;
+                        }
                         ui.edit(
                             move |s| {
+                                if s.selected != Some(layer) {
+                                    return Err(CoreError::StalePreimage);
+                                }
                                 let (_, op) = s.photo_operation(family, instance)?;
                                 let kind = editor::reset_operation(&op.kind)
                                     .ok_or(CoreError::StalePreimage)?;
@@ -134,16 +264,8 @@ impl Workspace {
                 }
                 let parameters = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 if family == 11 {
-                    let open = gtk::Button::with_label("Curves…");
-                    let weak = Rc::downgrade(self);
-                    open.connect_clicked(move |_| {
-                        if let Some(ui) = weak.upgrade() {
-                            if ui.finish_input() {
-                                ui.show_photo_curves(tab, layer, instance, editable);
-                            }
-                        }
-                    });
-                    control.append(&open);
+                    control.add_css_class("direct-photo");
+                    self.curve_instrument(&control, tab, layer, instance, editable);
                 } else {
                     if family == 5 {
                         let channel =
@@ -153,7 +275,10 @@ impl Workspace {
                         control.append(&channel);
                         let weak = Rc::downgrade(self);
                         channel.connect_selected_notify(move |channel| {
-                            if let Some(ui) = weak.upgrade() {
+                            if let Some(ui) = weak
+                                .upgrade()
+                                .filter(|ui| ui.tabs.borrow().active == Some(tab))
+                            {
                                 if ui.finish_input() {
                                     ui.levels_channel.set(channel.selected());
                                     ui.rebuild_inspector();
@@ -174,7 +299,7 @@ impl Workspace {
                             _ => editor::slider_range(&kind, parameter),
                         };
                         let primary = matches!((family, parameter), (12, 0) | (14, 2) | (15, 5));
-                        let label = self.numeric(
+                        let (label, scale) = self.numeric(
                             if primary { &control } else { &parameters },
                             NumericTarget::Photo {
                                 tab,
@@ -187,30 +312,21 @@ impl Workspace {
                             Some(subset),
                             editable,
                         );
-                        let click = gtk::GestureClick::new();
-                        click.set_button(gdk::BUTTON_PRIMARY);
-                        let weak_reset = reset.downgrade();
-                        click.connect_pressed(move |gesture, presses, _, _| {
-                            if presses == 2 {
-                                if let Some(reset) =
-                                    weak_reset.upgrade().filter(|button| button.is_sensitive())
-                                {
-                                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                                    reset.emit_clicked();
-                                }
-                            }
-                        });
-                        label.add_controller(click);
+                        connect_photo_reset(&label, &reset);
+                        if let Some(scale) = scale {
+                            connect_photo_reset(&scale, &reset);
+                        }
                         if !grouped && parameter == 0 {
                             let row = label.parent().and_downcast::<gtk::Box>().unwrap();
                             row.insert_child_after(&reset, Some(&label));
                         }
                     }
-                    if matches!(family, 4 | 5 | 12 | 14 | 15) {
-                        let details = gtk::Expander::builder()
-                            .label("Settings")
-                            .child(&parameters)
-                            .build();
+                    if matches!(family, 12 | 14 | 15) {
+                        let details =
+                            self.photo_disclosure(PhotoDisclosure::Settings(family), "Settings");
+                        details.set_widget_name(&format!("photo-settings-{family}"));
+                        details.add_css_class("photo-settings");
+                        details.set_child(Some(&parameters));
                         control.append(&details);
                     } else {
                         control.append(&parameters);
@@ -221,52 +337,109 @@ impl Workspace {
             section.set_child(Some(&fields));
             self.inspector.append(&section);
         }
-        let virtual_curve = self
-            .tabs
+        self.update_instrument_actions();
+    }
+
+    pub(super) fn photo_curves_open(&self) -> bool {
+        self.photo_disclosures
             .borrow()
-            .active()
-            .filter(|t| t.id == tab)
-            .and_then(|t| t.session.as_ref())
-            .filter(|s| s.operation == Some(ops.len()))
-            .and_then(|s| s.photo_curve.as_ref())
-            .filter(|(target, _)| *target == layer)
-            .map(|(_, op)| op.clone());
-        if let Some(operation) = virtual_curve {
-            let host = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            self.curve_instrument(&host, tab, operation, editable);
+            .is_open(PhotoDisclosure::Curves)
+    }
+
+    pub(super) fn set_photo_curves_open(&self, open: bool) {
+        if let Some(expander) = super::instruments::widgets(self.inspector.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "photo-section-curves")
+            .and_downcast::<gtk::Expander>()
+        {
+            expander.set_expanded(open);
         }
     }
-    fn show_photo_curves(
-        self: &Rc<Self>,
-        tab: TabId,
-        layer: LayerId,
-        instance: Option<OperationId>,
-        editable: bool,
-    ) {
-        let operation = {
-            let mut tabs = self.tabs.borrow_mut();
-            let Some(s) = tabs
-                .active_mut()
-                .filter(|t| t.id == tab)
-                .and_then(|t| t.session.as_mut())
-            else {
-                return;
-            };
-            if s.selected != Some(layer) {
-                return;
+}
+
+fn set_photo_reset(
+    button: &gtk::Button,
+    kind: &visualysium_core::ops::OperationKind,
+    editable: bool,
+) {
+    use visualysium_core::ops::OperationKind::Curves;
+    let modified = editor::reset_operation(kind).is_some_and(|reset| {
+        if let (Curves { scopes }, Curves { scopes: defaults }) = (kind, &reset) {
+            scopes
+                .iter()
+                .flatten()
+                .zip(defaults.iter().flatten())
+                .any(|(curve, default)| curve.nodes != default.nodes)
+        } else {
+            editor::parameters(kind)
+                .iter()
+                .zip(editor::parameters(&reset))
+                .any(|(current, default)| current.value != default.value)
+        }
+    });
+    button.set_sensitive(editable && modified);
+    if modified {
+        button.add_css_class("photo-modified");
+    } else {
+        button.remove_css_class("photo-modified");
+    }
+}
+
+fn connect_photo_reset(widget: &impl IsA<gtk::Widget>, reset: &gtk::Button) {
+    let click = gtk::GestureClick::new();
+    click.set_name(Some("photo-double-click-reset"));
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let reset = reset.downgrade();
+    click.connect_pressed(move |gesture, presses, _, _| {
+        if presses == 2 {
+            if let Some(reset) = reset.upgrade().filter(|button| button.is_sensitive()) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                reset.emit_clicked();
             }
-            let Ok((at, op)) = s.photo_operation(11, instance) else {
-                return;
-            };
-            s.operation = Some(at);
-            if instance.is_none() {
-                s.photo_curve = Some((layer, op.clone()));
-            }
-            op
-        };
-        self.instruments[0].visible.set(true);
-        self.update_instrument_actions();
-        let host = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        self.curve_instrument(&host, tab, operation, editable);
+        }
+    });
+    widget.add_controller(click);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_disclosures_restore_each_open_card_independently() {
+        use PhotoDisclosure::*;
+        let mut state = PhotoDisclosures::default();
+        assert!(state.is_open(Section(0)));
+        assert!(!state.is_open(Section(2)));
+        for key in [
+            Section(2),
+            Curves,
+            CurvePoints,
+            Settings(12),
+            Settings(15),
+            Stack,
+            Source,
+            Technical,
+            Opacity,
+        ] {
+            assert!(!state.is_open(key));
+            state.set_open(key, true);
+        }
+        state.set_open(Settings(12), false);
+        for key in [
+            Section(2),
+            Curves,
+            CurvePoints,
+            Settings(15),
+            Stack,
+            Source,
+            Technical,
+            Opacity,
+        ] {
+            assert!(state.is_open(key));
+        }
+        assert!(!state.is_open(Settings(12)));
+        assert!(!state.is_open(Settings(14)));
     }
 }

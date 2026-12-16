@@ -440,10 +440,20 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     // Branch to a different committed operation so readback can distinguish it.
     let pre_branch_file = std::fs::read(&path).unwrap();
     activate(&window, "photography");
-    button(&window, "Curves…").emit_clicked();
-    let host = named(&window, "curve-instrument");
-    until("direct Curves mapped", || host.is_mapped());
-    let output = descendants(&host)
+    let host = named(&window, "photo-section-curves")
+        .downcast::<gtk::Expander>()
+        .unwrap();
+    host.set_expanded(true);
+    until("direct Curves mapped", || {
+        named(&host, "curve-canvas").is_mapped()
+    });
+    let points = descendants(host.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Expander>().ok())
+        .find(|expander| expander.label().as_deref() == Some("Points"))
+        .unwrap();
+    points.set_expanded(true);
+    let output = descendants(host.upcast_ref())
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
         .find(|w| {
