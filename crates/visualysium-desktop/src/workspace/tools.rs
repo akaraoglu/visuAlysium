@@ -1,5 +1,6 @@
 //! Native, window-local tool controls. Only typed Core commands change a document.
 use super::inspector::{body, heading};
+use super::instruments::widgets;
 use super::*;
 
 /// Map the canvas reference rectangle to a quadrilateral, then use Core's
@@ -310,15 +311,6 @@ mod geometry_tests {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct TextDraft {
-    text: String,
-    numbers: Vec<f64>,
-    choices: Vec<(Vec<String>, u32)>,
-    entries: Vec<String>,
-    fonts: Vec<Option<gtk::pango::FontDescription>>,
-    colours: Vec<gdk::RGBA>,
-}
 pub(super) const TOOLS: &[(&str, &str, &str)] = &[
     ("navigate", "Move / Navigate", "input-mouse-symbolic"),
     ("photography", "Photo Edit", "camera-photo-symbolic"),
@@ -338,13 +330,6 @@ pub(super) const TOOLS: &[(&str, &str, &str)] = &[
     ("marquee", "Marquee selection", "selection-mode-symbolic"),
     ("freehand", "Freehand / Polygon", "document-edit-symbolic"),
     ("contiguous", "Contiguous selection", "edit-find-symbolic"),
-    ("brush", "Brush", "document-edit-symbolic"),
-    ("eraser", "Eraser", "edit-clear-symbolic"),
-    ("gradient", "Gradient", "color-select-symbolic"),
-    ("clone", "Clone", "edit-copy-symbolic"),
-    ("heal", "Heal", "tools-check-spelling-symbolic"),
-    ("sampler", "Colour sampler", "color-select-symbolic"),
-    ("text", "Editable text", "insert-text-symbolic"),
 ];
 pub(super) const RAIL: &[&str] = &[
     "navigate",
@@ -448,48 +433,6 @@ pub(super) fn unavailable(panel: &gtk::Box, label: &str, reason: &str) {
     button.update_property(&[gtk::accessible::Property::Description(reason)]);
     panel.append(&button);
     panel.append(&body(reason));
-}
-pub(super) fn colour(panel: &gtk::Box, label: &str) -> gtk::ColorDialogButton {
-    panel.append(&body(label));
-    let dialog = gtk::ColorDialog::builder().with_alpha(true).build();
-    let chooser = gtk::ColorDialogButton::new(Some(dialog));
-    chooser.update_property(&[gtk::accessible::Property::Label(label)]);
-    chooser.set_tooltip_text(Some(
-        "sRGB UI colour · scene-linear conversion is unavailable until processing is connected",
-    ));
-    panel.append(&chooser);
-    chooser
-}
-fn brush(ui: &Rc<Workspace>, panel: &gtk::Box, id: &'static str) {
-    let mut groups = Vec::new();
-    for label in ["Shape", "Dynamics", "Colour"] {
-        let section = gtk::Expander::builder().label(label).expanded(true).build();
-        let fields = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        section.set_child(Some(&fields));
-        panel.append(&section);
-        groups.push(fields);
-    }
-    number(&groups[0], "Diameter (document px)", 1., 4096., 40., 1.);
-    number(&groups[0], "Hardness (%)", 0., 100., 70., 1.);
-    number(&groups[1], "Opacity (%)", 0., 100., 100., 0.1);
-    number(&groups[1], "Flow (%)", 0., 100., 100., 0.1);
-    check(&groups[1], "Pressure controls size", false);
-    check(&groups[1], "Pressure controls opacity", false);
-    colour(&groups[2], "Foreground · sRGB UI swatch");
-    colour(&groups[2], "Background · sRGB UI swatch");
-    groups[2].append(&body(
-        "Working colour readout and colour swap are unavailable.",
-    ));
-    let line = gtk::Expander::builder()
-        .label("Paint Line / numeric path")
-        .build();
-    let fields = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    for label in ["Start x", "Start y", "End x", "End y"] {
-        number(&fields, label, 0., 131072., 0., 0.1);
-    }
-    ui.path_rows(&fields, id, "Ordered path points");
-    line.set_child(Some(&fields));
-    panel.append(&line);
 }
 impl Workspace {
     pub(super) fn build_tools(self: &Rc<Self>) {
@@ -606,139 +549,6 @@ impl Workspace {
                     }
                     self.selection_controls(&panel, id);
                 }
-                "brush" | "eraser" | "clone" | "heal" => {
-                    brush(self, &panel, id);
-                    if id == "clone" || id == "heal" {
-                        choice(&panel, "Source", &["Current Layer", "Merged"]);
-                        check(&panel, "Aligned", true);
-                        number(&panel, "Source x (px)", 0., 131072., 0., 1.);
-                        number(&panel, "Source y (px)", 0., 131072., 0., 1.);
-                        let source = gtk::Button::with_label("Set local source marker");
-                        let weak = Rc::downgrade(self);
-                        source.connect_clicked(move |_| {
-                            if let Some(ui) = weak.upgrade() {
-                                ui.read_local_numbers(id);
-                            }
-                        });
-                        panel.append(&source);
-                        panel.append(&body("Alt-click sets the same local source marker. Frozen source capture is unavailable; no clone/heal source pixels have been captured."));
-                    }
-                    if id == "eraser" {
-                        panel.append(&body(
-                            "Destination-out on raster; reduced coverage on masks.",
-                        ));
-                    }
-                    if id == "heal" {
-                        panel.append(&body("Solve status: unavailable. Heal preflight and cancellable preparation are not connected."));
-                    }
-                    unavailable(
-                        &panel,
-                        "Apply stroke / Paint Line",
-                        "Stroke preparation, target validation and raster-patch commit are unavailable. No stroke has been applied.",
-                    );
-                }
-                "gradient" => {
-                    choice(&panel, "Gradient", &["Linear", "Radial"]);
-                    choice(&panel, "Extension", &["Clamp", "Repeat"]);
-                    check(&panel, "Reverse", false);
-                    for label in ["Start x", "Start y", "End x", "End y"] {
-                        number(&panel, label, 0., 131072., 0., 0.1);
-                    }
-                    let stops = gtk::Box::new(gtk::Orientation::Vertical, 4);
-                    let add = gtk::Button::with_label("Add stop");
-                    let weak_stops = stops.downgrade();
-                    add.connect_clicked(move |_| {
-                        if let Some(stops) = weak_stops.upgrade() {
-                            gradient_stop(&stops, 0.5);
-                        }
-                    });
-                    gradient_stop(&stops, 0.);
-                    gradient_stop(&stops, 1.);
-                    panel.append(&stops);
-                    panel.append(&add);
-                    unavailable(
-                        &panel,
-                        "Apply gradient",
-                        "Ordered stop validation, gradient preparation and raster-patch commit are unavailable.",
-                    );
-                }
-                "sampler" => {
-                    number(&panel, "Sample x (document px)", 0., 131072., 0., 1.);
-                    number(&panel, "Sample y (document px)", 0., 131072., 0., 1.);
-                    choice(
-                        &panel,
-                        "Sample source",
-                        &["Merged document", "Selected layer"],
-                    );
-                    unavailable(
-                        &panel,
-                        "Sample / Pin / Remove",
-                        "Revision-bound scene-linear RGBA and output RGB sampling are unavailable; no values have been synthesized.",
-                    );
-                    self.sampler_markers(&panel);
-                }
-                "text" => {
-                    let text = gtk::TextView::new();
-                    text.set_widget_name("text-draft");
-                    text.set_wrap_mode(gtk::WrapMode::WordChar);
-                    text.set_accepts_tab(true);
-                    text.buffer().set_enable_undo(true);
-                    let weak = Rc::downgrade(self);
-                    text.buffer().connect_changed(move |_| {
-                        if let Some(ui) = weak.upgrade() {
-                            if !ui.text_hydrating.get() {
-                                ui.text_dirty.set(true);
-                                ui.store_text_draft();
-                            }
-                        }
-                    });
-                    text.update_property(&[gtk::accessible::Property::Label(
-                        "Type text · local multiline draft",
-                    )]);
-                    panel.append(&body("Type text · local draft"));
-                    let scroll = gtk::ScrolledWindow::builder()
-                        .child(&text)
-                        .min_content_height(120)
-                        .build();
-                    panel.append(&scroll);
-                    let font = gtk::FontDialogButton::new(Some(
-                        gtk::FontDialog::builder()
-                            .title("Choose local font family and style")
-                            .build(),
-                    ));
-                    panel.append(&font);
-                    choice(&panel, "Weight", &["Normal", "Light", "Bold", "Heavy"]);
-                    choice(&panel, "Stretch", &["Normal", "Condensed", "Expanded"]);
-                    number(&panel, "Font size (document px)", 0.1, 131072., 48., 0.1);
-                    colour(&panel, "Text colour");
-                    choice(&panel, "Alignment", &["Left", "Center", "Right", "Justify"]);
-                    number(&panel, "Line spacing", 0.001, 1000., 1., 0.01);
-                    let language = gtk::Entry::new();
-                    language.set_placeholder_text(Some("Language · Auto"));
-                    language.update_property(&[gtk::accessible::Property::Label("Text language")]);
-                    panel.append(&language);
-                    choice(&panel, "Direction", &["Auto", "LTR", "RTL"]);
-                    for label in ["Text x", "Text y", "Layout width"] {
-                        number(&panel, label, 0., 131072., 0., 0.1);
-                    }
-                    number(&panel, "Text rotation (degrees)", -180., 180., 0., 0.1);
-                    panel.append(&body("Font identity is unverified. Saved text appearance is preserved until an explicit prepared replacement is accepted."));
-                    unavailable(
-                        &panel,
-                        "Locate font / Choose Replacement and Preview",
-                        "Font identity matching and prepared fallback preview are unavailable. Keep Saved Appearance remains in effect.",
-                    );
-                    unavailable(
-                        &panel,
-                        "Apply text · Ctrl+Enter",
-                        "Text shaping, raster fallback preparation and SetText commit are unavailable. This draft is not a document edit.",
-                    );
-                    panel.append(&body("Saved text runs and fallback remain authoritative. For mixed-run text, the first run is shown for inspection; no replacement is committed."));
-                    let saved = body("No saved text specification selected.");
-                    saved.set_widget_name("saved-text-specification");
-                    saved.set_selectable(true);
-                    panel.append(&saved);
-                }
                 _ => unreachable!(),
             }
             self.connect_local_numbers(&panel, id);
@@ -790,7 +600,7 @@ impl Workspace {
                         }
                     });
                 }
-                for widget in text_widgets(panel.upcast_ref()) {
+                for widget in widgets(panel.upcast_ref()) {
                     let weak = Rc::downgrade(self);
                     if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
                         choice.connect_selected_notify(move |_| {
@@ -817,7 +627,6 @@ impl Workspace {
             }
             if !["photography", "crop", "rotate", "resize", "transform"].contains(&id) {
                 let cancel = gtk::Button::with_label("Cancel / Reset numeric draft");
-                let root = panel.downgrade();
                 // Native defaults are captured once, so reset never touches document state.
                 let defaults = spins(panel.upcast_ref())
                     .into_iter()
@@ -832,65 +641,14 @@ impl Workspace {
                             spin.set_value(*value);
                         }
                     }
-                    if let Some(root) = root.upgrade() {
-                        clear_text(root.upcast_ref());
-                    }
                 });
                 panel.append(&cancel);
             }
             self.tool_pages.add_named(&panel, Some(id));
         }
-        if let Some(panel) = self.tool_pages.child_by_name("text") {
-            for spin in spins(&panel) {
-                let weak = Rc::downgrade(self);
-                spin.connect_value_changed(move |_| {
-                    if let Some(ui) = weak.upgrade() {
-                        if !ui.text_hydrating.get() {
-                            ui.text_dirty.set(true);
-                            ui.store_text_draft();
-                        }
-                    }
-                });
-            }
-            for widget in text_widgets(&panel) {
-                let weak = Rc::downgrade(self);
-                let changed = move || {
-                    if let Some(ui) = weak.upgrade() {
-                        if !ui.text_hydrating.get() {
-                            ui.text_dirty.set(true);
-                            ui.store_text_draft();
-                        }
-                    }
-                };
-                if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
-                    choice.connect_selected_notify(move |_| changed());
-                } else if let Some(entry) = widget
-                    .downcast_ref::<gtk::Entry>()
-                    .filter(|e| !e.has_css_class("stepper-entry"))
-                {
-                    entry.connect_changed(move |_| changed());
-                } else if let Some(font) = widget.downcast_ref::<gtk::FontDialogButton>() {
-                    font.connect_font_desc_notify(move |_| changed());
-                } else if let Some(colour) = widget.downcast_ref::<gtk::ColorDialogButton>() {
-                    colour.connect_rgba_notify(move |_| changed());
-                }
-            }
-        }
-        self.hydrate_text();
-        self.load_text_fields();
         fit_inspector_controls(self.tool_pages.upcast_ref());
     }
     pub(super) fn select_tool(self: &Rc<Self>, id: &str) {
-        if self.text_dirty.get() && id != "text" && !self.resolving_text.get() {
-            let id = actions::get(id).id;
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.select_tool(id);
-                }
-            });
-            return;
-        }
         if !self.finish_input() {
             return;
         }
@@ -923,9 +681,6 @@ impl Workspace {
             }
         }
         self.active_tool.set(id);
-        if id == "text" {
-            self.hydrate_text();
-        }
         self.tool_pages.set_visible_child_name(id);
         self.selected_action_pages.set_visible_child_name(match id {
             "photography" => "photo",
@@ -1916,7 +1671,7 @@ impl Workspace {
         let Some(panel) = self.tool_pages.child_by_name("transform") else {
             return;
         };
-        for widget in text_widgets(&panel) {
+        for widget in widgets(&panel) {
             if let Some(scale) = widget.downcast_ref::<gtk::Scale>() {
                 match scale.widget_name().as_str() {
                     "keystone-vertical"
@@ -1946,7 +1701,7 @@ impl Workspace {
                 .tool_pages
                 .child_by_name("rotate")
                 .map(|p| {
-                    text_widgets(&p)
+                    widgets(&p)
                         .into_iter()
                         .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
                         .any(|c| {
@@ -2001,7 +1756,7 @@ impl Workspace {
             .tool_pages
             .child_by_name("crop")
             .map(|p| {
-                text_widgets(&p)
+                widgets(&p)
                     .into_iter()
                     .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
                     .any(|c| c.label().as_deref() == Some("Swap orientation") && c.is_active())
@@ -2197,7 +1952,7 @@ impl Workspace {
         };
         let rot_v = self.tool_value("transform", "Rotation (degrees)");
         let sx_v = self.tool_value("transform", "Scale x (%)");
-        for widget in text_widgets(&panel) {
+        for widget in widgets(&panel) {
             if let Ok(scale) = widget.downcast::<gtk::Scale>() {
                 match scale.widget_name().as_str() {
                     "affine-quick-rotation" => scale.set_value(rot_v),
@@ -2210,7 +1965,7 @@ impl Workspace {
 
     fn straighten_slider(&self) -> Option<gtk::Scale> {
         let panel = self.tool_pages.child_by_name("rotate")?;
-        text_widgets(&panel)
+        widgets(&panel)
             .into_iter()
             .find(|widget| widget.widget_name() == "straighten-slider")
             .and_downcast()
@@ -2367,7 +2122,7 @@ impl Workspace {
             let is_pending = self.active_tool.get() == id
                 && self.geometry_gesture.get().is_some()
                 && matches!(result, Ok(true));
-            for widget in text_widgets(&panel) {
+            for widget in widgets(&panel) {
                 if widget.widget_name() == "geometry-pending-badge" {
                     widget.set_visible(is_pending);
                 } else if id == "crop" && widget.widget_name() == "crop-readout" {
@@ -2487,7 +2242,7 @@ impl Workspace {
             return Err(CoreError::InvalidParameter("geometry field"));
         }
         let flag = |label: &str| {
-            text_widgets(&panel)
+            widgets(&panel)
                 .into_iter()
                 .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
                 .any(|check| check.label().as_deref() == Some(label) && check.is_active())
@@ -2622,9 +2377,6 @@ impl Workspace {
                 }
             });
         }
-        let text = gtk::Button::with_label("Text layer…");
-        text.set_action_name(Some("win.text"));
-        panel.append(&text);
         unavailable(
             &panel,
             "Add Raster / Import as Layer",
@@ -2701,366 +2453,8 @@ impl Workspace {
         host.append(&add);
     }
 }
-fn text_widgets(widget: &gtk::Widget) -> Vec<gtk::Widget> {
-    let mut result = vec![widget.clone()];
-    let mut child = widget.first_child();
-    while let Some(w) = child {
-        result.extend(text_widgets(&w));
-        child = w.next_sibling();
-    }
-    result
-}
 impl Workspace {
-    fn text_view(&self) -> Option<gtk::TextView> {
-        self.tool_pages.child_by_name("text").and_then(|p| {
-            text_widgets(&p)
-                .into_iter()
-                .find_map(|w| w.downcast::<gtk::TextView>().ok())
-        })
-    }
-    pub(super) fn store_text_draft(&self) {
-        if !self.text_dirty.get() {
-            return;
-        }
-        let (Some(target), Some(panel), Some(text)) = (
-            self.text_target.get(),
-            self.tool_pages.child_by_name("text"),
-            self.text_view(),
-        ) else {
-            return;
-        };
-        let widgets = text_widgets(&panel);
-        let panel_spins = spins(&panel);
-        let buffer = text.buffer();
-        self.text_drafts.borrow_mut().insert(
-            target,
-            TextDraft {
-                text: buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                    .to_string(),
-                numbers: panel_spins.iter().map(|s| s.value()).collect(),
-                choices: widgets
-                    .iter()
-                    .filter_map(|w| {
-                        w.downcast_ref::<gtk::DropDown>().map(|s| {
-                            let labels = s
-                                .model()
-                                .map(|m| {
-                                    (0..m.n_items())
-                                        .filter_map(|at| {
-                                            m.item(at)
-                                                .and_downcast::<gtk::StringObject>()
-                                                .map(|s| s.string().to_string())
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            (labels, s.selected())
-                        })
-                    })
-                    .collect(),
-                entries: widgets
-                    .iter()
-                    .filter_map(|w| {
-                        w.downcast_ref::<gtk::Entry>()
-                            .filter(|e| !e.has_css_class("stepper-entry"))
-                            .map(|s| s.text().to_string())
-                    })
-                    .collect(),
-                fonts: widgets
-                    .iter()
-                    .filter_map(|w| {
-                        w.downcast_ref::<gtk::FontDialogButton>()
-                            .map(|s| s.font_desc())
-                    })
-                    .collect(),
-                colours: widgets
-                    .iter()
-                    .filter_map(|w| w.downcast_ref::<gtk::ColorDialogButton>().map(|s| s.rgba()))
-                    .collect(),
-            },
-        );
-    }
-    pub(super) fn hydrate_text(&self) {
-        let target = self
-            .tabs
-            .borrow()
-            .active()
-            .map(|t| (t.id, t.session.as_ref().and_then(|s| s.selected)));
-        if target == self.text_target.get() {
-            return;
-        }
-        self.store_text_draft();
-        self.text_target.set(target);
-        self.load_text_fields();
-    }
-    fn load_text_fields(&self) {
-        let (Some(target), Some(panel), Some(text)) = (
-            self.text_target.get(),
-            self.tool_pages.child_by_name("text"),
-            self.text_view(),
-        ) else {
-            return;
-        };
-        self.text_hydrating.set(true);
-        let widgets = text_widgets(&panel);
-        let saved = self
-            .tabs
-            .borrow()
-            .items
-            .iter()
-            .find(|t| t.id == target.0)
-            .and_then(|t| t.session.as_ref())
-            .and_then(|s| s.selected_layer())
-            .and_then(|l| {
-                if let LayerKind::Text { spec, .. } = l.kind {
-                    Some(spec)
-                } else {
-                    None
-                }
-            });
-        if let Some(label) = widgets
-            .iter()
-            .find(|w| w.widget_name() == "saved-text-specification")
-            .and_then(|w| w.downcast_ref::<gtk::Label>())
-        {
-            label.set_text(&saved.as_ref().map_or_else(
-                || "No saved text specification selected.".into(),
-                |s| {
-                    let number = |value| super::inspector::numeric_text(value, 2);
-                    let matrix = s.transform.matrix().map(number).join(", ");
-                    let first = s.runs.first().map_or_else(|| "none".into(), |run| {
-                        format!("{} {} · {} px", run.family, run.style, number(f64::from(run.size_px)))
-                    });
-                    format!("Saved text: {} characters · {} runs retained · alignment {:?} · spacing {} · width {} · transform [{}] · engine {} {} · fallback {:?} · first run {}",
-                        s.text.chars().count(), s.runs.len(), s.alignment,
-                        number(f64::from(s.line_spacing)), number(f64::from(s.layout_width)), matrix,
-                        s.engine, s.engine_version, s.fallback_hash, first)
-                },
-            ));
-        }
-        if let Some(draft) = self.text_drafts.borrow().get(&target) {
-            text.buffer().set_text(&draft.text);
-            for (spin, value) in spins(&panel).iter().zip(&draft.numbers) {
-                spin.set_value(*value);
-            }
-            for (choice, (labels, value)) in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::DropDown>())
-                .zip(&draft.choices)
-            {
-                choice.set_model(Some(&gtk::StringList::new(
-                    &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-                )));
-                choice.set_selected(*value);
-            }
-            for (entry, value) in widgets
-                .iter()
-                .filter_map(|w| {
-                    w.downcast_ref::<gtk::Entry>()
-                        .filter(|e| !e.has_css_class("stepper-entry"))
-                })
-                .zip(&draft.entries)
-            {
-                entry.set_text(value);
-            }
-            for (font, value) in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::FontDialogButton>())
-                .zip(&draft.fonts)
-            {
-                if let Some(value) = value {
-                    font.set_font_desc(value);
-                }
-            }
-            for (colour, value) in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::ColorDialogButton>())
-                .zip(&draft.colours)
-            {
-                colour.set_rgba(value);
-            }
-            self.text_dirty.set(true);
-        } else {
-            text.buffer()
-                .set_text(saved.as_ref().map_or("", |s| s.text.as_str()));
-            let spins = spins(&panel);
-            let choices = widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::DropDown>())
-                .collect::<Vec<_>>();
-            for s in &choices {
-                s.set_selected(0);
-            }
-            if let Some(weight) = choices.first() {
-                weight.set_model(Some(&gtk::StringList::new(&[
-                    "Normal", "Light", "Bold", "Heavy",
-                ])));
-            }
-            if let Some(stretch) = choices.get(1) {
-                stretch.set_model(Some(&gtk::StringList::new(&[
-                    "Normal",
-                    "Condensed",
-                    "Expanded",
-                ])));
-            }
-            for s in &spins {
-                s.set_value(0.);
-            }
-            if let Some(size) = spins.first() {
-                size.set_value(48.);
-            }
-            if let Some(spacing) = spins.get(1) {
-                spacing.set_value(1.);
-            }
-            for e in widgets.iter().filter_map(|w| {
-                w.downcast_ref::<gtk::Entry>()
-                    .filter(|e| !e.has_css_class("stepper-entry"))
-            }) {
-                e.set_text("");
-            }
-            for f in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::FontDialogButton>())
-            {
-                f.set_font_desc(&gtk::pango::FontDescription::from_string("Sans 48"));
-            }
-            for c in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::ColorDialogButton>())
-            {
-                c.set_rgba(&gdk::RGBA::WHITE);
-            }
-            if let Some(spec) = saved {
-                if let Some(run) = spec.runs.first() {
-                    if let Some(size) = spins.first() {
-                        size.set_value(f64::from(run.size_px));
-                    }
-                    if let Some(font) = widgets
-                        .iter()
-                        .find_map(|w| w.downcast_ref::<gtk::FontDialogButton>())
-                    {
-                        font.set_font_desc(&gtk::pango::FontDescription::from_string(&format!(
-                            "{} {}",
-                            run.family, run.style
-                        )));
-                    }
-                    if let Some(colour) = widgets
-                        .iter()
-                        .find_map(|w| w.downcast_ref::<gtk::ColorDialogButton>())
-                    {
-                        colour.set_rgba(&gdk::RGBA::new(
-                            run.colour[0],
-                            run.colour[1],
-                            run.colour[2],
-                            run.colour[3],
-                        ));
-                    }
-                    for e in widgets.iter().filter_map(|w| {
-                        w.downcast_ref::<gtk::Entry>()
-                            .filter(|e| !e.has_css_class("stepper-entry"))
-                    }) {
-                        e.set_text(&run.language);
-                    }
-                    if let Some(c) = choices.first() {
-                        let saved = format!("Saved weight {}", run.weight);
-                        c.set_model(Some(&gtk::StringList::new(&[
-                            "Normal", "Light", "Bold", "Heavy", &saved,
-                        ])));
-                        c.set_selected(4);
-                    }
-                    if let Some(c) = choices.get(1) {
-                        let saved = format!("Saved stretch {}", run.stretch);
-                        c.set_model(Some(&gtk::StringList::new(&[
-                            "Normal",
-                            "Condensed",
-                            "Expanded",
-                            &saved,
-                        ])));
-                        c.set_selected(3);
-                    }
-                    if let Some(c) = choices.get(3) {
-                        c.set_selected(match run.direction {
-                            TextDirection::Auto => 0,
-                            TextDirection::LeftToRight => 1,
-                            TextDirection::RightToLeft => 2,
-                        });
-                    }
-                }
-                if let Some(c) = choices.get(2) {
-                    c.set_selected(match spec.alignment {
-                        TextAlignment::Left => 0,
-                        TextAlignment::Center => 1,
-                        TextAlignment::Right => 2,
-                        TextAlignment::Justify => 3,
-                    });
-                }
-                for (at, value) in [
-                    (1, f64::from(spec.line_spacing)),
-                    (2, spec.transform.matrix()[2]),
-                    (3, spec.transform.matrix()[5]),
-                    (4, f64::from(spec.layout_width)),
-                    (
-                        5,
-                        spec.transform.matrix()[3]
-                            .atan2(spec.transform.matrix()[0])
-                            .to_degrees(),
-                    ),
-                ] {
-                    if let Some(spin) = spins.get(at) {
-                        spin.set_value(value);
-                    }
-                }
-            }
-            self.text_dirty.set(false);
-        }
-        self.text_hydrating.set(false);
-    }
-    pub(super) fn resolve_text(self: &Rc<Self>, continuation: impl Fn() + 'static) {
-        if self.text_prompt_pending.replace(true) {
-            return;
-        }
-        self.store_text_draft();
-        let dialog = adw::MessageDialog::new(
-            Some(&self.window),
-            Some("Resolve local text draft"),
-            Some(
-                "Apply is unavailable: shaping, prepared saved fallback and atomic SetText commit are not connected. Discard restores the saved text/fallback; Keep Editing preserves this local draft and stays on its target.",
-            ),
-        );
-        dialog.set_widget_name("text-switch-prompt");
-        dialog.add_responses(&[
-            ("keep", "Keep Editing"),
-            ("discard", "Discard Draft"),
-            ("apply", "Apply"),
-        ]);
-        dialog.set_response_enabled("apply", false);
-        dialog.set_close_response("keep");
-        dialog.set_default_response(Some("keep"));
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
-            if let Some(ui) = weak.upgrade() {
-                ui.text_prompt_pending.set(false);
-                ui.resolving_text.set(true);
-                if response == "discard" {
-                    if let Some(target) = ui.text_target.get() {
-                        ui.text_drafts.borrow_mut().remove(&target);
-                    }
-                    ui.load_text_fields();
-                    continuation();
-                } else {
-                    ui.refresh(true);
-                    ui.select_tool("text");
-                    if let Some(text) = ui.text_view() {
-                        text.grab_focus();
-                    }
-                }
-                ui.resolving_text.set(false);
-            }
-        });
-        dialog.present();
-    }
-    pub(super) fn select_text_target(self: &Rc<Self>, tab: TabId, layer: Option<LayerId>) {
+    pub(super) fn select_layer(self: &Rc<Self>, tab: TabId, layer: Option<LayerId>) {
         if self.tabs.borrow().active != Some(tab) {
             return;
         }
@@ -3073,15 +2467,6 @@ impl Workspace {
         {
             return;
         }
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.select_text_target(tab, layer);
-                }
-            });
-            return;
-        }
         if let Some(s) = self
             .tabs
             .borrow_mut()
@@ -3091,37 +2476,11 @@ impl Workspace {
             s.selected = layer;
             s.operation = None;
         }
-        self.hydrate_text();
         self.refresh(true);
     }
 }
-fn gradient_stop(stops: &gtk::Box, position: f64) {
-    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    number(&row, "Stop position", 0., 1., position, 0.001);
-    colour(&row, "Stop colour / alpha");
-    let remove = gtk::Button::with_label("Remove stop");
-    row.append(&remove);
-    let weak = row.downgrade();
-    let parent = stops.downgrade();
-    remove.connect_clicked(move |_| {
-        if let (Some(row), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-            parent.remove(&row);
-        }
-    });
-    stops.append(&row);
-}
-pub(super) fn spins(widget: &gtk::Widget) -> Vec<stepper::CenteredStepper> {
+fn spins(widget: &gtk::Widget) -> Vec<stepper::CenteredStepper> {
     stepper::steppers_in(widget)
-}
-fn clear_text(widget: &gtk::Widget) {
-    if let Some(text) = widget.downcast_ref::<gtk::TextView>() {
-        text.buffer().set_text("");
-    }
-    let mut child = widget.first_child();
-    while let Some(w) = child {
-        clear_text(&w);
-        child = w.next_sibling();
-    }
 }
 
 #[derive(Clone, Copy)]

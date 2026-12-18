@@ -545,22 +545,22 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
             }
         }
     };
-    activate(&window, "sampler");
-    let sampler = named(&window, "panel-sampler");
-    named(&sampler, "Sample x (document px)")
-        .downcast::<gtk::Entry>()
-        .unwrap()
-        .set_value(7.);
-    named(&sampler, "Sample y (document px)")
-        .downcast::<gtk::Entry>()
-        .unwrap()
-        .set_value(9.);
-    assert!(named(&window, "pointer-coordinates")
-        .downcast::<gtk::Label>()
-        .unwrap()
-        .text()
-        .contains("x 7 y 9 ·"));
-    assert!(!button(&sampler, "Sample / Pin / Remove").is_sensitive());
+    for removed in [
+        "sampler",
+        "brush",
+        "eraser",
+        "gradient",
+        "clone",
+        "heal",
+        "text",
+        "curve-visibility",
+        "browser-metadata",
+    ] {
+        assert!(
+            window.lookup_action(removed).is_none(),
+            "removed action {removed} must stay absent"
+        );
+    }
     assert!(
         window.lookup_action("guides").is_none()
             && descendants(window.upcast_ref()).iter().all(|w| ![
@@ -684,16 +684,8 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     assert_eq!(summary.text(), original_point);
     assert_eq!(canvas.published_stamp(), stamp);
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    let visibility = window.lookup_action("curve-visibility").unwrap();
-    activate(&window, "curve-visibility");
-    assert!(!curve_section().is_expanded());
-    assert_eq!(
-        visibility.state().and_then(|state| state.get()),
-        Some(false)
-    );
-    activate(&window, "curve-visibility");
+    assert!(window.lookup_action("curve-visibility").is_none());
     assert!(curve_section().is_expanded());
-    assert_eq!(visibility.state().and_then(|state| state.get()), Some(true));
     assert!(descendants(window.upcast_ref())
         .iter()
         .all(|widget| !matches!(

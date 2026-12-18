@@ -1,5 +1,4 @@
 /* Precision Darkroom — Compact, minimalist OS-native material across all 5 themes. */
-.bootstrap-status { padding: 32px; }
 .editor.theme-dark, .editor.theme-gray, .editor.theme-light, .editor.theme-system {
   background: @v_window;
   color: @v_ink;
@@ -125,7 +124,6 @@
 .editor.high-contrast .stepper .stepper-entry { color: @v_dock_ink; }
 
 /* 4. Zero-Warning Bipolar Precision Sliders (.studio-scale) */
-.studio-scale-wrap { min-height: 22px; }
 scale.studio-scale {
   min-height: 22px;
   padding: 0;
@@ -218,7 +216,6 @@ scale.studio-scale.pending-edit slider {
 .direct-photo .parameter-row { padding: 2px 0; }
 .direct-photo .parameter-row > box { min-height: 26px; }
 .direct-photo .parameter-row .stepper { min-width: 128px; }
-.direct-photo .photo-label { font-size: 12.5px; color: @v_dock_ink; }
 .direct-photo .quick-range-hint { font-size: 11px; color: @v_quiet; }
 .photo-dirty-dot { min-width: 5px; min-height: 5px; border-radius: 50%; background: transparent; }
 .photo-modified .photo-dirty-dot { background: @v_rule; }
@@ -308,7 +305,6 @@ scale.studio-scale.pending-edit slider {
   box-shadow: none;
 }
 .geometry-pair { margin: 2px 0; }
-.geometry-quick-pair button { min-height: 26px; padding: 0 6px; font-size: 12px; }
 .geometry-footer { margin-top: 6px; }
 .geometry-footer button { min-height: 28px; padding: 0 10px; border-radius: 6px; }
 .geometry-footer button.suggested-action { background: @v_primary; color: @v_primary_ink; }
@@ -379,9 +375,6 @@ overlay-split-view > sidebar { box-shadow: none; }
 .adjustment-parameters { padding: 6px 8px 8px; background: @v_card; color: @v_ink; }
 .adjustment-summary { font-size: 11.5px; padding: 0 10px 6px 26px; color: @v_quiet; }
 .adjustment-add { min-height: 28px; }
-.adjustment-picker { padding: 6px; }
-.adjustment-picker button { min-height: 28px; padding: 0 8px; }
-.adjustment-picker expander { padding: 2px 0; }
 
 /* 9. Compact 26px Status / Footer Bar + Browse Inline Thumb-Size Slider */
 .status-bar {
@@ -464,8 +457,8 @@ scale.thumb-zoom-scale slider {
 
 /* 11. Unified Secondary Action Bar (34px) & Bar Toggles */
 .workspace-header, .tool-options, .tool-rail, .status-bar,
-.inspector, .docked-instrument, .browser-location, .browser-tools,
-.browser-navigation, .browser-preview, .browser-metadata, .selection-bar {
+.inspector, .browser-location,
+.browser-navigation, .browser-preview, .selection-bar {
   background: @v_dock;
   color: @v_dock_ink;
 }
@@ -846,7 +839,6 @@ scale.thumb-zoom-scale slider {
 .browser-preview picture { background: transparent; color: @v_ink; }
 .browser-preview .heading { min-height: 20px; font-size: 12px; font-weight: 600; }
 #browser-selected-preview:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
-.browser-metadata { padding: 0; font-size: 11.5px; color: @v_quiet; font-feature-settings: "tnum"; }
 
 /* Single 38px Native-Explorer Browse Header */
 .browser-location {
@@ -1035,9 +1027,6 @@ button.view-sort-row:checked {
   font-weight: 500;
 }
 .browser-photo-inset { background: @v_card; border-radius: 6px; }
-.browser-menu-options { min-width: 128px; background: transparent; }
-.browser-menu-options > row { min-height: 28px; padding: 0 8px; border-radius: 5px; }
-.browser-menu-options > row:selected { box-shadow: inset 2px 0 @v_selected_rule; }
 
 .browser-rows { background: transparent; }
 .browser-rows > row { padding: 0; border-radius: 5px; border-left: 2px solid transparent; }
@@ -1189,21 +1178,9 @@ button.view-sort-row:checked {
   opacity: 1;
 }
 
-.instrument-title { min-height: 32px; padding: 2px 8px; border-bottom: 1px solid @v_line; }
-.instrument-title button, .instrument-title menubutton > button {
-  min-height: 26px;
-  min-width: 26px;
-  padding: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.instrument-body { padding: 10px; }
-.docked-instrument { background: @v_window; border-bottom: 1px solid @v_line; }
-
 /* 16. Semantic States, Focus Rings & Interactive Hovers */
 .muted, .status-bar { color: @v_quiet; }
-.editor .tool-rail button.selected-action,
-.instrument-title button:checked {
+.editor .tool-rail button.selected-action {
   background: @v_selected;
   color: @v_selected_ink;
 }
@@ -1223,7 +1200,6 @@ button.view-sort-row:checked {
 .editor .tool-rail button.selected-action:focus-visible,
 .editor .workspace-modes button.active:focus-visible,
 .editor .inspector-tabs button:checked:focus-visible,
-.editor .instrument-title button:checked:focus-visible,
 #browser-folder-tree > row:selected:focus-visible,
 .browser-rows > row:selected:focus-visible,
 .photo-grid > child:selected:focus-visible { outline-color: @v_selected_focus; }
@@ -1235,7 +1211,6 @@ button.view-sort-row:checked {
 .editor:not(.high-contrast) .selection-bar button:not(:disabled):hover,
 .editor:not(.high-contrast) .inspector-tabs button:not(:disabled):hover,
 .editor:not(.high-contrast) .zoom-hud button:not(:disabled):hover,
-.editor:not(.high-contrast) .instrument-title button:not(:disabled):hover,
 .editor:not(.high-contrast) .tool-rail button:not(:disabled):hover {
   background-color: alpha(currentColor, 0.08);
 }
@@ -1247,7 +1222,6 @@ button.view-sort-row:checked {
 .editor:not(.high-contrast) .selection-bar button:not(:disabled):active,
 .editor:not(.high-contrast) .inspector-tabs button:not(:disabled):active,
 .editor:not(.high-contrast) .zoom-hud button:not(:disabled):active,
-.editor:not(.high-contrast) .instrument-title button:not(:disabled):active,
 .editor:not(.high-contrast) .tool-rail button:not(:disabled):active {
   background-color: alpha(currentColor, 0.14);
 }

@@ -310,25 +310,17 @@ pub(super) struct LocalDraft {
     pub(super) rect: Option<[f64; 4]>,
     corners: Option<[[f64; 2]; 4]>,
     pub(super) points: Vec<[f64; 2]>,
-    source: Option<[f64; 2]>,
     pub(super) cursor: Option<[f64; 2]>,
-    diameter: f64,
     pub(super) numbers: Vec<(String, f64)>,
     pub(super) closed: bool,
     constrain: bool,
     from_center: bool,
-    pins: Vec<[f64; 2]>,
-    setting_source: bool,
     path_overflow: bool,
 }
 
 impl LocalDraft {
     fn path_point_limit(&self) -> usize {
-        if self.tool == "freehand" {
-            65536
-        } else {
-            128
-        }
+        65536
     }
     fn add_path_point(&mut self) -> bool {
         if self.points.len() >= self.path_point_limit() {
@@ -392,6 +384,19 @@ impl Workspace {
         self.drag_active.set(false);
         self.drag_wipe.set(false);
         self.canvas.set_cursor_from_name(None);
+    }
+
+    pub(super) fn wipe_position(&self) -> f64 {
+        self.tabs.borrow().active().map_or(0.5, |t| t.wipe)
+    }
+
+    pub(super) fn set_wipe_position(&self, pos: f64) {
+        let pos = pos.clamp(0., 1.);
+        if let Some(t) = self.tabs.borrow_mut().active_mut() {
+            t.wipe = pos;
+            self.canvas.set_comparison(t.comparison, t.wipe);
+        }
+        self.update_comparison_overlay();
     }
 
     pub(super) fn set_comparison_mode(self: &Rc<Self>, mode: u8, horizontal: Option<bool>) {
@@ -520,7 +525,7 @@ impl Workspace {
                     return;
                 };
                 origin.set([f64::from(point.x()), f64::from(point.y())]);
-                ui.drag_wipe_origin.set(ui.wipe.value() / 100.);
+                ui.drag_wipe_origin.set(ui.wipe_position());
                 ui.drag_active.set(true);
                 ui.drag_wipe.set(true);
                 ui.comparison_grip.grab_focus();
@@ -545,8 +550,7 @@ impl Workspace {
                 } else {
                     x / f64::from(ui.canvas.width().max(1))
                 };
-                ui.wipe
-                    .set_value((ui.drag_wipe_origin.get() + delta).clamp(0., 1.) * 100.);
+                ui.set_wipe_position(ui.drag_wipe_origin.get() + delta);
             }
         });
         let weak = Rc::downgrade(self);
@@ -559,7 +563,7 @@ impl Workspace {
         drag.connect_cancel(move |_, _| {
             if let Some(ui) = weak.upgrade() {
                 if ui.drag_active.get() && ui.drag_wipe.get() {
-                    ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
+                    ui.set_wipe_position(ui.drag_wipe_origin.get());
                 }
                 ui.clear_comparison_drag();
             }
@@ -572,7 +576,7 @@ impl Workspace {
             if n == 2 {
                 if let Some(ui) = weak.upgrade() {
                     ui.clear_comparison_drag();
-                    ui.wipe.set_value(50.);
+                    ui.set_wipe_position(0.5);
                 }
             }
         });
@@ -584,18 +588,18 @@ impl Workspace {
                 return glib::Propagation::Proceed;
             };
             let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
-                10.
+                0.10
             } else {
-                1.
+                0.01
             };
             let value = match key {
                 gdk::Key::Home => 0.,
-                gdk::Key::End => 100.,
-                gdk::Key::Left | gdk::Key::Up => ui.wipe.value() - step,
-                gdk::Key::Right | gdk::Key::Down => ui.wipe.value() + step,
+                gdk::Key::End => 1.,
+                gdk::Key::Left | gdk::Key::Up => ui.wipe_position() - step,
+                gdk::Key::Right | gdk::Key::Down => ui.wipe_position() + step,
                 _ => return glib::Propagation::Proceed,
             };
-            ui.wipe.set_value(value.clamp(0., 100.));
+            ui.set_wipe_position(value);
             glib::Propagation::Stop
         });
         grip.add_controller(keys);
@@ -728,7 +732,7 @@ impl Workspace {
                         }
                     }
                     if ui.drag_active.get() && ui.drag_wipe.get() {
-                        ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
+                        ui.set_wipe_position(ui.drag_wipe_origin.get());
                     }
                     ui.clear_comparison_drag();
                 }
@@ -741,7 +745,6 @@ impl Workspace {
             self.local.replace(LocalDraft {
                 tab: self.tabs.borrow().active,
                 tool: self.active_tool.get(),
-                diameter: 40.,
                 ..Default::default()
             });
             self.local_drag.set(None);
@@ -810,7 +813,6 @@ impl Workspace {
         self.cancel_local();
         self.local_handle.set(None);
         let mut draft = self.local.borrow_mut();
-        let pins = draft.pins.clone();
         let numbers = self
             .tool_pages
             .child_by_name(id)
@@ -824,26 +826,11 @@ impl Workspace {
         *draft = LocalDraft {
             tab: self.tabs.borrow().active,
             tool: id,
-            diameter: 40.,
             numbers,
-            pins,
             ..Default::default()
         };
         drop(draft);
-        if [
-            "crop",
-            "rotate",
-            "transform",
-            "marquee",
-            "sampler",
-            "brush",
-            "eraser",
-            "gradient",
-            "clone",
-            "heal",
-        ]
-        .contains(&id)
-        {
+        if ["crop", "rotate", "transform", "marquee"].contains(&id) {
             self.read_local_numbers(id);
         }
         self.sync_local_numbers();
@@ -866,7 +853,6 @@ impl Workspace {
         }
         let state = gesture.current_event_state();
         let region = state.contains(gdk::ModifierType::CONTROL_MASK)
-            && !self.text_dirty.get()
             && self
                 .tabs
                 .borrow()
@@ -896,12 +882,6 @@ impl Workspace {
                 "marquee",
                 "freehand",
                 "contiguous",
-                "brush",
-                "eraser",
-                "gradient",
-                "clone",
-                "heal",
-                "sampler",
             ]
             .contains(&tool)
         {
@@ -924,18 +904,13 @@ impl Workspace {
             *draft = LocalDraft {
                 tab: self.tabs.borrow().active,
                 tool,
-                diameter: 40.,
                 ..Default::default()
             };
         }
         draft.cursor = Some(p);
         draft.constrain = state.contains(gdk::ModifierType::SHIFT_MASK);
         draft.from_center = state.contains(gdk::ModifierType::ALT_MASK) && tool == "marquee";
-        draft.setting_source =
-            (tool == "clone" || tool == "heal") && state.contains(gdk::ModifierType::ALT_MASK);
-        if draft.setting_source {
-            draft.source = Some(p);
-        } else if tool == "crop" || tool == "transform" {
+        if tool == "crop" || tool == "transform" {
             let handles = draft.rect.map(rect_handles).unwrap_or_default();
             let factor = self.tabs.borrow().active().map_or(1., |t| {
                 t.view().factor(
@@ -1054,9 +1029,7 @@ impl Workspace {
             }
         }
         draft.cursor = Some(p);
-        if draft.setting_source {
-            draft.source = Some(p);
-        } else if draft.tool == "transform" {
+        if draft.tool == "transform" {
             let is_affine = self.tool_choice_index("transform", "Transform") == 0;
             if is_affine {
                 // Affine on-canvas direct manipulation:
@@ -1208,14 +1181,14 @@ impl Workspace {
                     draft.rect = Some(r);
                 }
             }
-        } else if ["freehand", "brush", "eraser", "clone", "heal"].contains(&draft.tool) {
+        } else if draft.tool == "freehand" {
             // Capture a bounded owned path for Core selection preparation.
-            if (draft.tool != "freehand" || self.tool_choice_index("freehand", "Path") == 0)
-                && draft.points.len() < if draft.tool == "freehand" { 65536 } else { 128 }
-            {
-                draft.points.push(p);
-            } else if draft.tool == "freehand" && draft.points.len() >= 65536 {
-                draft.path_overflow = true;
+            if self.tool_choice_index("freehand", "Path") == 0 {
+                if draft.points.len() < 65536 {
+                    draft.points.push(p);
+                } else {
+                    draft.path_overflow = true;
+                }
             }
         } else if let Some(last) = draft.points.last_mut() {
             *last = p;
@@ -1485,9 +1458,7 @@ impl Workspace {
                 key,
                 gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
             )
-            && (draft.rect.is_some()
-                || perspective && draft.corners.is_some()
-                || draft.cursor.is_some() && self.active_tool.get() == "sampler")
+            && (draft.rect.is_some() || perspective && draft.corners.is_some())
         {
             if matches!(draft.tool, "crop" | "rotate" | "transform") {
                 self.stage_geometry();
@@ -1577,12 +1548,6 @@ impl Workspace {
         cr.rectangle(0., 0., size[0], size[1]);
         cr.clip();
         cr.set_line_width(1.);
-        for (i, p) in draft.pins.iter().enumerate() {
-            let p = map(*p);
-            crosshair(cr, p, 8.);
-            cr.move_to(p[0] + 10., p[1] - 8.);
-            let _ = cr.show_text(&format!("P{} · no sample data", i + 1));
-        }
         if draft.tool == self.active_tool.get() || draft.tool == "region" {
             // Straighten 32px viewport-aligned leveling grid when angle != 0 or dragging horizon
             if draft.tool == "rotate"
@@ -1840,24 +1805,10 @@ impl Workspace {
                     }
                 }
             }
-            if let Some(p) = draft.source {
-                crosshair(cr, map(p), 10.);
-            }
         }
         if let Some(p) = draft.cursor {
-            let p = map(p);
-            if ["brush", "eraser", "clone", "heal"].contains(&self.active_tool.get()) {
-                cr.arc(
-                    p[0],
-                    p[1],
-                    draft.diameter.max(1.) * f / 2.,
-                    0.,
-                    std::f64::consts::TAU,
-                );
-                dual_stroke(cr);
-            }
             if self.active_tool.get() != "navigate" {
-                crosshair(cr, p, 6.);
+                crosshair(cr, map(p), 6.);
             }
         }
         if let Some(explanation) = draft
@@ -2084,9 +2035,6 @@ impl Workspace {
                 }
             });
         }
-        if ["brush", "eraser", "gradient", "clone", "heal", "sampler"].contains(&id) {
-            panel.append(&body("Canvas marks are local drafts. Escape cancels; numeric fields share document coordinates. No image data is synthesized."));
-        }
     }
     fn transform_numbers(&self, changed: &str) {
         let id = "transform";
@@ -2170,16 +2118,6 @@ impl Workspace {
             ]);
         } else if id == "contiguous" {
             draft.cursor = Some([v("Selection x / seed x"), v("Selection y / seed y")]);
-        } else if id == "sampler" {
-            draft.cursor = Some([v("Sample x (document px)"), v("Sample y (document px)")]);
-        } else if id == "clone" || id == "heal" {
-            draft.source = Some([v("Source x (px)"), v("Source y (px)")]);
-        } else if ["gradient", "brush", "eraser", "clone", "heal"].contains(&id) {
-            draft.points = vec![[v("Start x"), v("Start y")], [v("End x"), v("End y")]];
-        }
-        if ["brush", "eraser", "clone", "heal"].contains(&id) {
-            draft.diameter = v("Diameter (document px)");
-            draft.points = vec![[v("Start x"), v("Start y")], [v("End x"), v("End y")]];
         }
         drop(draft);
         self.update_local_overlay();
@@ -2234,25 +2172,9 @@ impl Workspace {
                 set("Selection y / seed y", p[1]);
             }
         }
-        if id == "sampler" {
-            if let Some(p) = draft.cursor {
-                set("Sample x (document px)", p[0]);
-                set("Sample y (document px)", p[1]);
-            }
-        }
-        if let Some(p) = draft.source {
-            set("Source x (px)", p[0]);
-            set("Source y (px)", p[1]);
-        }
         if draft.points.len() >= 2 {
             let a = draft.points[0];
             let b = *draft.points.last().unwrap();
-            for (name, value) in ["Start x", "Start y", "End x", "End y"]
-                .into_iter()
-                .zip([a[0], a[1], b[0], b[1]])
-            {
-                set(name, value);
-            }
             if id == "rotate" {
                 let mut deg = -(b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
                 // Normalize to nearest horizontal OR vertical reference in [-45°, +45°]
@@ -2267,54 +2189,6 @@ impl Workspace {
         }
         self.geometry_initializing.set(false);
         self.update_geometry_actions();
-    }
-
-    pub(super) fn sampler_markers(self: &Rc<Self>, panel: &gtk::Box) {
-        let list = gtk::DropDown::from_strings(&[]);
-        list.set_widget_name("sampler-coordinate-markers");
-        list.update_property(&[gtk::accessible::Property::Label(
-            "Local coordinate markers; colour data unavailable",
-        )]);
-        panel.append(&list);
-        for label in ["Pin coordinate marker", "Remove coordinate marker"] {
-            let button = gtk::Button::with_label(label);
-            panel.append(&button);
-            let weak = Rc::downgrade(self);
-            let list = list.clone();
-            button.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    let mut draft = ui.local.borrow_mut();
-                    if label == "Pin coordinate marker" && draft.pins.len() < 32 {
-                        if let Some(p) = draft.cursor {
-                            draft.pins.push(p);
-                        }
-                    } else if label == "Remove coordinate marker" {
-                        let i = list.selected() as usize;
-                        if i < draft.pins.len() {
-                            draft.pins.remove(i);
-                        }
-                    }
-                    let labels = draft
-                        .pins
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            format!(
-                                "P{} · x {} y {} · no colour data",
-                                i + 1,
-                                numeric_text(p[0], 2),
-                                numeric_text(p[1], 2)
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    drop(draft);
-                    list.set_model(Some(&gtk::StringList::new(
-                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-                    )));
-                    ui.update_local_overlay();
-                }
-            });
-        }
     }
 
     pub(super) fn comparison_controls(self: &Rc<Self>) {
@@ -2396,7 +2270,7 @@ impl Workspace {
         mode_pop.set_child(Some(&mode_list));
         mode_menu.set_popover(Some(&mode_pop));
         group.append(&mode_menu);
-        self.options.append(&group);
+        self.edit_actions.prepend(&group);
 
         let popover = gtk::Popover::new();
         let orientation = gtk::DropDown::from_strings(&["Vertical wipe", "Horizontal wipe"]);
@@ -2616,21 +2490,12 @@ mod tests {
         assert_eq!(draft.points.len(), 65536);
         draft.points.pop();
         assert!(draft.add_path_point());
-        for tool in ["brush", "eraser", "clone", "heal"] {
-            draft.tool = tool;
-            draft.points.truncate(127);
-            assert!(draft.add_path_point());
-            assert_eq!(draft.points.len(), 128);
-            assert!(!draft.add_path_point());
-            assert_eq!(draft.points.len(), 128);
-        }
     }
     #[test]
     fn draft_explanation_requires_visible_draft_content() {
         let mut draft = LocalDraft {
             tool: "navigate",
             cursor: Some([7., 9.]),
-            pins: vec![[7., 9.]],
             ..Default::default()
         };
         assert_eq!(draft.explanation("navigate"), None);
@@ -2643,15 +2508,6 @@ mod tests {
         );
         assert_eq!(draft.explanation("navigate"), None);
         draft.rect = None;
-        draft.tool = "brush";
-        assert_eq!(draft.explanation("brush"), None);
-        draft.points.push([7., 9.]);
-        assert_eq!(
-            draft.explanation("brush"),
-            Some("Local draft · pixel processing unavailable")
-        );
-        draft.points.clear();
-        assert_eq!(draft.explanation("brush"), None);
         for tool in ["marquee", "freehand", "contiguous"] {
             draft.tool = tool;
             assert_eq!(draft.explanation(tool), None);

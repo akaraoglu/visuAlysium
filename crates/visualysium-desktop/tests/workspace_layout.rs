@@ -1066,8 +1066,6 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 "marquee",
                 "freehand",
                 "contiguous",
-                "brush",
-                "text",
                 "photography",
             ] {
                 activate(&window, id);

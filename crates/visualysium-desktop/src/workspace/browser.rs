@@ -4318,9 +4318,6 @@ impl Workspace {
             self.layout_inspector();
             self.show_inspector(!self.viewer.get() && !self.split.is_collapsed());
         }
-        if let Some(parent) = self.options.parent() {
-            parent.set_visible(name == "editor");
-        }
         self.hud.set_visible(name == "editor");
         self.reveal_hud();
         if previous == "browser" && name == "editor" && self.browser.film_items.model().is_none() {
@@ -4411,12 +4408,8 @@ impl Workspace {
         if name != "compare" {
             for (id, action) in self.actions.borrow().iter() {
                 match id.as_str() {
-                    "properties" => {
-                        action.set_state(&self.instruments[2].visible.get().to_variant())
-                    }
-                    "histogram" => {
-                        action.set_state(&self.instruments[1].visible.get().to_variant())
-                    }
+                    "properties" => action.set_state(&self.properties_visible.get().to_variant()),
+                    "histogram" => action.set_state(&self.histogram_visible.get().to_variant()),
                     _ => {}
                 }
             }
@@ -6967,11 +6960,6 @@ impl Workspace {
         }
         self.browser.nav.set_visible(show);
         self.browser.nav.set_reveal_child(show);
-    }
-    pub(super) fn toggle_browser_metadata(&self) {
-        self.browser.nav.set_visible(true);
-        self.browser.nav.set_reveal_child(true);
-        self.browser.metadata_preview.grab_focus();
     }
     pub(super) fn browser_responsive(&self) {
         let width = self.window.width();

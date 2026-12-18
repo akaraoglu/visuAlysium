@@ -234,12 +234,13 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         assert!(named(&rail, "navigate").is_mapped());
     };
     enter_edit();
-    for id in ["histogram", "properties", "curve-visibility"] {
+    for id in ["histogram", "properties"] {
         assert_eq!(
             window.lookup_action(id).unwrap().state().unwrap().get(),
             Some(false)
         );
     }
+    assert!(window.lookup_action("curve-visibility").is_none());
     assert_eq!(status.tooltip_text().as_ref(), Some(&opening_state));
     view_image.emit_clicked();
     until("View Image closes editing controls", || {

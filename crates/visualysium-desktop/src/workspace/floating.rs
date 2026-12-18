@@ -2,21 +2,13 @@
 use super::instruments::widgets;
 use super::*;
 
-#[derive(Default)]
-pub(super) struct InstrumentState {
-    pub visible: Cell<bool>,
-}
-
 fn keep_hud(hover: bool, focus: bool, gesture: bool, idle: Duration) -> bool {
     hover || focus || gesture || idle < Duration::from_millis(1500)
 }
 
 impl Workspace {
     pub(super) fn image_info_checks(&self) -> (bool, bool) {
-        (
-            self.instruments[1].visible.get(),
-            self.instruments[2].visible.get(),
-        )
+        (self.histogram_visible.get(), self.properties_visible.get())
     }
 
     pub(super) fn populate_image_action_bar(self: &Rc<Self>) {
@@ -377,22 +369,17 @@ impl Workspace {
             "viewer" => self.set_viewer(!self.viewer.get()),
             "edit-image" => self.set_viewer(false),
             "histogram" | "properties" => {
-                let visible = &self.instruments[if id == "histogram" { 1 } else { 2 }].visible;
+                let visible = if id == "histogram" {
+                    &self.histogram_visible
+                } else {
+                    &self.properties_visible
+                };
                 visible.set(!visible.get());
             }
             "smoothing" => {
                 let next = !self.preview_smoothing.get();
                 self.preview_smoothing.set(next);
                 self.canvas.set_preview_smoothing(next);
-                self.update_instrument_actions();
-                return;
-            }
-            "curve-visibility" => {
-                if self.photo_curves_open() {
-                    self.set_photo_curves_open(false);
-                } else {
-                    self.select_tool("curves");
-                }
                 self.update_instrument_actions();
                 return;
             }
@@ -409,7 +396,6 @@ impl Workspace {
                 "histogram" => self.image_info_checks().0,
                 "properties" => self.image_info_checks().1,
                 "smoothing" => self.preview_smoothing.get(),
-                "curve-visibility" => !self.viewer.get() && self.photo_curves_open(),
                 _ => continue,
             };
             action.set_state(&state.to_variant());

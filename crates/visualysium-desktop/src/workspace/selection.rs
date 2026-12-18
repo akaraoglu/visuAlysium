@@ -240,15 +240,6 @@ impl Workspace {
         self.request_selection(request, true);
     }
     pub(super) fn request_selection(self: &Rc<Self>, request: Request, preview: bool) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.request_selection(request.clone(), preview);
-                }
-            });
-            return;
-        }
         if !preview {
             let weak = Rc::downgrade(self);
             let saved = request.clone();

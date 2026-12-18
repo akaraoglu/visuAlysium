@@ -141,7 +141,7 @@ struct ReplacementSource {
     saved_path: Option<PathBuf>,
     dirty: bool,
     saving: bool,
-    drafts: [bool; 5],
+    drafts: [bool; 4],
 }
 
 struct Workspace {
@@ -177,7 +177,8 @@ struct Workspace {
     before_chip: gtk::Label,
     after_chip: gtk::Label,
     image_info: info_overlay::InfoOverlay,
-    instruments: [floating::InstrumentState; 3],
+    histogram_visible: Cell<bool>,
+    properties_visible: Cell<bool>,
     image_histogram: gtk::ToggleButton,
     image_exif: gtk::ToggleButton,
     viewer: Cell<bool>,
@@ -251,16 +252,12 @@ struct Workspace {
     rail: gtk::Box,
     header: adw::HeaderBar,
     header_slot: gtk::Box,
-    options: gtk::Box,
     action_bar: gtk::CenterBox,
     action_bar_start: gtk::Stack,
     comparison_tools_revealer: gtk::Revealer,
     comparison_filenames_revealer: gtk::Revealer,
     image_actions: gtk::Box,
     edit_actions: gtk::Box,
-    options_panel: gtk::Box,
-    options_overflow: gtk::MenuButton,
-    options_popover: gtk::Popover,
     status: gtk::Label,
     status_row: gtk::Box,
     notice: gtk::Label,
@@ -272,8 +269,6 @@ struct Workspace {
     live_preview_dirty: Cell<bool>,
     numeric_error: Cell<Option<inspector::NumericTarget>>,
     zoom: stepper::CenteredStepper,
-    wipe: gtk::Scale,
-    reference: gtk::Label,
     adjust_kind: Cell<u32>,
     collapsed_operation: Cell<Option<OperationId>>,
     buttons: RefCell<Vec<(String, gtk::Button)>>,
@@ -302,12 +297,6 @@ struct Workspace {
     batch_naming: RefCell<String>,
     batch_format: Cell<u32>,
     batch_policy: Cell<u32>,
-    text_drafts: RefCell<std::collections::BTreeMap<(TabId, Option<LayerId>), tools::TextDraft>>,
-    text_target: Cell<Option<(TabId, Option<LayerId>)>>,
-    text_hydrating: Cell<bool>,
-    text_dirty: Cell<bool>,
-    resolving_text: Cell<bool>,
-    text_prompt_pending: Cell<bool>,
     reviewed_redo: Cell<Option<(TabId, Revision)>>,
     redo_prompt: Cell<bool>,
     selection_mode: Cell<u32>,
@@ -338,31 +327,15 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     header_overlay.set_measure_overlay(&header, false);
     root.append(&header_overlay);
     let comparison = comparison::Comparison::new();
-    let options = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let tool = gtk::Label::new(Some("Choose a tool"));
     tool.set_widget_name("active-tool");
     tool.add_css_class("muted");
     tool.set_max_width_chars(52);
     tool.set_ellipsize(gtk::pango::EllipsizeMode::End);
     tool.set_visible(false);
-    options.append(&tool);
-    let reference = gtk::Label::new(Some("Opening reference"));
-    reference.add_css_class("muted");
-    reference.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    reference.set_max_width_chars(18);
-    reference.set_visible(false);
-    let options_popover = gtk::Popover::new();
-    let options_overflow = gtk::MenuButton::builder()
-        .label("Tool options")
-        .popover(&options_popover)
-        .visible(false)
-        .build();
     let image_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let options_panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    options_panel.append(&options);
-    edit_actions.append(&options_panel);
-    edit_actions.append(&options_overflow);
+    edit_actions.append(&tool);
     let action_bar_start = gtk::Stack::new();
     action_bar_start.set_transition_type(gtk::StackTransitionType::Crossfade);
     action_bar_start.set_transition_duration(180);
@@ -769,17 +742,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     zoom.set_accessible_label("Zoom percent");
 
     root.append(&status_row);
-    let wipe = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
-    wipe.set_value(50.);
-    wipe.set_draw_value(false);
-    wipe.set_width_request(100);
-    wipe.set_visible(false);
-    wipe.set_tooltip_text(Some(
-        "Wipe position · arrow keys adjust the opening/current split",
-    ));
-    wipe.update_property(&[gtk::accessible::Property::Label(
-        "Before after wipe position",
-    )]);
     let adjust_kind = Cell::new(0);
     window.set_content(Some(&root));
     let ui = Rc::new(Workspace {
@@ -811,7 +773,8 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         before_chip,
         after_chip,
         image_info,
-        instruments: Default::default(),
+        histogram_visible: Cell::new(false),
+        properties_visible: Cell::new(false),
         image_histogram: gtk::ToggleButton::with_label("Histogram"),
         image_exif: gtk::ToggleButton::with_label("EXIF"),
         viewer: Cell::new(false),
@@ -887,16 +850,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         rail,
         header,
         header_slot,
-        options,
         action_bar,
         action_bar_start,
         comparison_tools_revealer,
         comparison_filenames_revealer,
         image_actions,
         edit_actions,
-        options_panel,
-        options_overflow,
-        options_popover,
         status,
         status_row,
         notice,
@@ -908,8 +867,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         live_preview_dirty: Cell::new(false),
         numeric_error: Cell::new(None),
         zoom,
-        wipe,
-        reference,
         adjust_kind,
         collapsed_operation: Cell::new(None),
         rebuilding_inspector: Cell::new(false),
@@ -940,12 +897,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         batch_naming: RefCell::new("{name}".into()),
         batch_format: Cell::new(0),
         batch_policy: Cell::new(0),
-        text_drafts: RefCell::new(Default::default()),
-        text_target: Cell::new(None),
-        text_hydrating: Cell::new(false),
-        text_dirty: Cell::new(false),
-        resolving_text: Cell::new(false),
-        text_prompt_pending: Cell::new(false),
         reviewed_redo: Cell::new(None),
         redo_prompt: Cell::new(false),
         selection_mode: Cell::new(0),
@@ -1106,15 +1057,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
                 cancel.cancel();
                 ui.quit_pending.set(false);
                 ui.message("Cancelling export… Review the result before closing.");
-                return glib::Propagation::Stop;
-            }
-            if ui.text_dirty.get() && !ui.resolving_text.get() {
-                let weak = Rc::downgrade(&ui);
-                ui.resolve_text(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.window.close();
-                    }
-                });
                 return glib::Propagation::Stop;
             }
             if ui.tabs.borrow().items.iter().any(Tab::dirty) {
@@ -1290,7 +1232,7 @@ impl Workspace {
                 &[
                     (
                         "Navigate",
-                        "browser editor location folder-up folder-refresh browser-nav browser-metadata",
+                        "browser editor location folder-up folder-refresh browser-nav",
                     ),
                     (
                         "Photographs",
@@ -1320,7 +1262,7 @@ impl Workspace {
                 &[
                     (
                         "Tools",
-                        "undo redo navigate photography crop rotate resize transform masks marquee freehand contiguous brush eraser gradient clone heal sampler text",
+                        "undo redo navigate photography crop rotate resize transform masks marquee freehand contiguous",
                     ),
                     (
                         "Selection",
@@ -1385,14 +1327,6 @@ impl Workspace {
             }
         });
         self.comparison_controls();
-        if let Some(button) = self
-            .options
-            .last_child()
-            .filter(|widget| widget.widget_name() == "comparison-control")
-        {
-            self.options.remove(&button);
-            self.edit_actions.prepend(&button);
-        }
         self.populate_image_action_bar();
         let tool_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tool_list.set_margin_top(8);
@@ -1448,69 +1382,6 @@ impl Workspace {
             .child(&tool_list)
             .build();
         self.rail.append(&tool_scroll);
-        let weak = Rc::downgrade(self);
-        self.wipe.connect_value_changed(move |s| {
-            if let Some(ui) = weak.upgrade() {
-                if ui.wipe_sync.get() {
-                    return;
-                }
-                if let Some(t) = ui.tabs.borrow_mut().active_mut() {
-                    t.wipe = s.value() / 100.;
-                    ui.canvas.set_comparison(t.comparison, t.wipe);
-                }
-                ui.update_comparison_overlay();
-            }
-        });
-        if let Some((_, button)) = self
-            .buttons
-            .borrow()
-            .iter()
-            .find(|(id, _)| id == "hold-before")
-        {
-            let gesture = gtk::GestureClick::new();
-            gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let weak = Rc::downgrade(self);
-            gesture.connect_pressed(move |g, _, _, _| {
-                g.set_state(gtk::EventSequenceState::Claimed);
-                if let Some(ui) = weak.upgrade() {
-                    ui.hold_before(true);
-                }
-            });
-            let weak = Rc::downgrade(self);
-            gesture.connect_released(move |_, _, _, _| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.hold_before(false);
-                }
-            });
-            let weak = Rc::downgrade(self);
-            gesture.connect_cancel(move |_, _| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.hold_before(false);
-                }
-            });
-            button.add_controller(gesture);
-            let keys = gtk::EventControllerKey::new();
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let weak = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, _| {
-                if matches!(key, gdk::Key::space | gdk::Key::Return) {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.hold_before(true);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-            let weak = Rc::downgrade(self);
-            keys.connect_key_released(move |_, key, _, _| {
-                if matches!(key, gdk::Key::space | gdk::Key::Return) {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.hold_before(false);
-                    }
-                }
-            });
-            button.add_controller(keys);
-        }
         self.refresh(true);
     }
     fn install_actions(self: &Rc<Self>) {
@@ -1520,7 +1391,6 @@ impl Workspace {
                 "histogram",
                 "properties",
                 "smoothing",
-                "curve-visibility",
                 "filmstrip",
             ]
             .contains(&a.id)
@@ -1612,7 +1482,7 @@ impl Workspace {
                 .child_by_name(tool)
                 .map_or_else(Vec::new, |panel| self.geometry_fields(tool, &panel))
         } else {
-            tools::spins(self.tool_pages.upcast_ref())
+            stepper::steppers_in(self.tool_pages.upcast_ref())
         };
         if !self.viewer.get() && fields.iter().any(|spin| spin.has_css_class("error")) {
             self.message("Correct or cancel the invalid tool value before leaving editing.");
@@ -1649,7 +1519,6 @@ impl Workspace {
             .any(|spin| spin.has_css_class("error"))
     }
     fn refresh(self: &Rc<Self>, rebuild: bool) {
-        self.hydrate_text();
         self.sync_canvas();
         self.reveal_open_photo();
         self.update_status();
@@ -1747,7 +1616,6 @@ impl Workspace {
                     tab.wipe,
                 );
                 self.wipe_sync.set(true);
-                self.wipe.set_value(tab.wipe * 100.);
                 if let Some(toggle) =
                     find_named_widget(self.edit_actions.upcast_ref(), "comparison-toggle")
                         .and_then(|w| w.downcast::<gtk::ToggleButton>().ok())
@@ -1760,15 +1628,6 @@ impl Workspace {
                     });
                 }
                 self.wipe_sync.set(false);
-                self.wipe.set_visible(false);
-                self.reference
-                    .set_text(if self.holding_before.get() || tab.comparison == 1 {
-                        "Opening reference"
-                    } else if tab.comparison == 2 {
-                        "Opening  |  Current"
-                    } else {
-                        "Current"
-                    });
                 self.update_comparison_overlay();
                 return;
             }
@@ -1785,11 +1644,9 @@ impl Workspace {
                 .set_description(Some("Choose a photo or browse a folder."));
         }
         self.stack.set_visible_child_name("welcome");
-        self.wipe.set_visible(false);
         self.comparison_grip.set_visible(false);
         self.before_chip.set_visible(false);
         self.after_chip.set_visible(false);
-        self.reference.set_text("Opening reference");
     }
 
     fn photo_is_opening(&self, tab: &Tab) -> bool {
@@ -1915,9 +1772,6 @@ impl Workspace {
             && self.stack.visible_child_name().as_deref() == Some("canvas");
         let show_compare_bar = comparing && !self.comparison.fullscreen.get();
         let show_action_bar = show_photo_bar || show_compare_bar;
-        if !editing || !show_photo_bar {
-            self.options_overflow.popdown();
-        }
         self.action_bar.set_visible(show_action_bar);
         self.action_bar_start.set_visible_child_name(if comparing {
             "compare"
@@ -1943,7 +1797,6 @@ impl Workspace {
         }
         self.comparison.topbar.set_visible(true);
         self.edit_actions.set_visible(editing);
-        self.update_options_placement();
         self.edit_image.set_visible(
             on_photo
                 && self.provisional.ticket().is_none()
@@ -2241,55 +2094,6 @@ impl Workspace {
             .update_property(&[gtk::accessible::Property::Label(label)]);
     }
 
-    fn update_options_placement(&self) {
-        if !self.edit_actions.is_visible() || !self.action_bar.is_visible() {
-            return;
-        }
-        let natural = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).1;
-        let in_popover = self.options_popover.child().is_some();
-        let inline_width = natural(self.edit_actions.upcast_ref())
-            + natural(self.image_actions.upcast_ref())
-            + if in_popover {
-                natural(self.options_panel.upcast_ref())
-                    - natural(self.options_overflow.upcast_ref())
-            } else {
-                0
-            };
-        let compact = self.window.width() < 1100 || inline_width + 24 > self.action_bar.width();
-        if compact == in_popover {
-            return;
-        }
-        let focus = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|focus| {
-            focus == self.options_overflow.upcast_ref::<gtk::Widget>()
-                || focus.is_ancestor(&self.options_panel)
-                || focus.is_ancestor(&self.options_overflow)
-        });
-        if compact {
-            self.edit_actions.remove(&self.options_panel);
-            self.options_popover.set_child(Some(&self.options_panel));
-            self.options_overflow.set_visible(true);
-            if focus.is_some() {
-                self.options_overflow.grab_focus();
-            }
-        } else {
-            self.options_overflow.popdown();
-            self.options_popover.set_child(gtk::Widget::NONE);
-            self.edit_actions.insert_child_after(
-                &self.options_panel,
-                self.options_overflow.prev_sibling().as_ref(),
-            );
-            self.options_overflow.set_visible(false);
-            if let Some(focus) = focus {
-                if (!focus.is_mapped() || !focus.grab_focus())
-                    && !self
-                        .options_panel
-                        .child_focus(gtk::DirectionType::TabForward)
-                {
-                    self.canvas.grab_focus();
-                }
-            }
-        }
-    }
     fn hold_before(&self, held: bool) {
         let next = held && !self.viewer.get();
         if self.holding_before.replace(next) != next {
@@ -2318,7 +2122,6 @@ impl Workspace {
         }
         if size_changed {
             self.update_image_toggle();
-            self.update_options_placement();
             self.browser_responsive();
             self.compact_action_bar(size.0);
         }

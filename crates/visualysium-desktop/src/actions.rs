@@ -48,13 +48,6 @@ pub const INVENTORY: &[Action] = &[
     action!("folder-up", "Parent folder", "Browser", "Alt+Up", []),
     action!("folder-refresh", "Refresh folder", "Browser", "", []),
     action!("browser-nav", "Show / hide folders", "Browser", "", []),
-    action!(
-        "browser-metadata",
-        "Show / hide file metadata",
-        "Browser",
-        "",
-        []
-    ),
     action!("open-selected", "Open Selected", "Browser", "", []),
     action!(
         "compare-selected",
@@ -213,7 +206,6 @@ pub const INVENTORY: &[Action] = &[
     action!("histogram", "Histogram", "View", "", []),
     action!("properties", "EXIF", "View", "", []),
     action!("smoothing", "Smoothing", "View", "", []),
-    action!("curve-visibility", "Show Curves", "View", "", []),
     action!("fullscreen", "Fullscreen", "Workspace", "F11", ["F11"]),
     action!(
         "help",
@@ -315,13 +307,6 @@ pub const INVENTORY: &[Action] = &[
     action!("marquee", "Marquee selection", "Tools", "M", ["m"]),
     action!("freehand", "Freehand / Polygon", "Tools", "L", ["l"]),
     action!("contiguous", "Contiguous selection", "Tools", "W", ["w"]),
-    action!("brush", "Brush", "Tools", "B", ["b"]),
-    action!("eraser", "Eraser", "Tools", "E", ["e"]),
-    action!("gradient", "Gradient", "Tools", "G", ["g"]),
-    action!("clone", "Clone", "Tools", "S", ["s"]),
-    action!("heal", "Heal", "Tools", "H", ["h"]),
-    action!("sampler", "Colour sampler", "Tools", "I", ["i"]),
-    action!("text", "Editable text", "Tools", "", []),
     action!(
         "duplicate-adjustment",
         "Duplicate selected adjustment",
@@ -370,9 +355,20 @@ mod tests {
     #[test]
     fn image_readout_actions_use_exif_and_exclude_retired_chrome() {
         assert_eq!(get("properties").label, "EXIF");
-        assert!(INVENTORY
-            .iter()
-            .all(|action| !["hud-pin", "reset-layout"].contains(&action.id)));
+        assert!(INVENTORY.iter().all(|action| ![
+            "hud-pin",
+            "reset-layout",
+            "browser-metadata",
+            "curve-visibility",
+            "brush",
+            "eraser",
+            "gradient",
+            "clone",
+            "heal",
+            "sampler",
+            "text",
+        ]
+        .contains(&action.id)));
     }
 
     #[test]
@@ -422,13 +418,21 @@ mod tests {
     }
     #[test]
     fn editor_tool_keys_are_unique_and_available_as_navigation() {
-        for key in ["v", "c", "m", "l", "w", "b", "e", "g", "s", "h", "i"] {
+        for key in ["v", "c", "m", "l", "w"] {
             let tools = INVENTORY
                 .iter()
                 .filter(|a| a.context == "Tools" && a.keys.contains(&key))
                 .collect::<Vec<_>>();
             assert_eq!(tools.len(), 1, "tool shortcut {key}");
             assert!(tools[0].unavailable.is_none());
+        }
+        for removed in ["b", "e", "g", "s", "h", "i"] {
+            assert!(
+                INVENTORY
+                    .iter()
+                    .all(|a| !(a.context == "Tools" && a.keys.contains(&removed))),
+                "removed stub tool hotkey {removed} must not remain bound"
+            );
         }
     }
     #[test]

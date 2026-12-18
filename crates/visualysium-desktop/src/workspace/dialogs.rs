@@ -55,10 +55,7 @@ impl Workspace {
             match response {
                 "discard" => ui.start_replacement(target.clone()),
                 "save" => {
-                    if ui.text_dirty.get()
-                        || ui.has_invalid_photo_input()
-                        || ui.local_before.borrow().is_some()
-                    {
+                    if ui.has_invalid_photo_input() || ui.local_before.borrow().is_some() {
                         ui.message(
                             "Apply or correct the active draft before saving and switching images.",
                         );
@@ -231,15 +228,6 @@ impl Workspace {
         dialog.present();
     }
     pub(super) fn request_close(self: &Rc<Self>, id: TabId) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.request_close(id);
-                }
-            });
-            return;
-        }
         if self.close_prompt.get() {
             return;
         }
@@ -343,15 +331,6 @@ impl Workspace {
         }
     }
     pub(super) fn save_tab(self: &Rc<Self>, id: TabId, save_as: bool) {
-        if self.text_dirty.get() && !self.resolving_text.get() {
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.save_tab(id, save_as);
-                }
-            });
-            return;
-        }
         let info = {
             let mut tabs = self.tabs.borrow_mut();
             let Some(t) = tabs.get_mut(id) else {

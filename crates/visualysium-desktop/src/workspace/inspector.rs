@@ -1514,7 +1514,7 @@ impl Workspace {
                     if !ui.finish_input() {
                         return;
                     }
-                    ui.select_text_target(tab_id, ids.get(row.index() as usize).copied());
+                    ui.select_layer(tab_id, ids.get(row.index() as usize).copied());
                 }
             });
             legacy.append(&layers);

@@ -430,12 +430,10 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
     std::fs::remove_file(other).unwrap();
     let unsupported_before = std::fs::read(&path).unwrap();
     activate(&window, "edit-image");
-    activate(&window, "brush");
-    let brush = named(&window, "panel-brush");
-    assert!(descendants(&brush)
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .any(|b| !b.is_sensitive()));
+    assert!(
+        window.lookup_action("brush").is_none(),
+        "removed brush stub action must remain absent"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), unsupported_before);
     window.close();
     until("close", || !window.is_visible());

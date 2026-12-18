@@ -1,5 +1,5 @@
 use super::inspector::body;
-use super::tools::{check, choice, colour, number};
+use super::tools::{check, choice, number};
 use super::workflows::entry;
 use super::*;
 use visualysium_formats::export::{
@@ -315,12 +315,14 @@ impl Workspace {
             &["Preserve alpha", "RGB · opaque source only"],
         );
         alpha.set_widget_name("export-alpha");
-        let matte = colour(&fields, "Background colour");
-        if let Some(chooser) = matte.dialog() {
-            chooser.set_with_alpha(false);
-        }
+        fields.append(&body("Background colour"));
+        let matte = gtk::ColorDialogButton::new(Some(
+            gtk::ColorDialog::builder().with_alpha(false).build(),
+        ));
+        matte.update_property(&[gtk::accessible::Property::Label("Background colour")]);
         matte.set_rgba(&gdk::RGBA::WHITE);
         matte.set_tooltip_text(Some("Opaque sRGB matte for JPEG"));
+        fields.append(&matte);
         let matte_note = body("Transparent areas use this colour.");
         fields.append(&matte_note);
         let matte_confirm = check(&fields, "Use this background", false);

@@ -314,7 +314,7 @@ impl Workspace {
                             .is_some_and(|t| t.comparison == 2 && ui.wipe_hit([x, y], t.wipe))
                     {
                         ui.clear_comparison_drag();
-                        ui.wipe.set_value(50.);
+                        ui.set_wipe_position(0.5);
                         pressed.set(None);
                         return;
                     }
@@ -646,14 +646,6 @@ impl Workspace {
                         .grab_focus();
                     return glib::Propagation::Stop;
                 }
-                if let Some(focus) = editable_focus(&ui.window) {
-                    if let Some(text) = focus.downcast_ref::<gtk::TextView>() {
-                        if text.widget_name() == "text-draft" && ui.text_dirty.get() {
-                            ui.resolve_text(|| {});
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                }
                 if ui.is_compare() && ui.comparison_escape() {
                     return glib::Propagation::Stop;
                 }
@@ -680,7 +672,7 @@ impl Workspace {
                 }
                 if ui.drag_active.get() {
                     if ui.drag_wipe.get() {
-                        ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
+                        ui.set_wipe_position(ui.drag_wipe_origin.get());
                     } else {
                         let origin = ui.drag_origin.get();
                         ui.change_view(|view, _, _, _| {
@@ -937,7 +929,7 @@ impl Workspace {
                         (start.0 + x) / f64::from(ui.canvas.width().max(1))
                     }
                     .clamp(0., 1.);
-                    ui.wipe.set_value(pos * 100.);
+                    ui.set_wipe_position(pos);
                 } else {
                     let origin = ui.drag_origin.get();
                     ui.change_view(|v, _, _, _| {
@@ -961,7 +953,7 @@ impl Workspace {
                     ui.cancel_local();
                 }
                 if ui.drag_active.get() && ui.drag_wipe.get() {
-                    ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
+                    ui.set_wipe_position(ui.drag_wipe_origin.get());
                 }
                 ui.clear_comparison_drag();
             }

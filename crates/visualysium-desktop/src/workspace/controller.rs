@@ -60,7 +60,7 @@ impl Workspace {
         if self.viewer.get() && ["before", "wipe", "hold-before"].contains(&id) {
             return Some("Open Edit Image to compare before and after.".into());
         }
-        if self.viewer.get() && ["undo", "redo", "curve-visibility"].contains(&id) {
+        if self.viewer.get() && ["undo", "redo"].contains(&id) {
             return Some("Open Edit Image to use this action.".into());
         }
         if self.replacement_in_progress()
@@ -105,7 +105,6 @@ impl Workspace {
             "histogram",
             "properties",
             "smoothing",
-            "curve-visibility",
         ]
         .contains(&id)
         {
@@ -122,7 +121,6 @@ impl Workspace {
             "editor",
             "comparison",
             "browser-nav",
-            "browser-metadata",
             "quit",
             "search",
             "help",
@@ -367,41 +365,6 @@ impl Workspace {
             }
             return;
         }
-        if self.text_dirty.get()
-            && !self.resolving_text.get()
-            && ![
-                "search",
-                "help",
-                "about",
-                "preferences",
-                "shortcuts",
-                "recovery",
-                "text",
-                "open",
-                "new",
-                "open-selected",
-                "previous-image",
-                "next-image",
-                "browser",
-                "editor",
-                "open-folder",
-                "histogram",
-                "properties",
-                "smoothing",
-                "filmstrip",
-                "curve-visibility",
-            ]
-            .contains(&id)
-        {
-            let id = actions::get(id).id;
-            let weak = Rc::downgrade(self);
-            self.resolve_text(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.dispatch(id);
-                }
-            });
-            return;
-        }
         if self.is_compare()
             && (comparison::view_action(id)
                 || [
@@ -440,8 +403,9 @@ impl Workspace {
                 self.set_viewer(true);
                 self.resume_prepared_action();
             }
-            "viewer" | "edit-image" | "histogram" | "properties" | "smoothing"
-            | "curve-visibility" => self.instrument_command(id),
+            "viewer" | "edit-image" | "histogram" | "properties" | "smoothing" => {
+                self.instrument_command(id)
+            }
             "comparison" => self.set_mode("compare"),
             "open-folder" => self.folder_dialog(),
             "location" => self.browser.edit_location(),
@@ -450,7 +414,6 @@ impl Workspace {
             "folder-up" => self.folder_up(),
             "folder-refresh" => self.folder_refresh(),
             "browser-nav" => self.toggle_browser_nav(),
-            "browser-metadata" => self.toggle_browser_metadata(),
             "open-selected" => self.open_selected(),
             "compare-selected" => self.compare_selected(),
             "previous-image" => self.adjacent_image(false),
@@ -770,9 +733,8 @@ impl Workspace {
         self.replacement_drafts().into_iter().any(|draft| draft)
     }
 
-    fn replacement_drafts(&self) -> [bool; 5] {
+    fn replacement_drafts(&self) -> [bool; 4] {
         [
-            self.text_dirty.get(),
             self.tabs
                 .borrow()
                 .active()
@@ -1094,9 +1056,6 @@ impl Workspace {
         if let Some(previous) = tabs.active.filter(|previous| *previous != id) {
             self.worker.borrow_mut().cancel_tab(previous);
             tabs.remove(previous);
-            self.text_drafts
-                .borrow_mut()
-                .retain(|(tab, _), _| *tab != previous);
             self.actual_tabs.borrow_mut().remove(&previous);
         }
         tabs.active = Some(id);
