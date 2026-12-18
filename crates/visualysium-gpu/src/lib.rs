@@ -1,9 +1,20 @@
 //! Vulkan viewport display conversion and diagnostic compute.
 #![forbid(unsafe_code)]
 
-/// The approved native backend selection for future adapter enumeration.
+/// The approved native backend selection for adapter enumeration.
 pub fn native_backends() -> wgpu::Backends {
-    wgpu::Backends::VULKAN
+    #[cfg(target_os = "windows")]
+    {
+        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+    }
+    #[cfg(target_os = "macos")]
+    {
+        wgpu::Backends::METAL
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        wgpu::Backends::VULKAN
+    }
 }
 
 /// Reuse core's allocation arithmetic at the future readback boundary.
@@ -21,6 +32,14 @@ mod tests {
 
     #[test]
     fn native_selection_and_readback_budget() {
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            native_backends(),
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(native_backends(), wgpu::Backends::METAL);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert_eq!(native_backends(), wgpu::Backends::VULKAN);
         let limits = visualysium_core::ResourceLimits::new(4, 16, 16).unwrap();
         assert_eq!(rgba8_readback_bytes(&limits, 2, 2), Ok(16));

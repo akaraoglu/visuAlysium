@@ -2,10 +2,11 @@ use crate::{
     canvas::{display_pixel, DisplayFrame, MAX_DISPLAY_BYTES},
     view::RenderRegion,
 };
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::VecDeque,
     fs::{File, Metadata},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
@@ -96,14 +97,42 @@ impl FileStamp {
 
 impl From<Metadata> for FileStamp {
     fn from(meta: Metadata) -> Self {
-        Self {
-            identity: [meta.dev(), meta.ino(), meta.len()],
-            times: [
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec(),
-            ],
+        #[cfg(unix)]
+        {
+            Self {
+                identity: [meta.dev(), meta.ino(), meta.len()],
+                times: [
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ],
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .map(|time| match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                    Err(e) => {
+                        let d = e.duration();
+                        if d.subsec_nanos() == 0 {
+                            (-(d.as_secs() as i64), 0)
+                        } else {
+                            (
+                                -(d.as_secs() as i64) - 1,
+                                (1_000_000_000 - d.subsec_nanos()) as i64,
+                            )
+                        }
+                    }
+                })
+                .unwrap_or((0, 0));
+            Self {
+                identity: [0, 0, meta.len()],
+                times: [secs, nanos, 0, 0],
+            }
         }
     }
 }

@@ -4,7 +4,6 @@ use std::{
     cell::{Cell, RefCell},
     fs::File,
     io::{BufReader, Cursor, Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -553,6 +552,22 @@ fn embedded_facts(mut reader: impl Read + Seek) -> EmbeddedFacts {
     EmbeddedFacts::default()
 }
 
+fn modified_unix_secs(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.mtime())
+    }
+    #[cfg(not(unix))]
+    {
+        let time = meta.modified().ok()?;
+        match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok(),
+            Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+        }
+    }
+}
+
 impl ExifFacts {
     pub(super) async fn read(path: PathBuf, expected: FileStamp) -> Data<Self> {
         gio::spawn_blocking(move || Self::read_from(&path, expected))
@@ -568,7 +583,7 @@ impl ExifFacts {
         }
         let file = File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        let (size, modified) = (metadata.len(), metadata.mtime());
+        let (size, modified) = (metadata.len(), modified_unix_secs(&metadata)?);
         if !metadata.is_file() || FileStamp::from(metadata) != expected {
             return None;
         }

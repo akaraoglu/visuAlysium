@@ -1,18 +1,19 @@
-//! Disposable v1 Browse records. Directory descriptors anchor all cache I/O.
+//! Disposable v1 Browse records. Directory descriptors anchor Linux cache I/O.
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
-    path::{Component, Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, OnceLock,
-    },
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    os::fd::AsRawFd,
+    path::Component,
+    sync::{Arc, Mutex, OnceLock},
 };
 use visualysium_core::{CancelToken, ResourceLimits};
 use visualysium_formats::{
@@ -28,15 +29,24 @@ static TEMP: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static EVICTING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 static CURRENT_UID: OnceLock<Option<u32>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 struct DirCache {
     root_path: PathBuf,
     root_fd: Arc<File>,
     shards: [Option<Arc<File>>; 256],
 }
 
+#[cfg(target_os = "linux")]
 static DIR_CACHE: Mutex<Option<DirCache>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+type ShardHandle = Arc<File>;
+#[cfg(not(target_os = "linux"))]
+type ShardHandle = PathBuf;
 
 #[derive(Clone, Copy)]
 pub(super) struct Stamp {
@@ -64,7 +74,10 @@ fn root_path() -> Option<PathBuf> {
             .filter(|p| p.is_absolute())
     };
     absolute("VISUALYSIUM_THUMB_CACHE_DIR").or_else(|| {
+        #[cfg(unix)]
         let base = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))?;
+        #[cfg(not(unix))]
+        let base = absolute("XDG_CACHE_HOME").unwrap_or_else(gtk::glib::user_cache_dir);
         Some(base.join("visualysium/thumbnails/v1"))
     })
 }
@@ -90,25 +103,24 @@ fn dir_at(path: &Path, create: bool) -> io::Result<File> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn dir_at(_: &Path, _: bool) -> io::Result<File> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
+#[cfg(target_os = "linux")]
 fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+#[cfg(target_os = "linux")]
 fn current_uid() -> Option<u32> {
     *CURRENT_UID.get_or_init(|| fs::metadata("/proc/self").ok().map(|meta| meta.uid()))
 }
 
+#[cfg(target_os = "linux")]
 fn private(dir: File) -> Option<File> {
     let meta = dir.metadata().ok()?;
     let user = current_uid()?;
     (meta.uid() == user && meta.mode() & 0o077 == 0).then_some(dir)
 }
 
+#[cfg(target_os = "linux")]
 fn open_root(root: &Path, create: bool) -> Option<File> {
     let mut components = root.components();
     if components.next() != Some(Component::RootDir) {
@@ -122,6 +134,63 @@ fn open_root(root: &Path, create: bool) -> Option<File> {
         dir = dir_at(&fd_path(&dir).join(name), create).ok()?;
     }
     private(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_cache_dir(path: &Path, create: bool) -> Option<PathBuf> {
+    if create {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path).ok()?;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn shard_base_path(dir: &ShardHandle) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        fd_path(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        dir.clone()
+    }
+}
+
+fn open_cache_read(dir: &ShardHandle, name: &str) -> io::Result<File> {
+    let path = shard_base_path(dir).join(name);
+    #[cfg(target_os = "linux")]
+    {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(0o400000 | 0o4000)
+            .open(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+        }
+        OpenOptions::new().read(true).open(path)
+    }
+}
+
+fn create_cache_temp(temp: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(temp)
 }
 
 pub(super) struct Cache {
@@ -148,7 +217,8 @@ impl Cache {
         Self { root, digest, name }
     }
 
-    fn shard(&self, create: bool) -> Option<Arc<File>> {
+    #[cfg(target_os = "linux")]
+    fn shard(&self, create: bool) -> Option<ShardHandle> {
         let shard_idx = self.digest[0] as usize;
         // Fast path: reuse verified root and shard dirfds keyed by `root_path`
         // so thumbnail bursts avoid walking `/` -> shard + `stat("/proc/self")`
@@ -195,6 +265,12 @@ impl Cache {
         Some(shard_fd)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn shard(&self, create: bool) -> Option<ShardHandle> {
+        let root = ensure_cache_dir(&self.root, create)?;
+        ensure_cache_dir(&root.join(&self.name[..2]), create)
+    }
+
     pub fn read(
         &self,
         stamp: Stamp,
@@ -206,12 +282,7 @@ impl Cache {
             self.schedule(false);
         }
         let dir = self.shard(false)?;
-        let path = fd_path(&dir).join(&self.name);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(0o400000 | 0o4000)
-            .open(path)
-            .ok()?;
+        let mut file = open_cache_read(&dir, &self.name).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -333,7 +404,7 @@ impl Cache {
         header[16..24].copy_from_slice(&stamp.modified.to_le_bytes());
         header[24..32].copy_from_slice(&stamp.size.to_le_bytes());
         header[56..].copy_from_slice(&self.digest);
-        let base = fd_path(&dir);
+        let base = shard_base_path(&dir);
         let sequence = TEMP.fetch_add(1, Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -343,12 +414,7 @@ impl Cache {
             ".vyt-{:08x}-{sequence:016x}-{nonce:032x}.tmp",
             std::process::id()
         ));
-        let Ok(mut file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-        else {
+        let Ok(mut file) = create_cache_temp(&temp) else {
             return;
         };
         let written = file
@@ -387,9 +453,7 @@ impl Cache {
             .spawn(move || {
                 LAST.store(now, Relaxed);
                 WRITES.swap(0, Relaxed);
-                if let Some(dir) = open_root(&root, false) {
-                    evict(&dir, MAX_FILES, MAX_BYTES);
-                }
+                evict_root(&root, MAX_FILES, MAX_BYTES);
                 EVICTING.store(false, Relaxed);
             })
             .is_err()
@@ -415,6 +479,18 @@ fn geometry(
     limits.image_bytes(thumb[0], thumb[1], 4, 1).ok()
 }
 
+fn evict_root(root: &Path, max_files: usize, max_bytes: u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = open_root(root, false) {
+        evict(&dir, max_files, max_bytes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(dir) = ensure_cache_dir(root, false) {
+        evict_path(&dir, max_files, max_bytes);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn evict(root: &File, max_files: usize, max_bytes: u64) {
     let mut newest = BTreeSet::new();
     let mut bytes = 0u64;
@@ -469,6 +545,57 @@ fn evict(root: &File, max_files: usize, max_bytes: u64) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn evict_path(root: &Path, max_files: usize, max_bytes: u64) {
+    let mut newest = BTreeSet::new();
+    let mut bytes = 0u64;
+    let now = SystemTime::now();
+    let mut shards = Vec::with_capacity(256);
+    for index in 0..256 {
+        let shard_name = format!("{index:02x}");
+        let Some(path) = ensure_cache_dir(&root.join(&shard_name), false) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        let shard = shards.len();
+        shards.push(path.clone());
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(path.join(&name)) else {
+                continue;
+            };
+            let Ok(time) = meta.modified() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let id = identity(&meta);
+            if name.len() == 68
+                && name.starts_with(&shard_name)
+                && name.strip_suffix(".vyt").is_some_and(hex)
+            {
+                if newest.insert((time, name, shard, id)) {
+                    bytes = bytes.saturating_add(meta.len());
+                }
+                while newest.len() > max_files || bytes > max_bytes {
+                    let (_, name, shard, id) = newest.pop_first().expect("over budget");
+                    remove_matching(&shards[shard].join(name), id);
+                    bytes -= id.2;
+                }
+            } else if crash_temp(&name)
+                && now
+                    .duration_since(time)
+                    .is_ok_and(|age| age > Duration::from_secs(86_400))
+            {
+                remove_matching(&path.join(name), id);
+            }
+        }
+    }
+}
+
 fn hex(value: &str) -> bool {
     value
         .bytes()
@@ -492,13 +619,31 @@ fn crash_temp(name: &str) -> bool {
 type Identity = (u64, u64, u64, i64, i64);
 
 fn identity(meta: &Metadata) -> Identity {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    )
+    #[cfg(unix)]
+    {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .map(|time| match time.duration_since(UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                Err(e) => {
+                    let d = e.duration();
+                    (-(d.as_secs() as i64), -(d.subsec_nanos() as i64))
+                }
+            })
+            .unwrap_or((0, 0));
+        (0, 0, meta.len(), secs, nanos)
+    }
 }
 
 fn remove_matching(path: &Path, observed: Identity) {

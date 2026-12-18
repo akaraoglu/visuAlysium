@@ -436,10 +436,11 @@ fn decode_image_observed(
     resources: &Resources,
     tier: Tier,
 ) -> Result<Option<(DecodedThumbnail, ObservedFacts)>, String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use std::{
         fs,
         io::{Cursor, Read, Seek},
-        os::unix::fs::MetadataExt,
     };
     let path = &request.entry.path;
     request.cancel.check().map_err(|error| error.to_string())?;
@@ -473,9 +474,12 @@ fn decode_image_observed(
     let observed_len = observed.len();
     let observed_modified = observed.modified().ok();
     let matches = |meta: &fs::Metadata| {
+        #[cfg(unix)]
+        let same_inode = meta.dev() == observed.dev() && meta.ino() == observed.ino();
+        #[cfg(not(unix))]
+        let same_inode = true;
         meta.is_file()
-            && meta.dev() == observed.dev()
-            && meta.ino() == observed.ino()
+            && same_inode
             && meta.len() == expected_size.unwrap_or(observed_len)
             && (expected_modified.is_none() || meta.modified().ok() == expected_modified)
             && meta.modified().ok() == observed_modified

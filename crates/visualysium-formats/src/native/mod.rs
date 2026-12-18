@@ -1,7 +1,7 @@
 //! Complete native projects. Core owns typed state; this module owns untrusted bytes.
 mod archive;
 mod save;
-pub(crate) use save::{destination, destination_lock};
+pub(crate) use save::{destination, destination_lock, sync_directory};
 
 pub use archive::{
     load_native, load_native_preview, LoadOptions, LoadedProject, NativeLimits, NativePreview,

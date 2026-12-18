@@ -173,12 +173,10 @@ fn export_file_inner(
     cancel: &CancelToken,
     fault: &mut dyn FnMut(&'static str) -> std::io::Result<()>,
 ) -> Result<FileExportReceipt, FileExportError> {
-    use crate::native::{destination, destination_lock, FileFingerprint};
-    use std::{
-        fs::{File, OpenOptions},
-        os::unix::fs::{OpenOptionsExt, PermissionsExt},
-        path::PathBuf,
-    };
+    use crate::native::{destination, destination_lock, sync_directory, FileFingerprint};
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::{fs::OpenOptions, path::PathBuf};
     cancel.check()?;
     // Only StripAll makes the common writer's current metadata promise.
     if settings.metadata != MetadataPolicy::StripAll {
@@ -222,12 +220,11 @@ fn export_file_inner(
     }
     let parent = destination.parent().expect("normalized parent").to_owned();
     let temp_path = parent.join(format!(".visualysium-export-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp_path)?;
+    let mut temp_opts = OpenOptions::new();
+    temp_opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    temp_opts.mode(0o600);
+    let mut file = temp_opts.open(&temp_path)?;
     // Construct ownership only after create_new succeeds.
     struct Temp {
         path: PathBuf,
@@ -248,11 +245,13 @@ fn export_file_inner(
     let encoded = export(snapshot, &mut file, settings, renderer, cancel)?;
     fault("encoded")?;
     file.flush()?;
+    #[cfg(unix)]
     if let DestinationPolicy::Replace { .. } = policy {
         let mode = std::fs::metadata(&destination)?.permissions().mode() & 0o600;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     file.sync_all()?;
+    drop(file);
     fault("file-sync")?;
     let fingerprint = FileFingerprint::inspect_cancel(&temp.path, cancel)?.ok_or(
         FormatError::InvalidData("export temporary file disappeared"),
@@ -308,7 +307,7 @@ fn export_file_inner(
             std::fs::remove_file(&temp.path)?;
             temp.owned = false;
         }
-        File::open(&parent)?.sync_all()?;
+        sync_directory(&parent)?;
         fault("directory-sync")?;
         Ok(())
     })();

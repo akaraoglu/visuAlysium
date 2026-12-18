@@ -1,12 +1,93 @@
 use super::*;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
+
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "symlink destination is unsupported",
+        ));
+    }
+    opts.open(path)
+}
+
+fn open_private_temp(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
+}
+
+fn preserve_private_mode(file: &File, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(destination) {
+        // Preserve restrictive access without ever making the new file broader
+        // than the owner's intended destination mode.
+        file.set_permissions(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o600,
+        ))?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = (file, destination);
+    Ok(())
+}
+
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn metadata_stamp(meta: &std::fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+    #[cfg(unix)]
+    {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::UNIX_EPOCH;
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .map(|t| match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                Err(e) => {
+                    let d = e.duration();
+                    (-(d.as_secs() as i64), -(d.subsec_nanos() as i64))
+                }
+            })
+            .unwrap_or((0, 0));
+        (0, 0, secs, nanos, 0, 0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFingerprint {
@@ -26,11 +107,7 @@ impl FileFingerprint {
         cancel: &CancelToken,
     ) -> Result<Option<Self>, FormatError> {
         cancel.check()?;
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(path)
-        {
+        let mut file = match open_read_nofollow(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -64,23 +141,18 @@ impl FileFingerprint {
             hash.update(&buf[..n]);
         }
         let after = file.metadata()?;
-        if before.dev() != after.dev()
-            || before.ino() != after.ino()
-            || before.len() != after.len()
-            || before.mtime() != after.mtime()
-            || before.mtime_nsec() != after.mtime_nsec()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
+        let before_stamp = metadata_stamp(&before);
+        let after_stamp = metadata_stamp(&after);
+        if before_stamp != after_stamp || before.len() != after.len() {
             return Err(invalid("destination changed during fingerprint"));
         }
         file.rewind()?;
         Ok(Self {
-            device: after.dev(),
-            inode: after.ino(),
+            device: after_stamp.0,
+            inode: after_stamp.1,
             length: after.len(),
-            modified_seconds: after.mtime(),
-            modified_nanoseconds: after.mtime_nsec(),
+            modified_seconds: after_stamp.2,
+            modified_nanoseconds: after_stamp.3,
             checksum: ContentHash(hash.finalize().into()),
         })
     }
@@ -183,7 +255,7 @@ impl SaveError {
             return Err(invalid("verified destination changed"));
         }
         File::open(&receipt.sealed_destination)?.sync_all()?;
-        File::open(receipt.sealed_destination.parent().expect("parent"))?.sync_all()?;
+        sync_directory(receipt.sealed_destination.parent().expect("parent"))?;
         receipt.destination_fingerprint = loaded.destination_fingerprint;
         Ok(Some(receipt))
     }
@@ -444,12 +516,7 @@ fn save_request(
     let save_id = Uuid::new_v4();
     let temp_path = parent.join(format!(".visualysium-{save_id}.tmp"));
     let mut temp = Temp(temp_path.clone());
-    let mut file = OpenOptions::new()
-        .write(true)
-        .read(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp_path)?;
+    let mut file = open_private_temp(&temp_path)?;
     fault.at("created")?;
     super::archive::write_archive(&mut file, &capture, save_id, &options, cancel)?;
     fault.at("written")?;
@@ -480,14 +547,8 @@ fn save_request(
             retained_temp: temp_path,
         });
     }
-    if let Ok(meta) = std::fs::metadata(&destination) {
-        // Preserve restrictive access without ever making the new file broader
-        // than the owner's intended destination mode.
-        file.set_permissions(std::fs::Permissions::from_mode(
-            meta.permissions().mode() & 0o600,
-        ))?;
-        file.sync_all()?;
-    }
+    preserve_private_mode(&file, &destination)?;
+    drop(file);
     fault.at("before-rename")?;
     cancel.check()?;
     let written_fingerprint = FileFingerprint::inspect_cancel(&temp_path, cancel)?
@@ -496,7 +557,7 @@ fn save_request(
     std::fs::rename(&temp_path, &destination)?;
     let finish = || -> Result<(), FormatError> {
         fault.at("renamed")?;
-        File::open(parent)?.sync_all()?;
+        sync_directory(parent)?;
         fault.at("directory-sync")?;
         Ok(())
     };
@@ -800,7 +861,7 @@ pub fn inspect_unknown(
             && pending.0.sealed_destination == *destination
         {
             File::open(destination)?.sync_all()?;
-            File::open(destination.parent().expect("parent"))?.sync_all()?;
+            sync_directory(destination.parent().expect("parent"))?;
             return Ok(UnknownInspection::NewDurable);
         }
     }

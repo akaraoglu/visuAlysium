@@ -1,6 +1,5 @@
 use std::{
     io::{Cursor, Read},
-    os::unix::fs::DirBuilderExt,
     path::Path,
     sync::Arc,
     time::Instant,
@@ -12,7 +11,13 @@ struct Temp(std::path::PathBuf);
 impl Temp {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!("vlys-t015-processing-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&p).unwrap();
         Self(p)
     }
 }

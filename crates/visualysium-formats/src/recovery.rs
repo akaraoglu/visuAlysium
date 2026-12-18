@@ -2,10 +2,11 @@
 //! Only sealed committed captures enter the queue. No daemon or command replay.
 use crate::{native::*, FormatError};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -28,19 +29,76 @@ impl RecoveryFault for NoFault {
     }
 }
 fn private_dir(path: &Path) -> Result<(), FormatError> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
     if !meta.is_dir()
         || meta.permissions().mode() & 0o077 != 0
         || meta.uid() != rustix::process::geteuid().as_raw()
     {
         return Err(invalid("recovery directory must be private and owned"));
     }
+    #[cfg(not(unix))]
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid("recovery directory must be private and owned"));
+    }
     Ok(())
+}
+
+fn configure_private_nofollow(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(not(unix))]
+    let _ = opts;
+}
+
+fn reject_symlink(path: &Path) -> Result<(), FormatError> {
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(invalid("recovery path must not be a symlink"));
+        }
+    }
+    #[cfg(unix)]
+    let _ = path;
+    Ok(())
+}
+
+fn default_state_dir() -> Result<PathBuf, FormatError> {
+    if let Some(p) = std::env::var_os("XDG_STATE_HOME").filter(|p| Path::new(p).is_absolute()) {
+        return Ok(PathBuf::from(p));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("LOCALAPPDATA").filter(|p| Path::new(p).is_absolute()) {
+            return Ok(PathBuf::from(p));
+        }
+        return Err(invalid("state directory unavailable"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Ok(PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| invalid("state directory unavailable"))?,
+        )
+        .join("Library/Application Support"));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Ok(PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| invalid("state directory unavailable"))?,
+        )
+        .join(".local/state"))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,15 +148,9 @@ pub struct RecoverySession {
     retained: Vec<Uuid>,
 }
 impl RecoverySession {
-    /// Creates a fresh session under the standard private XDG recovery tree.
+    /// Creates a fresh session under the standard private state recovery tree.
     pub fn create(document: DocumentId, options: SaveOptions) -> Result<Self, FormatError> {
-        let state = match std::env::var_os("XDG_STATE_HOME") {
-            Some(p) if Path::new(&p).is_absolute() => PathBuf::from(p),
-            _ => PathBuf::from(
-                std::env::var_os("HOME").ok_or_else(|| invalid("state directory unavailable"))?,
-            )
-            .join(".local/state"),
-        };
+        let state = default_state_dir()?;
         std::fs::create_dir_all(&state)?;
         let app = state.join("visualysium");
         private_dir(&app)?;
@@ -115,14 +167,16 @@ impl RecoverySession {
     /// This explicit path seam also supports a caller-selected private state root.
     pub fn open_private(directory: &Path, options: SaveOptions) -> Result<Self, FormatError> {
         private_dir(directory)?;
-        let lock = OpenOptions::new()
+        let lock_path = directory.join("session.lock");
+        reject_symlink(&lock_path)?;
+        let mut lock_opts = OpenOptions::new();
+        lock_opts
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(directory.join("session.lock"))?;
+            .truncate(false);
+        configure_private_nofollow(&mut lock_opts);
+        let lock = lock_opts.open(&lock_path)?;
         lock.try_lock()
             .map_err(|_| invalid("recovery session locked"))?;
         let now = Instant::now();
@@ -423,7 +477,7 @@ impl RecoverySession {
         let receipt = save_native(&capture, &path, &save_options, cancel).map_err(save_error)?;
         let final_path = self.directory.join(format!("{}.vlys", receipt.save_id));
         std::fs::rename(&path, &final_path)?;
-        File::open(&self.directory)?.sync_all()?;
+        sync_directory(&self.directory)?;
         fault.at("native-durable")?;
         let record = Record {
             version: 1,
@@ -440,12 +494,12 @@ impl RecoverySession {
             summary: "Committed project roots".into(),
         };
         let bytes = canonical_bytes_in(&record, &capture.blobs().resources())?;
-        let mut journal = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(self.directory.join("journal"))?;
+        let journal_path = self.directory.join("journal");
+        reject_symlink(&journal_path)?;
+        let mut journal_opts = OpenOptions::new();
+        journal_opts.append(true).create(true);
+        configure_private_nofollow(&mut journal_opts);
+        let mut journal = journal_opts.open(&journal_path)?;
         self.uncertain = true;
         journal.write_all(&(bytes.len() as u32).to_le_bytes())?;
         fault.at("journal-length")?;
@@ -455,7 +509,7 @@ impl RecoverySession {
         fault.at("journal-checksum")?;
         journal.sync_all()?;
         fault.at("journal-sync")?;
-        File::open(&self.directory)?.sync_all()?;
+        sync_directory(&self.directory)?;
         fault.at("journal-directory-sync")?;
         self.sequence = record.sequence;
         self.last = Some(record);
@@ -493,28 +547,28 @@ impl RecoverySession {
         let temp = self
             .directory
             .join(format!(".checkpoint-{}", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut temp_opts = OpenOptions::new();
+        temp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        temp_opts.mode(0o600);
+        let mut file = temp_opts.open(&temp)?;
         file.write_all(&bytes)?;
         fault.at("checkpoint-written")?;
         file.sync_all()?;
+        drop(file);
         fault.at("checkpoint-file-sync")?;
         std::fs::rename(&temp, self.directory.join("checkpoint.json"))?;
         fault.at("checkpoint-renamed")?;
-        File::open(&self.directory)?.sync_all()?;
+        sync_directory(&self.directory)?;
         fault.at("checkpoint-directory-sync")?;
         // Checkpoint references an already fsynced, self-contained native file.
         // Reclaim only after the checkpoint's rename and directory sync.
-        let journal = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(self.directory.join("journal"))?;
+        let journal_path = self.directory.join("journal");
+        reject_symlink(&journal_path)?;
+        let mut journal_opts = OpenOptions::new();
+        journal_opts.write(true).create(true).truncate(true);
+        configure_private_nofollow(&mut journal_opts);
+        let journal = journal_opts.open(&journal_path)?;
         journal.sync_all()?;
         fault.at("journal-reclaimed")?;
         let current = record.file;
@@ -528,7 +582,7 @@ impl RecoverySession {
             }
         }
         fault.at("blobs-reclaimed")?;
-        File::open(&self.directory)?.sync_all()?;
+        sync_directory(&self.directory)?;
         fault.at("reclaim-directory-sync")?;
         self.retained = vec![current];
         self.records_since_checkpoint = 0;
@@ -570,10 +624,12 @@ fn validate_record(record: &Record) -> Result<(), FormatError> {
     Ok(())
 }
 fn bounded_file(path: &Path, max: u64) -> Result<Vec<u8>, FormatError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
+    reject_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let file = opts.open(path)?;
     if file.metadata()?.len() > max {
         return Err(invalid("recovery metadata limit"));
     }
@@ -700,10 +756,7 @@ mod tests {
     #[test]
     fn process_exit_at_journal_checkpoint_and_reclamation_boundaries() {
         let root = std::env::temp_dir().join(format!("vlys-recovery-crash-{}", Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        private_dir(&root).unwrap();
         for point in [
             "native-durable",
             "journal-length",

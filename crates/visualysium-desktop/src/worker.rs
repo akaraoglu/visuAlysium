@@ -3112,11 +3112,17 @@ mod tests {
                         std::fs::write(path, current.as_ref()).unwrap();
                     }
                 }
-                println!("production_image rep={repetition} name={name} tab={tab} document={:?} open_us={} total_us={} rss={:?}",
-                    identity.document, opened.as_micros(), started.elapsed().as_micros(),
-                    std::fs::read_to_string("/proc/self/status").unwrap().lines()
+                let rss_status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                println!(
+                    "production_image rep={repetition} name={name} tab={tab} document={:?} open_us={} total_us={} rss={:?}",
+                    identity.document,
+                    opened.as_micros(),
+                    started.elapsed().as_micros(),
+                    rss_status
+                        .lines()
                         .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:"))
-                        .collect::<Vec<_>>());
+                        .collect::<Vec<_>>()
+                );
                 worker.cancel_tab(tab);
                 drop((session, current, before));
             }

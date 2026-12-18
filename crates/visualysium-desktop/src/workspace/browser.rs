@@ -4027,9 +4027,9 @@ impl Workspace {
             }
         });
         self.browser.tree_scroll.set_child(Some(&list));
-        self.browser
-            .roots
-            .append(&Directory::object(PathBuf::from("/")));
+        for root in filesystem_roots() {
+            self.browser.roots.append(&Directory::object(root));
+        }
     }
     fn expand_directory(&self, row: &gtk::TreeListRow) {
         if !row.is_expanded() {
@@ -7188,20 +7188,47 @@ fn next_recent_location(
     (current != Some(canonical.as_path()) && canonical.is_dir()).then_some(canonical)
 }
 
-fn recent_locations_file() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
+fn filesystem_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let roots: Vec<PathBuf> = (b'A'..=b'Z')
+            .map(|drive| PathBuf::from(format!("{}:\\", drive as char)))
+            .filter(|root| root.exists())
+            .collect();
+        if !roots.is_empty() {
+            return roots;
+        }
+        vec![PathBuf::from("C:\\")]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![PathBuf::from("/")]
+    }
+}
+
+fn app_state_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| glib::home_dir().join(".local/state"))
-        .join("visualysium/recent_locations.json")
+    {
+        return path.join("visualysium");
+    }
+    #[cfg(unix)]
+    {
+        glib::home_dir().join(".local/state/visualysium")
+    }
+    #[cfg(not(unix))]
+    {
+        glib::user_data_dir().join("visualysium")
+    }
+}
+
+fn recent_locations_file() -> PathBuf {
+    app_state_dir().join("recent_locations.json")
 }
 
 fn pinned_favorites_file() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| glib::home_dir().join(".local/state"))
-        .join("visualysium/favorites.json")
+    app_state_dir().join("favorites.json")
 }
 
 fn load_recent_locations(file: &std::path::Path) -> Vec<PathBuf> {

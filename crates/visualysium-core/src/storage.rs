@@ -108,11 +108,57 @@ struct WorkPage {
 pub(crate) struct ScratchPages {
     store: MemoryBlobStore,
     file: Option<File>,
+    #[cfg(not(unix))]
+    scratch_path: Option<PathBuf>,
     pages: BTreeMap<usize, WorkPage>,
     length: usize,
     maximum: usize,
     _metadata: limits::Reservation,
 }
+
+#[cfg(target_os = "linux")]
+fn open_scratch_file(dir: &Path) -> Result<(File, Option<PathBuf>), CoreError> {
+    // No directory entry exists, even if the process dies before Drop.
+    // The handle owns reclamation; the store still owns quota admission.
+    rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::TMPFILE
+            | rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::EXCL,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map(|fd| (File::from(fd), None))
+    .map_err(|e| io_error(e.into()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_scratch_file(dir: &Path) -> Result<(File, Option<PathBuf>), CoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(format!(".scratch-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(io_error)?;
+    let _ = std::fs::remove_file(&path);
+    Ok((file, None))
+}
+
+#[cfg(not(unix))]
+fn open_scratch_file(dir: &Path) -> Result<(File, Option<PathBuf>), CoreError> {
+    let path = dir.join(format!(".scratch-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(io_error)?;
+    Ok((file, Some(path)))
+}
+
 impl MemoryBlobStore {
     pub(crate) fn scratch_pages(&self, maximum: usize) -> Result<ScratchPages, CoreError> {
         let maximum = maximum
@@ -126,27 +172,22 @@ impl MemoryBlobStore {
             .map_err(|_| CoreError::StorageFailure(StorageError::Io))?;
         ensure_certain(&s)?;
         let metadata = s.resources.cpu.reserve(2048)?;
-        let file = s
+        let opened = s
             .directory
             .as_ref()
-            .map(|dir| {
-                // No directory entry exists, even if the process dies before Drop.
-                // The handle owns reclamation; the store still owns quota admission.
-                rustix::fs::open(
-                    dir,
-                    rustix::fs::OFlags::TMPFILE
-                        | rustix::fs::OFlags::RDWR
-                        | rustix::fs::OFlags::CLOEXEC
-                        | rustix::fs::OFlags::EXCL,
-                    rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                )
-                .map(File::from)
-                .map_err(|e| io_error(e.into()))
-            })
+            .map(|dir| open_scratch_file(dir))
             .transpose()?;
+        let (file, scratch_path) = match opened {
+            Some((file, path)) => (Some(file), path),
+            None => (None, None),
+        };
+        #[cfg(unix)]
+        let _ = scratch_path;
         Ok(ScratchPages {
             store: self.clone(),
             file,
+            #[cfg(not(unix))]
+            scratch_path,
             pages: BTreeMap::new(),
             length: 0,
             maximum,
@@ -255,6 +296,10 @@ impl Drop for ScratchPages {
         if let Some(file) = self.file.take() {
             drop(file);
             s.spill -= self.length;
+        }
+        #[cfg(not(unix))]
+        if let Some(path) = self.scratch_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -421,12 +466,8 @@ impl MemoryBlobStore {
         resident_limit: usize,
         spill_limit: usize,
     ) -> Result<Self, CoreError> {
-        use std::os::unix::fs::DirBuilderExt;
         let dir = parent.join(format!("visualysium-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(io_error)?;
+        create_private_dir(&dir).map_err(io_error)?;
         Self::create(resident_limit, spill_limit, Some(dir))
     }
     pub fn spill_in(
@@ -742,6 +783,17 @@ enum DiskIndex {
 fn hash_name(hash: ContentHash) -> String {
     hash.0.iter().map(|b| format!("{b:02x}")).collect()
 }
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+#[cfg(unix)]
 fn preflight(directory: &Path, bytes: usize) -> Result<(), CoreError> {
     let stats =
         rustix::fs::statvfs(directory).map_err(|_| CoreError::StorageFailure(StorageError::Io))?;
@@ -752,6 +804,11 @@ fn preflight(directory: &Path, bytes: usize) -> Result<(), CoreError> {
     if bytes as u64 > available {
         return Err(CoreError::StorageFailure(StorageError::DiskFull));
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preflight(_directory: &Path, _bytes: usize) -> Result<(), CoreError> {
     Ok(())
 }
 fn verify_file(path: &Path, expected: usize, checksum: [u8; 32]) -> Result<(), CoreError> {

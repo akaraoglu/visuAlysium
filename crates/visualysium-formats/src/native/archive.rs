@@ -932,6 +932,29 @@ fn unavailable_reason(error: &FormatError) -> Option<PreviewUnavailableReason> {
     }
 }
 
+fn preflight_archive_space(
+    file: &File,
+    estimate: u64,
+    options: &super::SaveOptions,
+) -> Result<(), FormatError> {
+    if estimate > options.disk_quota || estimate > options.limits.input {
+        return Err(invalid("native disk quota or free space"));
+    }
+    #[cfg(unix)]
+    {
+        let free = rustix::fs::fstatvfs(file).map_err(std::io::Error::from)?;
+        if estimate > free.f_bavail.saturating_mul(free.f_frsize) {
+            return Err(invalid("native disk quota or free space"));
+        }
+        #[cfg(target_os = "linux")]
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, estimate)
+            .map_err(std::io::Error::from)?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
 pub(super) fn write_archive(
     file: &mut File,
     capture: &ProjectSnapshot,
@@ -1019,19 +1042,11 @@ pub(super) fn write_archive(
     if total > options.limits.aggregate {
         return Err(invalid("native aggregate size"));
     }
-    let free = rustix::fs::fstatvfs(&*file).map_err(std::io::Error::from)?;
     let estimate = total
         .checked_add(blobs.len() as u64 * 512)
         .and_then(|n| n.checked_add(65536))
         .ok_or(CoreError::SizeOverflow)?;
-    if estimate > options.disk_quota
-        || estimate > free.f_bavail.saturating_mul(free.f_frsize)
-        || estimate > options.limits.input
-    {
-        return Err(invalid("native disk quota or free space"));
-    }
-    rustix::fs::fallocate(&*file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, estimate)
-        .map_err(std::io::Error::from)?;
+    preflight_archive_space(file, estimate, options)?;
     // Stored entries deliberately avoid ratio bombs on very compressible
     // originals/metadata. The reader accepts stored and deflated v1 containers.
     let opts = SimpleFileOptions::default()
