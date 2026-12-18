@@ -60,16 +60,162 @@ impl HistogramReadout {
 pub(super) struct ExifFacts {
     embedded: EmbeddedFacts,
     size: Option<String>,
+    size_bytes: Option<u64>,
     modified: Option<String>,
+    modified_iso: Option<String>,
+}
+
+impl ExifFacts {
+    pub(super) fn bits_per_pixel(&self) -> Option<u16> {
+        self.embedded.bits_per_pixel
+    }
+
+    pub(super) fn short_format(&self) -> Option<&str> {
+        self.embedded.short_format.as_deref()
+    }
+
+    pub(super) fn size_bytes(&self) -> Option<u64> {
+        self.size_bytes
+    }
+
+    pub(super) fn footer_date(&self) -> Option<&str> {
+        self.embedded
+            .captured
+            .as_deref()
+            .or(self.modified_iso.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct EmbeddedFacts {
     format: Option<String>,
+    short_format: Option<String>,
+    bits_per_pixel: Option<u16>,
+    captured: Option<String>,
     camera: Option<String>,
     lens: Option<String>,
     exposure: Option<String>,
     iso_focal: Option<String>,
+}
+
+pub(super) fn format_exif_datetime(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] == b':' && bytes[7] == b':' && bytes[10] == b' ' {
+        return Some(format!(
+            "{}-{}-{}",
+            &trimmed[..4],
+            &trimmed[5..7],
+            &trimmed[8..19]
+        ));
+    }
+    if bytes[4] == b'-' && bytes[7] == b'-' {
+        return Some(trimmed[..19].to_string());
+    }
+    None
+}
+
+pub(super) fn short_format_from_path(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let label = match ext.as_str() {
+        "jpg" | "jpeg" | "jpe" => "JPG",
+        "tif" | "tiff" => "TIFF",
+        "png" => "PNG",
+        "webp" => "WEBP",
+        "heic" | "heif" => "HEIF",
+        "avif" => "AVIF",
+        "bmp" => "BMP",
+        "gif" => "GIF",
+        "exr" => "EXR",
+        "vlys" => "VLYS",
+        other if !other.is_empty() && other.len() <= 6 => return Some(other.to_ascii_uppercase()),
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+pub(super) fn format_size_compact(size: u64) -> String {
+    for (unit, scale) in [("GB", 1_000_000_000u64), ("MB", 1_000_000), ("KB", 1_000)] {
+        if size >= scale {
+            let value = size as f64 / scale as f64;
+            return if value < 10. {
+                format!("{value:.2} {unit}")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+    }
+    format!("{size} B")
+}
+
+pub(super) struct ViewerFooterInput<'a> {
+    pub dimensions: [u32; 2],
+    pub bits_per_pixel: Option<u16>,
+    pub format: Option<&'a str>,
+    pub size_bytes: Option<u64>,
+    pub date: Option<&'a str>,
+    pub filename: Option<&'a str>,
+    pub folder_position: Option<(usize, usize)>,
+    pub zoom_percent: f64,
+    pub camera_preview: bool,
+    pub state: &'a str,
+    pub window_width: i32,
+}
+
+pub(super) fn format_viewer_footer(input: &ViewerFooterInput<'_>) -> String {
+    let [w, h] = input.dimensions;
+    let mp = (f64::from(w) * f64::from(h)) / 1_000_000.0;
+    let compact = input.window_width > 0 && input.window_width < 820;
+    let medium = input.window_width > 0 && input.window_width < 1080;
+
+    let mut parts: Vec<String> = Vec::with_capacity(8);
+    if compact {
+        parts.push(format!("{w} × {h}"));
+    } else if mp >= 0.01 {
+        parts.push(format!("{w} × {h} ({mp:.2} MP)"));
+    } else {
+        parts.push(format!("{w} × {h}"));
+    }
+    if let Some(bpp) = input.bits_per_pixel {
+        parts.push(format!("{bpp}-bit"));
+    }
+    if let Some(fmt) = input.format.filter(|s| !s.is_empty()) {
+        parts.push(fmt.to_string());
+    }
+    if !compact {
+        if let Some(bytes) = input.size_bytes {
+            parts.push(format_size_compact(bytes));
+        }
+    }
+    if !medium && !compact {
+        if let Some(date) = input.date.filter(|s| !s.is_empty()) {
+            parts.push(date.to_string());
+        }
+    }
+    match (
+        input.filename.filter(|s| !s.is_empty()),
+        input.folder_position,
+    ) {
+        (Some(name), Some((index, total))) if total > 0 => {
+            parts.push(format!("{name} [{index} / {total}]"));
+        }
+        (Some(name), _) => parts.push(name.to_string()),
+        (None, Some((index, total))) if total > 0 => {
+            parts.push(format!("[{index} / {total}]"));
+        }
+        _ => {}
+    }
+    parts.push(format!("{:.0}%", input.zoom_percent.round()));
+    if input.camera_preview {
+        parts.push("Camera JPEG preview".into());
+    }
+    if !input.state.is_empty() {
+        parts.push(input.state.to_string());
+    }
+    parts.join(" · ")
 }
 
 fn join(parts: impl IntoIterator<Item = Option<String>>) -> Option<String> {
@@ -214,6 +360,7 @@ fn shutter((numerator, denominator): (u32, u32)) -> String {
 struct TiffFacts {
     embedded: EmbeddedFacts,
     depth: Option<u16>,
+    bits_per_pixel: Option<u16>,
     color: Option<&'static str>,
 }
 
@@ -231,16 +378,31 @@ fn tiff_facts(reader: &mut (impl Read + Seek)) -> Option<TiffFacts> {
         (Some(make), Some(model)) if !model.starts_with(&make) => Some(format!("{make} {model}")),
         (make, model) => model.or(make),
     };
+    let main_datetime = main
+        .text(reader, 0x0132)
+        .as_deref()
+        .and_then(format_exif_datetime);
+    let bps = main.value(reader, 0x0102, 3);
+    let depth = bps.as_ref().and_then(|values| {
+        let depth = endian.short(values.get(..2)?.try_into().ok()?);
+        (depth > 0 && values.chunks_exact(2).all(|chunk| chunk == &values[..2])).then_some(depth)
+    });
+    let bits_per_pixel = bps.as_ref().and_then(|values| {
+        let total: u16 = values
+            .chunks_exact(2)
+            .map(|chunk| endian.short([chunk[0], chunk[1]]))
+            .try_fold(0u16, u16::checked_add)?;
+        (total > 0).then_some(total)
+    });
     let mut facts = TiffFacts {
         embedded: EmbeddedFacts {
             camera,
+            captured: main_datetime,
+            bits_per_pixel,
             ..Default::default()
         },
-        depth: main.value(reader, 0x0102, 3).and_then(|values| {
-            let depth = endian.short(values.get(..2)?.try_into().ok()?);
-            (depth > 0 && values.chunks_exact(2).all(|chunk| chunk == &values[..2]))
-                .then_some(depth)
-        }),
+        depth,
+        bits_per_pixel,
         color: match main.short(reader, 0x0106) {
             Some(0 | 1) => Some("Grayscale"),
             Some(2) => Some("RGB"),
@@ -257,6 +419,14 @@ fn tiff_facts(reader: &mut (impl Read + Seek)) -> Option<TiffFacts> {
     if let Some(exif) = exif {
         if exif.short(reader, 0xa001) == Some(1) {
             facts.color = Some("sRGB");
+        }
+        if let Some(original) = exif
+            .text(reader, 0x9003)
+            .or_else(|| exif.text(reader, 0x9004))
+            .as_deref()
+            .and_then(format_exif_datetime)
+        {
+            facts.embedded.captured = Some(original);
         }
         facts.embedded.lens = exif.text(reader, 0xa434);
         facts.embedded.exposure = join([
@@ -286,6 +456,7 @@ fn format_row(format: &str, depth: Option<u16>, color: Option<&str>) -> Option<S
 fn jpeg_facts(reader: impl Read) -> EmbeddedFacts {
     let mut tiff = None;
     let mut depth = None;
+    let mut bpp = None;
     let mut reader = reader.take(4 * 1024 * 1024);
     while let Some([0xff]) = header(&mut reader) {
         let marker = loop {
@@ -321,6 +492,7 @@ fn jpeg_facts(reader: impl Read) -> EmbeddedFacts {
                         && segment.limit() >= u64::from(components) * 3
                     {
                         depth = Some(u16::from(precision));
+                        bpp = u16::from(precision).checked_mul(u16::from(components));
                     }
                 }
             }
@@ -335,6 +507,8 @@ fn jpeg_facts(reader: impl Read) -> EmbeddedFacts {
     }
     let mut facts = tiff.unwrap_or_default();
     facts.embedded.format = format_row("JPEG", depth, facts.color);
+    facts.embedded.short_format = Some("JPG".into());
+    facts.embedded.bits_per_pixel = bpp.or(facts.bits_per_pixel);
     facts.embedded
 }
 
@@ -342,34 +516,41 @@ fn embedded_facts(mut reader: impl Read + Seek) -> EmbeddedFacts {
     let Some(magic) = header::<4>(&mut reader) else {
         return EmbeddedFacts::default();
     };
-    let format = match magic {
+    match magic {
         [0xff, 0xd8, 0xff, _] if read_at(&mut reader, 2).is_some() => return jpeg_facts(reader),
         [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] if read_at(&mut reader, 0).is_some() => {
             let mut facts = tiff_facts(&mut reader).unwrap_or_default();
             facts.embedded.format = format_row("TIFF", facts.depth, facts.color);
+            facts.embedded.short_format = Some("TIFF".into());
             return facts.embedded;
         }
         [137, b'P', b'N', b'G'] if header::<4>(&mut reader) == Some(*b"\r\n\x1a\n") => {
             let info = header::<25>(&mut reader).filter(|bytes| bytes[..8] == *b"\0\0\0\rIHDR");
-            let (depth, color) = info.map_or((None, None), |bytes| {
-                let color = match (bytes[17], bytes[16]) {
-                    (0, 1 | 2 | 4 | 8 | 16) => Some("Grayscale"),
-                    (2, 8 | 16) => Some("RGB"),
-                    (3, 1 | 2 | 4 | 8) => Some("Indexed"),
-                    (4, 8 | 16) => Some("Grayscale + alpha"),
-                    (6, 8 | 16) => Some("RGBA"),
-                    _ => None,
+            let (depth, color, bpp) = info.map_or((None, None, None), |bytes| {
+                let (color, channels): (Option<&'static str>, u16) = match (bytes[17], bytes[16]) {
+                    (0, 1 | 2 | 4 | 8 | 16) => (Some("Grayscale"), 1),
+                    (2, 8 | 16) => (Some("RGB"), 3),
+                    (3, 1 | 2 | 4 | 8) => (Some("Indexed"), 1),
+                    (4, 8 | 16) => (Some("Grayscale + alpha"), 2),
+                    (6, 8 | 16) => (Some("RGBA"), 4),
+                    _ => (None, 0),
                 };
-                (color.map(|_| u16::from(bytes[16])), color)
+                let d = color.map(|_| u16::from(bytes[16]));
+                let total = d
+                    .and_then(|bits| bits.checked_mul(channels))
+                    .filter(|&v| v > 0);
+                (d, color, total)
             });
-            format_row("PNG", depth, color)
+            return EmbeddedFacts {
+                format: format_row("PNG", depth, color),
+                short_format: Some("PNG".into()),
+                bits_per_pixel: bpp,
+                ..Default::default()
+            };
         }
-        _ => None,
-    };
-    EmbeddedFacts {
-        format,
-        ..Default::default()
+        _ => {}
     }
+    EmbeddedFacts::default()
 }
 
 impl ExifFacts {
@@ -391,18 +572,30 @@ impl ExifFacts {
         if !metadata.is_file() || FileStamp::from(metadata) != expected {
             return None;
         }
-        let embedded = embedded_facts(BufReader::new(&file));
+        let mut embedded = embedded_facts(BufReader::new(&file));
+        if embedded.short_format.is_none()
+            || (embedded.short_format.as_deref() == Some("TIFF")
+                && short_format_from_path(path).as_deref() != Some("TIFF"))
+        {
+            embedded.short_format = short_format_from_path(path).or(embedded.short_format);
+        }
         if FileStamp::from(file.metadata().ok()?) != expected
             || FileStamp::read(path) != Some(expected)
         {
             return None;
         }
+        let dt = glib::DateTime::from_unix_local(modified).ok();
         Some(Self {
             embedded,
             size: Some(file_size(size)),
-            modified: glib::DateTime::from_unix_local(modified)
-                .ok()
+            size_bytes: Some(size),
+            modified: dt
+                .as_ref()
                 .and_then(|date| date.format("%x %X").ok())
+                .map(|date| date.to_string()),
+            modified_iso: dt
+                .as_ref()
+                .and_then(|date| date.format("%Y-%m-%d %H:%M:%S").ok())
                 .map(|date| date.to_string()),
         })
     }
@@ -950,16 +1143,19 @@ mod tests {
         for little in [false, true] {
             let tiff = tagged_tiff(little, 250);
             let jpeg = jpeg_with_exif(&tagged_tiff(little, 2));
-            for (bytes, format, exposure) in [
-                (tiff, "TIFF · 16 bit · sRGB", "1/250 s · f/2.8"),
-                (jpeg, "JPEG · 8 bit · sRGB", "0.5 s · f/2.8"),
+            for (bytes, format, short_format, bpp, exposure) in [
+                (tiff, "TIFF · 16 bit · sRGB", "TIFF", 16, "1/250 s · f/2.8"),
+                (jpeg, "JPEG · 8 bit · sRGB", "JPG", 8, "0.5 s · f/2.8"),
             ] {
                 assert_eq!(
                     embedded_facts(Cursor::new(bytes)),
                     EmbeddedFacts {
                         format: Some(format.into()),
+                        short_format: Some(short_format.into()),
+                        bits_per_pixel: Some(bpp),
                         camera: Some("ABC One".into()),
                         lens: Some("Prime X".into()),
+                        captured: None,
                         exposure: Some(exposure.into()),
                         iso_focal: Some("ISO 400 · 50 mm".into()),
                     }
@@ -975,8 +1171,19 @@ mod tests {
             embedded_facts(Cursor::new(&jpeg)),
             EmbeddedFacts {
                 format: Some("JPEG · 8 bit".into()),
+                short_format: Some("JPG".into()),
+                bits_per_pixel: Some(8),
                 ..Default::default()
             }
+        );
+        // A 3-component RGB SOF0 reports 24 bits per pixel.
+        let rgb_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+            0xff, 0xd9,
+        ];
+        assert_eq!(
+            embedded_facts(Cursor::new(&rgb_jpeg)).bits_per_pixel,
+            Some(24)
         );
         let tiff = tagged_tiff(true, 0);
         assert_eq!(
@@ -987,6 +1194,7 @@ mod tests {
             embedded_facts(Cursor::new(&tiff[..11])),
             EmbeddedFacts {
                 format: Some("TIFF".into()),
+                short_format: Some("TIFF".into()),
                 ..Default::default()
             }
         );
@@ -995,6 +1203,8 @@ mod tests {
             embedded_facts(Cursor::new(png)),
             EmbeddedFacts {
                 format: Some("PNG · 16 bit · RGBA".into()),
+                short_format: Some("PNG".into()),
+                bits_per_pixel: Some(64),
                 ..Default::default()
             }
         );
@@ -1006,6 +1216,56 @@ mod tests {
             [512, 48_000, 1_400_000].map(file_size),
             ["512 B", "48 KB", "1.4 MB"]
         );
+    }
+
+    #[test]
+    fn viewer_footer_formats_rich_facts_and_degrades_gracefully_when_narrow() {
+        assert_eq!(
+            format_exif_datetime("2010:05:23 13:57:44\0"),
+            Some("2010-05-23 13:57:44".into())
+        );
+        assert_eq!(
+            short_format_from_path(Path::new("/tmp/photo.jpeg")).as_deref(),
+            Some("JPG")
+        );
+        assert_eq!(format_size_compact(5_872_025), "5.87 MB");
+        let wide = format_viewer_footer(&ViewerFooterInput {
+            dimensions: [3420, 2640],
+            bits_per_pixel: Some(24),
+            format: Some("JPG"),
+            size_bytes: Some(5_872_025),
+            date: Some("2010-05-23 13:57:44"),
+            filename: Some("Sanchi Gateway.jpg"),
+            folder_position: Some((95, 128)),
+            zoom_percent: 21.0,
+            camera_preview: false,
+            state: "Saved",
+            window_width: 1280,
+        });
+        assert!(wide.contains("3420 × 2640 (9.03 MP)"));
+        assert!(wide.contains("24-bit · JPG"));
+        assert!(wide.contains("5.87 MB"));
+        assert!(wide.contains("2010-05-23 13:57:44"));
+        assert!(wide.contains("Sanchi Gateway.jpg [95 / 128]"));
+        assert!(wide.contains("21%"));
+
+        let narrow = format_viewer_footer(&ViewerFooterInput {
+            dimensions: [3420, 2640],
+            bits_per_pixel: Some(24),
+            format: Some("JPG"),
+            size_bytes: Some(5_872_025),
+            date: Some("2010-05-23 13:57:44"),
+            filename: Some("Sanchi Gateway.jpg"),
+            folder_position: Some((95, 128)),
+            zoom_percent: 21.0,
+            camera_preview: false,
+            state: "Saved",
+            window_width: 800,
+        });
+        assert!(narrow.contains("3420 × 2640"));
+        assert!(narrow.contains("24-bit · JPG"));
+        assert!(!narrow.contains("2010-05-23"));
+        assert!(narrow.contains("[95 / 128]"));
     }
 
     #[test]

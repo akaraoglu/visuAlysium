@@ -22,17 +22,18 @@ impl Workspace {
     pub(super) fn populate_image_action_bar(self: &Rc<Self>) {
         let row = &self.image_actions;
         for (id, label, icon) in [
-            ("undo", "Undo", "edit-undo-symbolic"),
             ("redo", "Redo", "edit-redo-symbolic"),
+            ("undo", "Undo", "edit-undo-symbolic"),
         ] {
             let button = self.button(id, Some(icon));
             button.set_widget_name(&format!("image-{id}"));
             button.update_property(&[gtk::accessible::Property::Label(label)]);
-            row.append(&button);
+            self.edit_actions.prepend(&button);
         }
-        row.append(&self.edit_actions);
-        row.append(&comparison::action_spacer());
-        let toggle = |button: &gtk::CheckButton, name, action| {
+        row.append(&self.comparison_filenames_revealer);
+        let toggle = |button: &gtk::ToggleButton, name, action| {
+            button.add_css_class("flat");
+            button.add_css_class("bar-toggle");
             button.set_widget_name(name);
             button.set_action_name(Some(&format!("win.{action}")));
             row.append(button);
@@ -41,43 +42,22 @@ impl Workspace {
         self.image_exif
             .set_tooltip_text(Some("Show EXIF and image facts"));
         toggle(&self.image_exif, "image-properties-toggle", "properties");
-        self.filmstrip_toggle
-            .set_widget_name("image-filmstrip-toggle");
-        self.filmstrip_toggle.set_action_name(Some("win.filmstrip"));
-        self.filmstrip_toggle
-            .update_property(&[gtk::accessible::Property::Label("Filmstrip")]);
-        let strip_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let strip_icon = gtk::Image::from_icon_name("view-grid-symbolic");
-        strip_icon.set_pixel_size(16);
-        strip_face.append(&strip_icon);
-        strip_face.append(&self.filmstrip_label);
-        self.filmstrip_toggle.set_child(Some(&strip_face));
-        self.compact_filmstrip_toggle(self.client_width() < 1100);
-        row.append(&self.filmstrip_toggle);
-        row.append(&self.image_guides);
-        toggle(&self.image_inspector, "image-inspector-toggle", "inspector");
+        self.image_smoothing
+            .set_tooltip_text(Some("Smooth preview interpolation"));
+        toggle(&self.image_smoothing, "image-smoothing", "smoothing");
+        self.compact_action_bar(self.client_width());
     }
 
-    pub(super) fn compact_filmstrip_toggle(&self, compact: bool) {
-        self.filmstrip_label.set_visible(!compact);
+    pub(super) fn compact_action_bar(&self, width: i32) {
+        let compact = (1..976).contains(&width);
+        self.comparison.back_label.set_visible(!compact);
         if compact {
-            self.filmstrip_toggle.add_css_class("compact-toggle");
+            self.comparison.back.add_css_class("compact-toggle");
+            self.comparison.names.add_css_class("compact-toggle");
         } else {
-            self.filmstrip_toggle.remove_css_class("compact-toggle");
+            self.comparison.back.remove_css_class("compact-toggle");
+            self.comparison.names.remove_css_class("compact-toggle");
         }
-    }
-
-    pub(super) fn ensure_guides_popover(self: &Rc<Self>) {
-        if self.image_guides.popover().is_some() {
-            return;
-        }
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        panel.set_widget_name("panel-guides");
-        self.navigation_instruments(&panel);
-        let popover = gtk::Popover::new();
-        popover.set_child(Some(&panel));
-        self.image_guides.set_popover(Some(&popover));
-        self.refresh_guide_list();
     }
     pub(super) fn build_floating_controls(self: &Rc<Self>) {
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -91,10 +71,7 @@ impl Workspace {
             controls.append(&button);
         }
         self.zoom.set_widget_name("zoom-percent");
-        controls.append(&self.zoom);
-        controls.append(&gtk::Label::new(Some("%")));
-        // The native SpinButton already supplies the single −/+ pair, as
-        // well as percentage entry, arrow keys and range accessibility.
+        controls.append(self.zoom.root());
         let separator = gtk::Separator::new(gtk::Orientation::Vertical);
         controls.append(&separator);
         let fit = self.button("fit", None);
@@ -183,13 +160,19 @@ impl Workspace {
     }
 
     pub(super) fn reveal_hud(&self) {
+        let has_photo = self.tabs.borrow().active().is_some();
+        let editor = self.is_single_view();
+        self.hud.set_visible(editor && has_photo);
+        if !has_photo {
+            return;
+        }
         self.hud_activity.set(Instant::now());
         self.hud.set_reveal_child(true);
     }
 
     pub(super) fn sync_fullscreen_chrome(&self) {
         let fullscreen = self.window.is_fullscreen();
-        let editor = self.pages.visible_child_name().as_deref() == Some("editor");
+        let editor = self.is_single_view();
         if fullscreen && editor {
             self.fullscreen_focus.replace(
                 gtk::prelude::GtkWindowExt::focus(&self.window).map(|focus| focus.downgrade()),
@@ -274,6 +257,12 @@ impl Workspace {
         {
             self.hud_activity.set(Instant::now());
         }
+        let has_photo = self.tabs.borrow().active().is_some();
+        let editor = self.is_single_view();
+        self.hud.set_visible(editor && has_photo);
+        if !has_photo {
+            return;
+        }
         let visible = !automatic
             || keep_hud(
                 self.hud_hover.get(),
@@ -310,12 +299,10 @@ impl Workspace {
             if ["crop", "rotate", "resize", "transform"].contains(&self.active_tool.get()) {
                 self.reset_geometry(self.active_tool.get());
             }
-            self.image_guides.set_popover(None::<&gtk::Popover>);
             self.active_tool.set("navigate");
             self.start_local_tool("navigate");
         } else {
             self.build_tools();
-            self.ensure_guides_popover();
             self.active_tool.set("photography");
             self.start_local_tool("photography");
             self.tool_pages.set_visible_child_name("photography");
@@ -358,7 +345,7 @@ impl Workspace {
         // A closed drawer on entry retains the default visible dock on widening.
         self.dock_visible.set(!viewer);
         for (id, button) in self.buttons.borrow().iter() {
-            if id == "viewer" || id == "inspector" {
+            if id == "viewer" {
                 button.set_visible(!viewer);
             }
             if id == "editor" {
@@ -393,6 +380,13 @@ impl Workspace {
                 let visible = &self.instruments[if id == "histogram" { 1 } else { 2 }].visible;
                 visible.set(!visible.get());
             }
+            "smoothing" => {
+                let next = !self.preview_smoothing.get();
+                self.preview_smoothing.set(next);
+                self.canvas.set_preview_smoothing(next);
+                self.update_instrument_actions();
+                return;
+            }
             "curve-visibility" => {
                 if self.photo_curves_open() {
                     self.set_photo_curves_open(false);
@@ -414,6 +408,7 @@ impl Workspace {
                 "viewer" => self.viewer.get(),
                 "histogram" => self.image_info_checks().0,
                 "properties" => self.image_info_checks().1,
+                "smoothing" => self.preview_smoothing.get(),
                 "curve-visibility" => !self.viewer.get() && self.photo_curves_open(),
                 _ => continue,
             };

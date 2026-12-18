@@ -44,6 +44,13 @@ fn status(window: &adw::ApplicationWindow) -> String {
         .text()
         .to_string()
 }
+fn status_unedited(window: &adw::ApplicationWindow) -> bool {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "document-status")
+        .and_then(|w| w.downcast::<gtk::Label>().ok())
+        .is_some_and(|l| l.text().contains('×') && l.tooltip_text().as_deref() == Some("Unedited"))
+}
 
 fn check_history_shortcut(window: &adw::ApplicationWindow, undo: &gtk::Button) {
     let toplevel = |title| {
@@ -136,11 +143,11 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let film = window.lookup_action("filmstrip").unwrap();
     assert_eq!(film.state().and_then(|state| state.get()), Some(true));
     assert!(!film.is_enabled(), "Welcome has no eligible image set");
-    let comparison_topbar = descendants(window.upcast_ref())
+    let image_bar = descendants(window.upcast_ref())
         .into_iter()
-        .find(|widget| widget.widget_name() == "comparison-topbar")
+        .find(|widget| widget.widget_name() == "image-action-bar")
         .unwrap();
-    assert!(!comparison_topbar.is_mapped());
+    assert!(!image_bar.is_mapped());
     assert!(!window
         .lookup_action("compare-align-centers")
         .unwrap()
@@ -162,7 +169,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         Some(&file.uri().to_variant()),
     )
     .unwrap();
-    until(|| canvas.texture().is_some() && status(&window).ends_with("Unedited"));
+    until(|| canvas.texture().is_some() && status_unedited(&window));
     let opening = canvas.texture().unwrap();
     let notice = descendants(window.upcast_ref())
         .into_iter()
@@ -194,7 +201,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     until(|| {
         !notice.is_mapped()
             && canvas.texture().is_some_and(|texture| texture != opening)
-            && status(&window).ends_with("Unedited")
+            && status_unedited(&window)
     });
     let label = notice.first_child().and_downcast::<gtk::Label>().unwrap();
     assert!(label.text().is_empty() && label.tooltip_text().is_none());
@@ -204,27 +211,48 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     until(|| !notice.is_mapped() && !canvas.is_mapped());
     assert!(footbar.is_mapped());
     open(&original_path);
-    until(|| canvas.is_mapped() && status(&window).ends_with("Unedited"));
+    until(|| canvas.is_mapped() && status_unedited(&window));
     let opening = canvas.texture().unwrap();
     activate(&window, "actual");
     activate(&window, "pan-right");
     until(|| {
         let view = canvas.inspection_view();
-        !view.fit
-            && view.zoom == 1.
-            && canvas.texture().is_some()
-            && status(&window).ends_with("Unedited")
+        !view.fit && view.zoom == 1. && canvas.texture().is_some() && status_unedited(&window)
     });
     assert!(!window.lookup_action("wipe").unwrap().is_enabled());
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    let viewer_guides = descendants(window.upcast_ref())
+    assert!(
+        window.lookup_action("guides").is_none() && window.lookup_action("inspector").is_none(),
+        "Guides and Inspector actions must be completely removed"
+    );
+    assert!(
+        descendants(window.upcast_ref()).iter().all(|w| ![
+            "image-guides",
+            "image-inspector-toggle",
+            "rail-inspector"
+        ]
+        .contains(&w.widget_name().as_str())),
+        "Guides and Inspector controls must be completely removed"
+    );
+    let viewer_undo = descendants(window.upcast_ref())
         .into_iter()
-        .find(|w| w.widget_name() == "image-guides")
+        .find(|w| w.widget_name() == "image-undo")
+        .unwrap();
+    let viewer_redo = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "image-redo")
         .unwrap();
     assert!(
-        !viewer_guides.is_mapped(),
-        "Guides control must stay hidden in Image Viewer"
+        !viewer_undo.is_mapped() && !viewer_redo.is_mapped(),
+        "Undo and Redo buttons must be hidden in Image Viewer"
     );
+    let viewer_smoothing = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.widget_name() == "image-smoothing")
+        .unwrap()
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert!(viewer_smoothing.is_mapped() && viewer_smoothing.is_active());
     let coordinates = descendants(window.upcast_ref())
         .into_iter()
         .find(|w| w.widget_name() == "pointer-coordinates")
@@ -298,10 +326,10 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let exposure = descendants(window.upcast_ref())
         .into_iter()
         .filter(|w| w.widget_name() == "photo-value-0-0" && w.is_mapped())
-        .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
+        .filter_map(|w| w.downcast::<gtk::Entry>().ok())
         .next()
         .unwrap();
-    exposure.set_value(1.25);
+    visualysium_desktop::workspace::set_stepper_value(&exposure, 1.25);
     assert!(status(&window).ends_with("Unedited"));
     exposure.emit_by_name::<()>("activate", &[]);
     until(|| {
@@ -326,36 +354,56 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let image_bar = named("image-action-bar");
     let undo = named("image-undo").downcast::<gtk::Button>().unwrap();
     let redo = named("image-redo").downcast::<gtk::Button>().unwrap();
-    let inspector = named("image-inspector-toggle")
-        .downcast::<gtk::CheckButton>()
+    let smoothing = named("image-smoothing")
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
-    assert!(image_bar.is_mapped() && inspector.is_mapped());
-    assert!(descendants(&image_bar)
-        .iter()
-        .all(|widget| widget.widget_name() != "image-curves"));
+    let inspector_pane = named("inspector-pane");
+    assert!(image_bar.is_mapped() && undo.is_mapped() && redo.is_mapped());
+    assert!(smoothing.is_mapped() && smoothing.is_active());
+    assert!(
+        inspector_pane.is_mapped(),
+        "Edit inspector pane is always visible"
+    );
+    assert!(descendants(&image_bar).iter().all(|widget| ![
+        "image-curves",
+        "image-guides",
+        "image-inspector-toggle"
+    ]
+    .contains(&widget.widget_name().as_str())));
     let heading = named("photo-target")
         .first_child()
         .and_downcast::<gtk::Label>()
         .unwrap();
     assert_eq!(heading.text(), "Photo Edit");
-    assert!(named("image-guides").is::<gtk::MenuButton>());
-    for removed in ["hud-pin", "reset-layout"] {
+    for removed in ["hud-pin", "reset-layout", "guides", "inspector"] {
         assert!(window.lookup_action(removed).is_none());
     }
     assert!(descendants(&image_bar).iter().all(|widget| {
         !["image-pin-zoom", "image-reset-layout"].contains(&widget.widget_name().as_str())
     }));
-    let inspector_action = window.lookup_action("inspector").unwrap();
-    assert!(inspector.grab_focus());
+    let smoothing_action = window.lookup_action("smoothing").unwrap();
+    assert!(smoothing.grab_focus());
     for _ in 0..2 {
-        let expected = !inspector.is_active();
-        inspector.activate();
-        assert_eq!(inspector.is_active(), expected);
+        let expected = !smoothing.is_active();
+        smoothing.emit_clicked();
+        assert_eq!(smoothing.is_active(), expected);
         assert_eq!(
-            inspector_action.state().and_then(|state| state.get()),
+            smoothing_action.state().and_then(|state| state.get()),
             Some(expected)
         );
     }
+    // Verify Edit-mode zooming (zoom-in, zoom-out, Fit, 100%, HUD stepper) renders cleanly.
+    let zoom_before = canvas.inspection_view().zoom;
+    activate(&window, "zoom-in");
+    until(|| canvas.inspection_view().zoom > zoom_before && canvas.texture().is_some());
+    let zoomed_in = canvas.inspection_view().zoom;
+    assert!(zoomed_in > zoom_before);
+    activate(&window, "zoom-out");
+    until(|| canvas.inspection_view().zoom < zoomed_in && canvas.texture().is_some());
+    activate(&window, "fit");
+    until(|| canvas.inspection_view().fit && canvas.texture().is_some());
+    activate(&window, "actual");
+    until(|| !canvas.inspection_view().fit && (canvas.inspection_view().zoom - 1.).abs() < 1e-6);
     assert!(undo.is_sensitive() && !redo.is_sensitive());
     check_history_shortcut(&window, &undo);
     let controllers = canvas.observe_controllers();
@@ -382,7 +430,8 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     toggle.emit_clicked();
     until(|| toggle.action_name().as_deref() == Some("win.edit-image"));
     assert!(image_bar.is_mapped());
-    assert!(!inspector.is_mapped());
+    assert!(!inspector_pane.is_mapped());
+    assert!(!undo.is_mapped() && !redo.is_mapped());
     assert!(!undo.is_sensitive() && !redo.is_sensitive());
     assert!(!grip.is_mapped() && !before.is_mapped() && !after.is_mapped());
     for action in ["before", "wipe", "hold-before"] {
@@ -484,9 +533,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     )
     .unwrap();
     until(|| {
-        raw_canvas.is_mapped()
-            && raw_canvas.texture().is_some()
-            && status(&raw_window).ends_with("Unedited")
+        raw_canvas.is_mapped() && raw_canvas.texture().is_some() && status_unedited(&raw_window)
     });
     assert!(!raw_window
         .lookup_action("add-adjustment")

@@ -100,10 +100,10 @@ fn dock_fills_width(
         && rail.is_mapped()
         && (inspector.width() - expected_inspector).abs() <= 2
         && canvas.width() > client.width() / 2
-        && (tools.width() - 56.).abs() <= 2.
+        && (tools.width() - 44.).abs() <= 2.
         && tools.x().abs() <= 2.
         && (photo.x() - tools.x() - tools.width()).abs() <= 2.
-        && (panel.x() - photo.x() - photo.width() - 6.).abs() <= 2.
+        && (panel.x() - photo.x() - photo.width() - 5.).abs() <= 2.
         && (panel.x() + panel.width() - client.width() as f32).abs() <= 2.
 }
 
@@ -144,169 +144,38 @@ fn named(root: &gtk::Widget, name: &str) -> gtk::Widget {
 fn check_secondary_strip(
     window: &adw::ApplicationWindow,
     bar: &gtk::Widget,
-    first: &gtk::Widget,
-    previous: &gtk::Widget,
-    last: &gtk::Widget,
-) -> bool {
-    let scroll = first
-        .ancestor(gtk::ScrolledWindow::static_type())
-        .and_downcast::<gtk::ScrolledWindow>()
-        .unwrap();
-    let viewport = scroll.child().unwrap();
-    let settings = scroll.parent().unwrap();
-    let adjustment = scroll.hadjustment();
-    let arrow = |direction| {
-        named(bar, &format!("{}-scroll-{direction}", bar.widget_name()))
-            .downcast::<gtk::Button>()
-            .unwrap()
-    };
-    let (back, forward) = (arrow("back"), arrow("forward"));
-    let pinned =
-        (bar.widget_name() == "comparison-topbar").then(|| named(bar, "comparison-return"));
+    controls: &[&gtk::Widget],
+) {
     let client = window.content().unwrap();
     let observed = || {
         format!(
-            "client={} bar={} pinned={:?} settings_content={} settings_bounds={:?} viewport={} value={} upper={} page={} chevrons={:?} focus={:?}",
+            "client={} bar={} controls={:?}",
             client.width(),
             bar.width(),
-            pinned.as_ref().and_then(|button| bounds(button, bar)).map(|rect| rect.width()),
-            settings.width(),
-            bounds(&settings, bar).map(|rect| rect.width()),
-            viewport.width(),
-            adjustment.value(),
-            adjustment.upper(),
-            adjustment.page_size(),
-            (back.is_mapped(), forward.is_mapped()),
-            gtk::prelude::GtkWindowExt::focus(window).map(|widget| widget.widget_name())
+            controls
+                .iter()
+                .map(|w| (w.widget_name().to_string(), w.is_mapped(), bounds(*w, bar)))
+                .collect::<Vec<_>>()
         )
     };
-    let traverse = |direction, target: &gtk::Widget| {
-        for _ in 0..16 {
-            assert!(bar.child_focus(direction), "{direction:?}: {}", observed());
-            let focused = gtk::prelude::GtkWindowExt::focus(window).expect("strip focus target");
-            until(
-                "Tab fully reveals the focused strip control",
-                || focused.has_focus() && fits_horizontally(&focused, &viewport),
-                observed,
-            );
-            if &focused == target {
-                return;
-            }
-        }
-        panic!(
-            "{direction:?} did not reach {}: {}",
-            target.widget_name(),
+    for width in [900, 1024, 1280, 900] {
+        size_client(window, &client, width, 800, observed);
+        let bar_height = bar.compute_bounds(&client).unwrap().height();
+        assert!(
+            (32. ..=44.).contains(&bar_height),
+            "compact secondary bar height, got {bar_height}px ({})",
             observed()
         );
-    };
-    use gtk::DirectionType::{TabBackward, TabForward};
-    let (forward_sign, to_last, to_previous) = if bar.direction() == gtk::TextDirection::Rtl {
-        (-1., TabBackward, TabForward)
-    } else {
-        (1., TabForward, TabBackward)
-    };
-    let mut exercised_overflow = false;
-    for width in [900, 1024, 1280, 900] {
-        let had_focus = last.has_focus();
-        size_client(window, &client, width, 800, observed);
-        until(
-            "chevrons and viewport finish reallocating after resize",
-            || {
-                let visible = back.is_visible();
-                if forward.is_visible() != visible
-                    || back.is_mapped() != visible
-                    || forward.is_mapped() != visible
-                {
-                    return false;
-                }
-                let mut allocated_width = viewport.width() as f32;
-                if visible {
-                    let (Some(back), Some(forward)) =
-                        (bounds(&back, &settings), bounds(&forward, &settings))
-                    else {
-                        return false;
-                    };
-                    allocated_width += back.width() + forward.width();
-                }
-                let settings_content_width = settings.width() as f32;
-                (allocated_width - settings_content_width).abs() <= 1.
-                    && (adjustment.page_size() - f64::from(viewport.width())).abs() <= 1.
-            },
-            observed,
-        );
-        assert!((38. ..=42.).contains(&bar.compute_bounds(&client).unwrap().height()));
-        if had_focus {
-            until(
-                "end focus preserved and fully exposed after resize",
-                || last.has_focus() && fits_horizontally(last, &viewport),
-                observed,
-            );
-        }
-        adjustment.set_value(if forward_sign > 0. {
-            adjustment.lower()
-        } else {
-            adjustment.upper() - adjustment.page_size()
-        });
-        until(
-            "leading endpoint fully exposed",
-            || fits_horizontally(first, &viewport),
-            observed,
-        );
-        let pinned_bounds = pinned.as_ref().map(|button| {
-            assert_eq!(button.parent().as_ref(), Some(bar));
-            assert!(fits_horizontally(button, bar));
-            let button = bounds(button, bar).unwrap();
-            let settings = bounds(&viewport, bar).unwrap();
-            if forward_sign > 0. {
-                assert!(button.x() + button.width() <= settings.x());
-            } else {
-                assert!(settings.x() + settings.width() <= button.x());
-            }
-            button
-        });
-        if !fits_horizontally(last, &viewport) {
-            exercised_overflow = true;
+        for control in controls {
             assert!(
-                forward.is_mapped() && forward.is_sensitive(),
-                "{}",
+                control.is_mapped() && fits_horizontally(*control, bar),
+                "{} must fit horizontally in {} ({})",
+                control.widget_name(),
+                bar.widget_name(),
                 observed()
             );
-            for (arrow, endpoint, sign) in [
-                (&forward, last, forward_sign),
-                (&back, first, -forward_sign),
-            ] {
-                let mut steps = 0;
-                while arrow.is_sensitive() {
-                    let before = adjustment.value();
-                    arrow.emit_clicked();
-                    until(
-                        "chevron advances",
-                        || (adjustment.value() - before) * sign > 0.5,
-                        observed,
-                    );
-                    steps += 1;
-                    assert!(steps < 32, "chevron stalled: {}", observed());
-                }
-                assert!(fits_horizontally(endpoint, &viewport), "{}", observed());
-            }
-        } else {
-            assert!(!back.is_mapped() && !forward.is_mapped(), "{}", observed());
-            let end = bounds(last, &viewport).unwrap();
-            if forward_sign > 0. {
-                assert!((end.x() + end.width() - viewport.width() as f32).abs() <= 1.);
-            } else {
-                assert!(end.x().abs() <= 1.);
-            }
         }
-        assert!(previous.grab_focus(), "{}", observed());
-        traverse(to_last, last);
-        if let (Some(pinned), Some(before)) = (&pinned, pinned_bounds) {
-            assert_eq!(bounds(pinned, bar), Some(before));
-        }
-        traverse(to_previous, previous);
-        traverse(to_last, last);
     }
-    exercised_overflow
 }
 
 fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
@@ -320,7 +189,7 @@ fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
                     && (w.is::<gtk::Button>()
                         || w.is::<gtk::CheckButton>()
                         || w.is::<gtk::DropDown>()
-                        || w.is::<gtk::SpinButton>())
+                        || visualysium_desktop::workspace::is_stepper(*w))
             })
             .all(|w| fits_horizontally(w, scroll.upcast_ref()))
 }
@@ -328,10 +197,6 @@ fn inspector_content_fits(scroll: &gtk::ScrolledWindow) -> bool {
 fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk::Revealer) {
     let window = visualysium_desktop::create_window(app);
     let widgets = descendants(window.upcast_ref());
-    let comparison_topbar = widgets
-        .iter()
-        .find(|widget| widget.widget_name() == "comparison-topbar")
-        .unwrap();
     let comparison_zoom = widgets
         .iter()
         .find(|widget| widget.widget_name() == "comparison-zoom-bar")
@@ -348,8 +213,8 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
         "image-redo",
         "image-histogram",
         "image-properties-toggle",
-        "image-guides",
-        "image-inspector-toggle",
+        "image-smoothing",
+        "comparison-overlay-opacity-menu",
     ] {
         assert_eq!(
             image_controls
@@ -357,17 +222,24 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
                 .filter(|widget| widget.widget_name() == name)
                 .count(),
             1,
-            "{name} must appear exactly once in the image action bar",
+            "{name} must appear exactly once in the unified image action bar",
         );
     }
-    assert!(comparison_topbar.has_css_class("secondary-action-bar"));
-    assert!(!comparison_topbar.is_visible());
     assert_eq!(comparison_zoom.halign(), gtk::Align::Center);
     assert!(comparison_zoom.has_css_class("comparison-hud"));
-    assert!(descendants(comparison_topbar)
-        .into_iter()
-        .all(|widget| !widget.is::<gtk::MenuButton>()));
+    assert_eq!(
+        image_controls
+            .iter()
+            .filter(
+                |widget| widget.is::<gtk::MenuButton>() && widget.widget_name() != "GtkMenuButton"
+            )
+            .map(|widget| widget.widget_name().to_string())
+            .collect::<Vec<_>>(),
+        vec!["comparison-mode-menu", "comparison-overlay-opacity-menu"]
+    );
     for retired in [
+        "comparison-topbar",
+        "image-filmstrip-toggle",
         "comparison-add",
         "comparison-reset",
         "comparison-reset-fit",
@@ -376,12 +248,18 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
         "comparison-zoom-range",
         "instruments-menu",
         "image-curves",
+        "image-guides",
+        "image-inspector-toggle",
+        "rail-inspector",
         "curve-instrument",
         "instrument-dock",
         "viewer-zoom-menu",
         "viewer-zoom-range",
     ] {
-        assert!(widgets.iter().all(|widget| widget.widget_name() != retired));
+        assert!(
+            widgets.iter().all(|widget| widget.widget_name() != retired),
+            "retired widget {retired} must not exist"
+        );
     }
     let canvas = widgets
         .iter()
@@ -412,10 +290,7 @@ fn viewer_window(app: &adw::Application) -> (adw::ApplicationWindow, Canvas, gtk
     assert!(image_bar.is_mapped());
     assert!(descendants(image_bar)
         .iter()
-        .filter(|widget| matches!(
-            widget.widget_name().as_str(),
-            "image-guides" | "image-inspector-toggle"
-        ))
+        .filter(|widget| matches!(widget.widget_name().as_str(), "image-undo" | "image-redo"))
         .all(|widget| !widget.is_mapped()));
     (window, canvas, hud)
 }
@@ -431,62 +306,46 @@ fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
     let first = named(root, "image-undo");
     let histogram = named(root, "image-histogram");
     let exif = named(root, "image-properties-toggle");
+    let smoothing = named(root, "image-smoothing");
     let before_after = named(root, "comparison-toggle");
     let client = window.content().unwrap();
     size_client(&window, &client, 900, 800, || {
         format!("Viewer client={}x{}", client.width(), client.height())
     });
+    assert!(!first.is_mapped(), "Undo must stay hidden in Image Viewer");
     assert!(!before_after.is_mapped());
-    assert!(histogram.is::<gtk::CheckButton>());
-    let undo = bounds(&first, &bar).unwrap();
-    let settings = bounds(&histogram, &bar).unwrap();
-    let filmstrip = named(root, "image-filmstrip-toggle");
-    until(
-        "compact Filmstrip settles at 32 px",
-        || {
-            filmstrip.has_css_class("compact-toggle")
-                && bounds(&filmstrip, &bar).is_some_and(|bounds| (bounds.width() - 32.).abs() <= 1.)
-        },
-        || {
-            format!(
-                "Filmstrip width={}, classes={:?}",
-                filmstrip.width(),
-                filmstrip.css_classes()
-            )
-        },
-    );
-    let trailing = bounds(&filmstrip, &bar).unwrap();
-    let exif_bounds = bounds(&exif, &bar).unwrap();
-    assert!((trailing.width() - 32.).abs() <= 1.);
+    assert!(histogram.is::<gtk::ToggleButton>());
+    let hist_viewer = bounds(&histogram, &bar).unwrap();
+    let exif_viewer = bounds(&exif, &bar).unwrap();
+    let smooth_viewer = bounds(&smoothing, &bar).unwrap();
     if bar.direction() == gtk::TextDirection::Rtl {
-        assert!(bar.width() as f32 - undo.x() - undo.width() <= 9.);
-        assert!(undo.x() - settings.x() - settings.width() > 32.);
-        assert!(trailing.x().abs() <= 9.);
-        assert!(trailing.x() + trailing.width() <= exif_bounds.x() + 1.);
+        assert!(smooth_viewer.x().abs() <= 14.);
+        assert!(smooth_viewer.x() + smooth_viewer.width() <= exif_viewer.x() + 1.);
+        assert!(exif_viewer.x() + exif_viewer.width() <= hist_viewer.x() + 1.);
     } else {
-        assert!(undo.x().abs() <= 9.);
-        assert!(settings.x() - undo.x() - undo.width() > 32.);
-        assert!(bar.width() as f32 - trailing.x() - trailing.width() <= 9.);
-        assert!(exif_bounds.x() + exif_bounds.width() <= trailing.x() + 1.);
+        assert!(bar.width() as f32 - smooth_viewer.x() - smooth_viewer.width() <= 14.);
+        assert!(hist_viewer.x() + hist_viewer.width() <= exif_viewer.x() + 1.);
+        assert!(exif_viewer.x() + exif_viewer.width() <= smooth_viewer.x() + 1.);
     }
     activate(&window, "edit-image");
-    let inspector = named(root, "image-inspector-toggle");
     until(
         "Edit secondary strip",
-        || inspector.is_mapped(),
-        || "inspector action not mapped".into(),
+        || first.is_mapped() && before_after.is_mapped(),
+        || "Edit Undo/Before-after not mapped".into(),
     );
     assert!(
         before_after.is_mapped(),
-        "Before / after stays out of the closed options popover"
+        "Before / after stays visible in Edit mode"
     );
-    check_secondary_strip(&window, &bar, &first, &exif, &inspector);
-    exif.clone().downcast::<gtk::CheckButton>().unwrap().set_label(Some(
-        "Show all embedded source metadata and photograph facts, including format, dimensions and camera settings",
-    ));
+    check_secondary_strip(
+        &window,
+        &bar,
+        &[&first, &before_after, &histogram, &exif, &smoothing],
+    );
+    let smooth_edit = bounds(&smoothing, &bar).unwrap();
     assert!(
-        check_secondary_strip(&window, &bar, &first, &exif, &inspector),
-        "long Edit label must exercise overflow"
+        (smooth_edit.x() - smooth_viewer.x()).abs() <= 1.5,
+        "Right-side Smoothing must stay stationary between Viewer and Edit"
     );
 
     activate(&window, "browser");
@@ -532,20 +391,22 @@ fn check_edit_and_compare_secondary_strips(app: &adw::Application) {
         || direction.is_mapped() && direction.is_sensitive(),
         || "opacity direction unavailable".into(),
     );
-    let bar = named(root, "comparison-topbar");
-    let first = named(root, "comparison-linked");
-    assert!(first.is::<gtk::CheckButton>());
-    let previous = named(root, "comparison-exif");
-    let smoothing = named(root, "comparison-smoothing")
-        .downcast::<gtk::CheckButton>()
-        .unwrap();
-    check_secondary_strip(&window, &bar, &first, &previous, smoothing.upcast_ref());
-    smoothing.set_label(Some(
-        "Smooth preview interpolation for all photos in this comparison",
-    ));
+    let filenames = named(root, "comparison-filenames");
+    check_secondary_strip(
+        &window,
+        &bar,
+        &[
+            &direction.upcast(),
+            &filenames,
+            &histogram,
+            &exif,
+            &smoothing,
+        ],
+    );
+    let smooth_compare = bounds(&smoothing, &bar).unwrap();
     assert!(
-        check_secondary_strip(&window, &bar, &first, &previous, smoothing.upcast_ref()),
-        "long Compare label must exercise overflow"
+        (smooth_compare.x() - smooth_viewer.x()).abs() <= 1.5,
+        "Right-side Smoothing must stay stationary between Viewer and Comparison"
     );
     window.close();
     gtk::Widget::set_default_direction(original_direction);
@@ -559,7 +420,8 @@ fn check_viewer_zoom_enter_and_idle_hud(
     let widgets = descendants(hud.upcast_ref());
     let zoom = widgets
         .iter()
-        .find_map(|widget| widget.downcast_ref::<gtk::SpinButton>())
+        .filter(|widget| visualysium_desktop::workspace::is_stepper(*widget))
+        .find_map(|widget| widget.downcast_ref::<gtk::Entry>())
         .unwrap();
     let preset = |action| {
         widgets
@@ -633,7 +495,8 @@ fn check_viewer_fullscreen_edge_exit_restores_focus(app: &adw::Application) {
     );
     let zoom = descendants(hud.upcast_ref())
         .into_iter()
-        .find_map(|widget| widget.downcast::<gtk::SpinButton>().ok())
+        .filter(visualysium_desktop::workspace::is_stepper)
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
         .unwrap();
     activate(&window, "focus-next");
     until(
@@ -803,8 +666,10 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             canvas.texture().is_some()
                 && descendants(window.upcast_ref()).iter().any(|w| {
                     w.widget_name() == "document-status"
-                        && w.downcast_ref::<gtk::Label>()
-                            .is_some_and(|l| l.text().ends_with("Unedited"))
+                        && w.downcast_ref::<gtk::Label>().is_some_and(|l| {
+                            l.text().contains('×')
+                                && l.tooltip_text().as_deref() == Some("Unedited")
+                        })
                 })
         },
         observed,
@@ -826,7 +691,8 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .unwrap();
     let zoom = descendants(hud.upcast_ref())
         .into_iter()
-        .find_map(|w| w.downcast::<gtk::SpinButton>().ok())
+        .filter(visualysium_desktop::workspace::is_stepper)
+        .find_map(|w| w.downcast::<gtk::Entry>().ok())
         .unwrap();
     assert!(
         zoom.is_ancestor(&hud),
@@ -847,7 +713,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 - (bounds(&hud, &client).unwrap().y() + hud.height() as f32);
             header.height() <= 48
                 && hud.width() <= 440
-                && (42..=44).contains(&hud.height())
+                && (30..=44).contains(&hud.height())
                 && (gap - 16.).abs() <= 1.
                 && descendants(hud.upcast_ref())
                     .iter()
@@ -856,7 +722,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                             && (widget.is::<gtk::Button>()
                                 || widget == &&zoom.clone().upcast::<gtk::Widget>())
                     })
-                    .all(|widget| widget.width() >= 32 && widget.height() >= 32)
+                    .all(|widget| widget.width() >= 22 && widget.height() >= 22)
         },
         || {
             format!(
@@ -868,10 +734,14 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             )
         },
     );
+    let mut zoom_stepper = zoom.clone().upcast::<gtk::Widget>();
+    while !zoom_stepper.has_css_class("stepper") {
+        zoom_stepper = zoom_stepper.parent().expect("stepper container");
+    }
     assert_eq!(
-        descendants(hud.upcast_ref())
+        descendants(&zoom_stepper)
             .iter()
-            .filter(|w| w.is::<gtk::Button>() && w.is_ancestor(&zoom))
+            .filter(|w| w.is::<gtk::Button>())
             .count(),
         2,
         "the native percentage control provides one stepper pair"
@@ -883,15 +753,10 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             Some("win.zoom-in" | "win.zoom-out")
         ))));
     check_viewer_zoom_enter_and_idle_hud(&window, &canvas, &hud);
-    let filmstrip_toggle = named(&client, "image-filmstrip-toggle")
-        .downcast::<gtk::ToggleButton>()
+    let filmstrip_tab = named(&client, "filmstrip-toggle-tab")
+        .downcast::<gtk::Button>()
         .unwrap();
-    assert!(filmstrip_toggle.is_active());
-    assert!(!filmstrip_toggle.is_sensitive());
-    assert_eq!(
-        filmstrip_toggle.tooltip_text().as_deref(),
-        Some("Needs two photos in this folder")
-    );
+    assert!(!filmstrip_tab.is_mapped());
     assert!(!named(&client, "browser-filmstrip").is_mapped());
     let undo = window.lookup_action("undo").unwrap().is_enabled();
     let tab_count = descendants(&client)
@@ -1001,15 +866,17 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         );
         println!("{width}x{height}: {}", observed());
         assert!(
-            (34..=38).contains(&switcher.height()),
-            "36px inspector tabs"
+            (26..=38).contains(&switcher.height()),
+            "compact inspector tabs, got {}px",
+            switcher.height()
         );
         for tool in descendants(rail)
             .into_iter()
             .filter(|widget| widget.is::<gtk::Button>() && widget.is_mapped())
         {
             assert!(fits_horizontally(&tool, rail));
-            assert!((39.0..=41.0).contains(&bounds(&tool, rail).unwrap().height()));
+            let h = bounds(&tool, rail).unwrap().height();
+            assert!((30.0..=36.0).contains(&h), "compact rail tool, got {h}px");
         }
         let pages = switcher.stack().unwrap();
         let selected_action = inspector_scroll
@@ -1037,9 +904,13 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 observed,
             );
             if page == "layers" {
-                let bar = bounds(&footer, &inspector_pane).unwrap();
-                let view = bounds(&history_scroll, &inspector_pane).unwrap();
-                assert!(bar.height() >= 48.);
+                let bar = footer.compute_bounds(&inspector_pane).unwrap();
+                let view = history_scroll.compute_bounds(&inspector_pane).unwrap();
+                assert!(
+                    bar.height() >= 34.,
+                    "history footer bar height {}",
+                    bar.height()
+                );
                 assert!((bar.y() - view.y() - view.height()).abs() <= 1.);
                 assert!((bar.y() + bar.height() - inspector_pane.height() as f32).abs() <= 1.);
             }
@@ -1118,7 +989,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                     assert_eq!(scalars.len(), 8);
                     for row in scalars {
                         assert!(
-                            (48..=64).contains(&row.height()),
+                            (44..=64).contains(&row.height()),
                             "approved compact scalar rhythm, got {}px",
                             row.height()
                         );
@@ -1128,8 +999,10 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                             .find(|widget| widget.is::<gtk::Scale>())
                             .unwrap();
                         assert!(
-                            scale.height() >= 32
-                                && fits_horizontally(&scale, inspector_scroll.upcast_ref())
+                            scale.height() >= 18
+                                && fits_horizontally(&scale, inspector_scroll.upcast_ref()),
+                            "scale height {}px",
+                            scale.height()
                         );
                     }
                     let target = controls
@@ -1164,13 +1037,13 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                 },
                 observed,
             );
-            let inspector_check = descendants(&options)
+            let smoothing_check = descendants(&options)
                 .into_iter()
-                .filter_map(|widget| widget.downcast::<gtk::CheckButton>().ok())
-                .find(|check| check.action_name().as_deref() == Some("win.inspector"))
+                .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+                .find(|check| check.action_name().as_deref() == Some("win.smoothing"))
                 .unwrap();
-            assert_eq!(inspector_check.widget_name(), "image-inspector-toggle");
-            assert!(fits_horizontally(&inspector_check, &client));
+            assert_eq!(smoothing_check.widget_name(), "image-smoothing");
+            assert!(fits_horizontally(&smoothing_check, &client));
             let toggle = descendants(&options)
                 .into_iter()
                 .find(|w| w.widget_name() == "comparison-toggle")
@@ -1224,12 +1097,15 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     );
     activate(&window, "crop");
     let crop_width = named(&inspector_pane, "geometry-width")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
-    let original_crop_width = crop_width.value();
+    let original_crop_width = visualysium_desktop::workspace::stepper_value(&crop_width).unwrap();
     assert!(crop_width.grab_focus());
     crop_width.set_text(&(original_crop_width - 1.).to_string());
-    assert_eq!(crop_width.value(), original_crop_width - 1.);
+    assert_eq!(
+        visualysium_desktop::workspace::stepper_value(&crop_width).unwrap(),
+        original_crop_width - 1.
+    );
     size_client(&window, &client, 899, 800, observed);
     until(
         "899px closes the drawer and reclaims stage width",
@@ -1242,7 +1118,10 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         },
         observed,
     );
-    assert_eq!(crop_width.value(), original_crop_width);
+    assert_eq!(
+        visualysium_desktop::workspace::stepper_value(&crop_width).unwrap(),
+        original_crop_width
+    );
     assert_eq!(window.lookup_action("undo").unwrap().is_enabled(), undo);
     activate(&window, "photography");
     size_client(&window, &client, 900, 800, observed);
@@ -1258,9 +1137,9 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         observed,
     );
     canvas.grab_focus();
-    activate(&window, "inspector");
+    activate(&window, "photography");
     until(
-        "inspector overlays the stage at 320px",
+        "selecting a tool in narrow mode overlays the stage at 320px",
         || {
             split.shows_sidebar()
                 && (inspector_pane.width() - 320).abs() <= 2
@@ -1289,14 +1168,8 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     );
     size_client(&window, &client, 1280, 800, observed);
     until(
-        "the explicitly closed drawer keeps the dock closed",
-        || !split.is_collapsed() && !inspector_pane.is_mapped(),
-        observed,
-    );
-    activate(&window, "inspector");
-    until(
-        "the retained manual width can be reopened",
-        || dock_fills_width(&client, &canvas, &inspector_pane, rail, 344),
+        "widening restores the always-docked Edit inspector at retained manual width",
+        || !split.is_collapsed() && dock_fills_width(&client, &canvas, &inspector_pane, rail, 344),
         observed,
     );
     assert_eq!(
@@ -1349,10 +1222,10 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
     model.unselect_all();
     assert!(!preview.is_focusable());
     for (width, height, left) in [
-        (1280, 800, 280),
-        (wide, tall, 320),
-        (1024, 700, 248),
-        (960, 700, 248),
+        (1280, 800, 236),
+        (wide, tall, 260),
+        (1024, 700, 216),
+        (960, 700, 216),
     ] {
         size_client(&window, &client, width, height, observed);
         until(
@@ -1391,8 +1264,8 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         "eligible photograph in Browser model"
     );
     until(
-        "Selection dock maps for an image",
-        || selection_bar.is_mapped() && selection_bar.height() >= 36 && preview.is_focusable(),
+        "Selection actions map inline for an image",
+        || selection_bar.is_mapped() && selection_bar.height() >= 24 && preview.is_focusable(),
         observed,
     );
     let sidebar_toggle = descendants(window.upcast_ref())
@@ -1435,7 +1308,11 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         .unwrap()
         .downcast::<gtk::Label>()
         .unwrap();
-    assert!(status.text().ends_with("Unedited"), "{}", status.text());
+    assert!(
+        status.text().contains('×') && status.tooltip_text().as_deref() == Some("Unedited"),
+        "{}",
+        status.text()
+    );
     let opening_state = status.tooltip_text().unwrap();
     activate(&window, "edit-image");
     until(
@@ -1447,7 +1324,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
         descendants(window.upcast_ref())
             .into_iter()
             .filter(|w| w.widget_name() == "photo-value-0-0")
-            .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
+            .filter_map(|w| w.downcast::<gtk::Entry>().ok())
             .collect::<Vec<_>>()
     };
     let initial_exposure = exposure_candidates().into_iter().next();
@@ -1474,7 +1351,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
                     .map(|w| (
                         w.as_ptr(),
                         w.is_mapped(),
-                        w.is_visible(),
+                        gtk::prelude::WidgetExt::is_visible(w),
                         w.parent().map(|p| (p.type_().name(), p.widget_name())),
                         w.is_ancestor(&inspector_scroll)
                     ))
@@ -1508,7 +1385,7 @@ fn native_workspace_allocates_one_inspector_and_preserves_overlay_transitions() 
             exposure_candidates().into_iter().any(|spin| {
                 spin.is_mapped()
                     && spin.is_ancestor(&inspector_scroll)
-                    && spin.value() == 1.25
+                    && visualysium_desktop::workspace::stepper_value(&spin) == Some(1.25)
                     && spin.text() == "1.25"
                     && !spin.has_css_class("error")
             }) && window.lookup_action("undo").unwrap().is_enabled()

@@ -8,7 +8,10 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use visualysium_core::{CancelToken, ResourceLimits};
@@ -20,11 +23,20 @@ const HEADER: usize = 88;
 pub(crate) const PIPELINE: u32 = 1;
 const DETAIL: usize = 1024;
 const MAX_BYTES: u64 = 256 << 20;
-const MAX_FILES: usize = 20_000;
+const MAX_FILES: usize = 100_000;
 static TEMP: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static EVICTING: AtomicBool = AtomicBool::new(false);
+static CURRENT_UID: OnceLock<Option<u32>> = OnceLock::new();
+
+struct DirCache {
+    root_path: PathBuf,
+    root_fd: Arc<File>,
+    shards: [Option<Arc<File>>; 256],
+}
+
+static DIR_CACHE: Mutex<Option<DirCache>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 pub(super) struct Stamp {
@@ -87,9 +99,13 @@ fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+fn current_uid() -> Option<u32> {
+    *CURRENT_UID.get_or_init(|| fs::metadata("/proc/self").ok().map(|meta| meta.uid()))
+}
+
 fn private(dir: File) -> Option<File> {
     let meta = dir.metadata().ok()?;
-    let user = fs::metadata("/proc/self").ok()?.uid();
+    let user = current_uid()?;
     (meta.uid() == user && meta.mode() & 0o077 == 0).then_some(dir)
 }
 
@@ -132,9 +148,51 @@ impl Cache {
         Self { root, digest, name }
     }
 
-    fn shard(&self, create: bool) -> Option<File> {
-        let root = open_root(&self.root, create)?;
-        private(dir_at(&fd_path(&root).join(&self.name[..2]), create).ok()?)
+    fn shard(&self, create: bool) -> Option<Arc<File>> {
+        let shard_idx = self.digest[0] as usize;
+        // Fast path: reuse verified root and shard dirfds keyed by `root_path`
+        // so thumbnail bursts avoid walking `/` -> shard + `stat("/proc/self")`
+        // on every lookup while keeping test cache dirs isolated.
+        let cached_root = {
+            let guard = DIR_CACHE.lock().ok()?;
+            match guard.as_ref() {
+                Some(cache) if cache.root_path == self.root => {
+                    if let Some(shard) = &cache.shards[shard_idx] {
+                        return Some(shard.clone());
+                    }
+                    Some(cache.root_fd.clone())
+                }
+                _ => None,
+            }
+        };
+        let root_fd = match cached_root {
+            Some(fd) => fd,
+            None => {
+                let opened = Arc::new(open_root(&self.root, create)?);
+                if let Ok(mut guard) = DIR_CACHE.lock() {
+                    if guard
+                        .as_ref()
+                        .is_none_or(|cache| cache.root_path != self.root)
+                    {
+                        *guard = Some(DirCache {
+                            root_path: self.root.clone(),
+                            root_fd: opened.clone(),
+                            shards: std::array::from_fn(|_| None),
+                        });
+                    }
+                }
+                opened
+            }
+        };
+        let shard_fd = Arc::new(private(
+            dir_at(&fd_path(&root_fd).join(&self.name[..2]), create).ok()?,
+        )?);
+        if let Ok(mut guard) = DIR_CACHE.lock() {
+            if let Some(cache) = guard.as_mut().filter(|c| c.root_path == self.root) {
+                cache.shards[shard_idx] = Some(shard_fd.clone());
+            }
+        }
+        Some(shard_fd)
     }
 
     pub fn read(
@@ -144,12 +202,11 @@ impl Cache {
         limits: &ResourceLimits,
         cancel: &CancelToken,
     ) -> Option<ThumbnailSrgb8> {
-        self.schedule(false);
+        if WRITES.load(Relaxed) > 0 {
+            self.schedule(false);
+        }
         let dir = self.shard(false)?;
         let path = fd_path(&dir).join(&self.name);
-        if !fs::symlink_metadata(&path).ok()?.is_file() {
-            return None;
-        }
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(0o400000 | 0o4000)
@@ -619,5 +676,40 @@ mod tests {
         symlink(&shard, root.0.join("01")).unwrap();
         assert!(dir_at(&root.0.join("01"), false).is_err());
         assert!(open_root(&root.0.join("01"), true).is_none());
+    }
+
+    #[test]
+    fn cached_dirfds_stay_isolated_across_distinct_roots() {
+        let root_a = TestRoot::new();
+        let root_b = TestRoot::new();
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let stamp = Stamp {
+            modified: 42,
+            size: 128,
+        };
+        let cache_a = Cache::at(root_a.0.clone(), Path::new("/same/photo.jpg"));
+        let cache_b = Cache::at(root_b.0.clone(), Path::new("/same/photo.jpg"));
+        cache_a.write(
+            stamp,
+            2,
+            &image([10, 20, 30, 128], &limits),
+            &limits,
+            &cancel,
+            || true,
+        );
+        assert!(cache_b.read(stamp, 2, &limits, &cancel).is_none());
+        cache_b.write(
+            stamp,
+            2,
+            &image([100, 80, 60, 128], &limits),
+            &limits,
+            &cancel,
+            || true,
+        );
+        let hit_a = cache_a.read(stamp, 2, &limits, &cancel).unwrap();
+        let hit_b = cache_b.read(stamp, 2, &limits, &cancel).unwrap();
+        assert_eq!(&hit_a.pixels.rgba[..4], &[10, 20, 30, 128]);
+        assert_eq!(&hit_b.pixels.rgba[..4], &[100, 80, 60, 128]);
     }
 }

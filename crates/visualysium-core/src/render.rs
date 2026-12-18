@@ -61,10 +61,103 @@ impl From<CoreError> for RenderError {
         Self::Core(e)
     }
 }
+pub struct RenderedDisplay {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Whole-plan execution context passed to GPU backends that keep intermediate
+/// tiles resident in VRAM across an entire `RenderPlan`.
+pub struct PlanContext<'a> {
+    pub sources: &'a Arc<SourceStore>,
+    pub cancel: &'a CancelToken,
+    pub roi: RectI,
+    pub mip: u8,
+    pool: &'a ResourcePool,
+    scratch: &'a ResourcePool,
+    limits: ResourceLimits,
+}
+
+impl<'a> PlanContext<'a> {
+    fn new(shared: &'a Shared, request: &'a RenderRequest) -> Self {
+        Self {
+            sources: &request.snapshot.sources,
+            cancel: &request.cancel,
+            roi: request.roi,
+            mip: request.mip,
+            pool: &shared.pool,
+            scratch: &shared.resources.scratch,
+            limits: shared
+                .config
+                .limits
+                .clone()
+                .with_resources(shared.resources.clone()),
+        }
+    }
+
+    pub fn load_source_tile(&self, input: &InputBinding) -> Result<Arc<LinearTile>, CoreError> {
+        self.cancel.check()?;
+        load_source_from(self.sources, self.pool, self.scratch, &self.limits, input)
+    }
+
+    pub fn allocate_tile_from_padded(
+        &self,
+        task: &TileTask,
+        padded: &[f32],
+    ) -> Result<Arc<LinearTile>, CoreError> {
+        self.cancel.check()?;
+        if ![1, 4].contains(&task.output_channels)
+            || task.output_bytes != 256 * 256 * usize::from(task.output_channels) * 4
+            || padded.len() != 256 * 256 * usize::from(task.output_channels)
+        {
+            return Err(CoreError::InvalidParameter(
+                "backend padded tile allocation",
+            ));
+        }
+        let w = task.bounds.width as usize;
+        let h = task.bounds.height as usize;
+        let ch = usize::from(task.output_channels);
+        let mut valid = Vec::with_capacity(w * h * ch);
+        let stride = 256 * ch;
+        for y in 0..h {
+            valid.extend_from_slice(&padded[y * stride..y * stride + w * ch]);
+        }
+        let charge = self.pool.reserve(task.output_bytes)?;
+        let tile = LinearTile::with_channels(
+            task.bounds.width,
+            task.bounds.height,
+            task.output_channels,
+            &valid,
+            &self.limits,
+        )?
+        .reserved(charge)?;
+        Ok(Arc::new(tile))
+    }
+}
+
 pub trait RenderBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
     fn execute(&self, plan: &RenderPlan, ctx: &RenderContext)
         -> Result<RenderedTiles, RenderError>;
+    /// Optional whole-plan execution path keeping source & intermediate tiles in VRAM.
+    fn execute_plan(
+        &self,
+        _plan: &RenderPlan,
+        _ctx: &PlanContext<'_>,
+    ) -> Option<Result<RenderedTiles, RenderError>> {
+        None
+    }
+    /// Optional whole-plan interactive viewport path: runs the entire DAG in VRAM
+    /// and packs the final ROI directly into premultiplied sRGB RGBA8 bytes.
+    fn execute_plan_display(
+        &self,
+        _plan: &RenderPlan,
+        _ctx: &PlanContext<'_>,
+    ) -> Option<Result<RenderedDisplay, RenderError>> {
+        None
+    }
 }
 #[derive(Clone)]
 pub struct RenderRequest {
@@ -286,30 +379,13 @@ impl RenderContext {
         Ok(())
     }
     fn load_source(&self, input: &InputBinding) -> Result<Arc<LinearTile>, CoreError> {
-        let record = self.sources.record(input.source)?;
-        let (width, height) = tile_extent(record.width(), record.height(), input.coord)?;
-        if input.coord.mip != 0 {
-            return Err(CoreError::InvalidParameter("authoritative mip"));
-        }
-        let output = self
-            .pool
-            .reserve(256 * 256 * usize::from(record.channels()) * 4)?;
-        let _scratch = self.scratch.reserve(2 * 1_048_592)?;
-        let mut bytes = Vec::new();
-        self.sources
-            .blobs()
-            .open(input.blob)?
-            .take(1_048_593)
-            .read_to_end(&mut bytes)
-            .map_err(|_| CoreError::StorageFailure(StorageError::Io))?;
-        if ContentHash::bytes(&bytes) != input.blob {
-            return Err(CoreError::StorageFailure(StorageError::Corrupt));
-        }
-        let tile = LinearTile::decode(&bytes, &self.limits)?.reserved(output)?;
-        if (tile.width(), tile.height(), tile.channels()) != (width, height, record.channels()) {
-            return Err(CoreError::InvalidParameter("tile extent/domain"));
-        }
-        Ok(Arc::new(tile))
+        load_source_from(
+            &self.sources,
+            &self.pool,
+            &self.scratch,
+            &self.limits,
+            input,
+        )
     }
     /// Construct a backend output under the session charge before allocation.
     /// A backend retaining this tile on failure also retains that charge.
@@ -637,6 +713,56 @@ impl Renderer {
             }));
         }
         Ok(Self { shared, workers })
+    }
+    pub fn is_hardware_gpu_active(&self) -> bool {
+        self.shared.config.preference != BackendPreference::Cpu
+            && self
+                .shared
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.capabilities().hardware)
+    }
+    /// Interactive GPU fast path: runs the entire render DAG in VRAM and packs
+    /// the requested ROI directly into premultiplied sRGB RGBA8 bytes.
+    /// Returns `Ok(None)` when CPU rendering or fallback should handle the request.
+    pub fn render_display(
+        &self,
+        request: RenderRequest,
+    ) -> Result<Option<RenderedDisplay>, RenderError> {
+        if self.shared.config.preference == BackendPreference::Cpu {
+            return Ok(None);
+        }
+        let Some(backend) = self.shared.backend.as_ref() else {
+            return Ok(None);
+        };
+        validate_request(&request)?;
+        request.cancel.check()?;
+        let plan = dependency_plan(request)?;
+        let _execution_metadata = self.shared.pool.reserve(
+            plan.tasks
+                .len()
+                .checked_mul(1024)
+                .ok_or(CoreError::SizeOverflow)?
+                + 4096,
+        )?;
+        preflight(&self.shared, &plan, 4)?;
+        let ctx = PlanContext::new(&self.shared, &plan.request);
+        match backend.execute_plan_display(&plan, &ctx) {
+            Some(Ok(display)) => Ok(Some(display)),
+            Some(Err(err))
+                if self.shared.config.preference == BackendPreference::Auto
+                    && matches!(
+                        err,
+                        RenderError::DeviceLost
+                            | RenderError::OutOfMemory
+                            | RenderError::UnsupportedKernel(_)
+                    ) =>
+            {
+                Ok(None)
+            }
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
     }
     pub fn submit(&self, request: RenderRequest) -> Result<RenderJob, CoreError> {
         validate_request(&request)?;
@@ -2572,6 +2698,37 @@ fn execute(s: &Shared, request: RenderRequest) -> Result<RenderResult, RenderErr
 fn execute_plan(s: &Shared, plan: RenderPlan) -> Result<RenderResult, RenderError> {
     execute_plan_channels(s, plan, 4)
 }
+fn load_source_from(
+    sources: &Arc<SourceStore>,
+    pool: &ResourcePool,
+    scratch: &ResourcePool,
+    limits: &ResourceLimits,
+    input: &InputBinding,
+) -> Result<Arc<LinearTile>, CoreError> {
+    let record = sources.record(input.source)?;
+    let (width, height) = tile_extent(record.width(), record.height(), input.coord)?;
+    if input.coord.mip != 0 {
+        return Err(CoreError::InvalidParameter("authoritative mip"));
+    }
+    let output = pool.reserve(256 * 256 * usize::from(record.channels()) * 4)?;
+    let _scratch = scratch.reserve(2 * 1_048_592)?;
+    let mut bytes = Vec::new();
+    sources
+        .blobs()
+        .open(input.blob)?
+        .take(1_048_593)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CoreError::StorageFailure(StorageError::Io))?;
+    if ContentHash::bytes(&bytes) != input.blob {
+        return Err(CoreError::StorageFailure(StorageError::Corrupt));
+    }
+    let tile = LinearTile::decode(&bytes, limits)?.reserved(output)?;
+    if (tile.width(), tile.height(), tile.channels()) != (width, height, record.channels()) {
+        return Err(CoreError::InvalidParameter("tile extent/domain"));
+    }
+    Ok(Arc::new(tile))
+}
+
 fn execute_plan_channels(
     s: &Shared,
     plan: RenderPlan,
@@ -2611,6 +2768,83 @@ fn execute_plan_channels(
     let mut generation = None;
     let mut fallback = false;
     let mut backend_lost = false;
+    if s.config.preference != BackendPreference::Cpu {
+        if let Some(backend) = s.backend.as_ref() {
+            let plan_ctx = PlanContext::new(s, &plan.request);
+            match backend.execute_plan(&plan, &plan_ctx) {
+                Some(Ok(rendered)) => {
+                    if rendered.tiles.len() == plan.outputs.len()
+                        && rendered
+                            .tiles
+                            .iter()
+                            .zip(&plan.outputs)
+                            .all(|((h, c, _), (eh, ec))| h == eh && c == ec)
+                    {
+                        let capacity = (s.config.cpu_resident / (8 * 1_048_576)).clamp(1, 256);
+                        let mut cache = s
+                            .cache
+                            .lock()
+                            .map_err(|_| CoreError::InvalidParameter("cache"))?;
+                        for (hash, coord, tile) in rendered.tiles {
+                            tile.admit_in(&s.pool)?;
+                            while cache.len() >= capacity {
+                                cache.pop_front();
+                            }
+                            cache.push_back((hash, tile.clone()));
+                            tiles.push((coord, tile));
+                        }
+                        drop(cache);
+                        let r = plan.request;
+                        r.cancel.check()?;
+                        let count = tiles.len();
+                        return Ok(RenderResult {
+                            document: r.snapshot.document,
+                            revision: r.snapshot.revision,
+                            preview: r.preview,
+                            view_epoch: r.view_epoch,
+                            state: r.snapshot.state_id,
+                            roi: r.roi,
+                            mip: r.mip,
+                            quality: r.quality,
+                            colour: r.colour.hash(),
+                            pixels: TileSet {
+                                tiles,
+                                _snapshot: r.snapshot,
+                            },
+                            stats: RenderStats {
+                                tiles: count,
+                                resident_peak: s.pool.peak(),
+                                backend_generation: Some(rendered.generation),
+                                cpu_fallback: false,
+                            },
+                        });
+                    }
+                    if s.config.preference == BackendPreference::Gpu {
+                        return Err(
+                            CoreError::InvalidParameter("backend plan output mismatch").into()
+                        );
+                    }
+                    fallback = true;
+                }
+                Some(Err(err))
+                    if s.config.preference == BackendPreference::Auto
+                        && matches!(
+                            err,
+                            RenderError::DeviceLost
+                                | RenderError::OutOfMemory
+                                | RenderError::UnsupportedKernel(_)
+                        ) =>
+                {
+                    fallback = true;
+                    if matches!(err, RenderError::DeviceLost) {
+                        backend_lost = true;
+                    }
+                }
+                Some(Err(err)) => return Err(err),
+                None => {}
+            }
+        }
+    }
     let mut resolved = BTreeMap::new();
     let mut remaining = BTreeMap::<ContentHash, usize>::new();
     for task in &plan.tasks {

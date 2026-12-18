@@ -167,7 +167,10 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     )
     .unwrap();
     until("clean TIFF viewer", || {
-        canvas.texture().is_some() && status.text().ends_with("Unedited")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.text().ends_with('%')
+            && status.tooltip_text().as_deref() == Some("Unedited")
     });
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "export");
@@ -199,7 +202,9 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
     )
     .unwrap();
     until("saved native document", || {
-        canvas.texture().is_some() && status.text().ends_with("Saved")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     let saved_state = status.tooltip_text().unwrap();
     assert_eq!(saved_state, "Project saved");
@@ -280,7 +285,7 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
             _ => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
         });
         assert_eq!(status.tooltip_text().as_ref(), Some(&saved_state));
-        assert!(status.text().ends_with("Saved"));
+        assert!(status.text().contains('×'));
         assert!(!window.lookup_action("undo").unwrap().is_enabled());
         assert_eq!(fs::read(&native).unwrap(), baseline);
         d.close();

@@ -764,13 +764,13 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
     let sort_bounds = sort_menu.compute_bounds(&window).unwrap();
     let search_bounds = search.compute_bounds(&window).unwrap();
     let modes_bounds = view_modes.compute_bounds(&window).unwrap();
+    let grid_bounds = grid.compute_bounds(&window).unwrap();
     assert!(
-        modes_bounds.x() > window.width() as f32 * 0.35
-            && (search_bounds.x() - (sort_bounds.x() + sort_bounds.width())).abs() <= 20.0,
-        "Grid/List/Details and Sort By must right-align beside Search (modes_x={}, sort_right={}, search_x={})",
-        modes_bounds.x(),
-        sort_bounds.x() + sort_bounds.width(),
-        search_bounds.x(),
+        (search_bounds.y() - modes_bounds.y()).abs() <= 8.0
+            && modes_bounds.y() < grid_bounds.y()
+            && sort_bounds.x() > modes_bounds.x()
+            && search_bounds.x() > sort_bounds.x(),
+        "Single-bar native-explorer Browse header places View/Sort split and Search on one row directly above the grid (search={search_bounds:?}, modes={modes_bounds:?}, sort={sort_bounds:?}, grid={grid_bounds:?})",
     );
     assert!(!picture.is_focusable(), "empty Preview is not a tab stop");
     grid.grab_focus();
@@ -834,13 +834,17 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
     xdotool(&["windowfocus", &native]);
 
     let folders = named(&window, "browser-folders-disclosure")
-        .downcast::<gtk::Expander>()
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
-    let places = named(&window, "browser-places-disclosure")
-        .downcast::<gtk::Expander>()
+    let favorites = named(&window, "browser-places-disclosure")
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
-    let preview = named(&window, "browser-preview-disclosure")
-        .downcast::<gtk::Expander>()
+    assert!(
+        !favorites.is_ancestor(&folders) && favorites.is_active() && folders.is_active(),
+        "Favorites and Folders are independent sibling disclosure sections"
+    );
+    let preview = named(&window, "browser-preview-toggle")
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
     let pane = named(&window, "browser-tree-preview")
         .downcast::<gtk::Paned>()
@@ -850,7 +854,7 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
         picture.paintable().is_some() && picture.height() > 0
     });
     let selection_bar = named(&window, "browser-selection-actions");
-    until("selection bar maps with right-aligned buttons", || {
+    until("selection bar maps in status bar", || {
         selection_bar.is_mapped() && selection_bar.width() > 0
     });
     let open_btn = descendants(&selection_bar)
@@ -858,32 +862,20 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
         .find(|b| b.action_name().as_deref() == Some("win.open-selected"))
         .expect("Open selected action");
-    let expected_open_label = || {
-        if selection_bar.width() >= 350 {
-            "Open selected"
-        } else {
-            "Open"
-        }
-    };
-    until(
-        "responsive Open label matches the settled selection bar",
-        || open_btn.label().as_deref() == Some(expected_open_label()),
-    );
+    assert_eq!(open_btn.label().as_deref(), Some("Open"));
     let compare_btn = descendants(&selection_bar)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
         .find(|b| b.label().as_deref() == Some("Compare (P)"))
         .expect("Compare button");
-    let open_bounds = open_btn.compute_bounds(&selection_bar).unwrap();
-    let compare_bounds = compare_btn.compute_bounds(&selection_bar).unwrap();
-    let bar_w = selection_bar.width() as f32;
+    let status_bar = named(&window, "status-bar");
+    let open_bounds = open_btn.compute_bounds(&status_bar).unwrap();
+    let compare_bounds = compare_btn.compute_bounds(&status_bar).unwrap();
     assert!(
-        open_bounds.x() > bar_w * 0.4
-            && compare_bounds.x() > open_bounds.x()
-            && compare_bounds.x() + compare_bounds.width() >= bar_w - 24.0,
-        "Open selected and Compare must align to the right of selection bar (bar_w={bar_w}, open_x={}, compare_right={})",
+        selection_bar.is_ancestor(&status_bar) && compare_bounds.x() > open_bounds.x(),
+        "Open and Compare (P) sit inside status-bar (open_x={}, compare_x={})",
         open_bounds.x(),
-        compare_bounds.x() + compare_bounds.width(),
+        compare_bounds.x(),
     );
     assert!(picture.is_focusable());
     assert!(picture.grab_focus());
@@ -911,11 +903,10 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
         picture.height() > initial_height
     });
     let short_height = picture.height();
-    let places_list = named(&window, "browser-places");
-    places.set_expanded(false);
-    folders.set_expanded(false);
+    favorites.set_active(false);
+    folders.set_active(false);
     until("reclaimed sidebar space gives larger preview", || {
-        !tree.is_mapped() && !places_list.is_mapped() && picture.height() > short_height
+        !tree.is_mapped() && picture.height() > short_height
     });
     let mut ancestor = pane.parent();
     let sidebar_split = loop {
@@ -948,12 +939,12 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
         },
     );
     assert_eq!(picture.content_fit(), gtk::ContentFit::Contain);
-    preview.set_expanded(false);
+    preview.set_active(false);
     until("collapsed preview is unmapped", || !picture.is_mapped());
-    assert!(!places.is_expanded() && !folders.is_expanded());
-    preview.set_expanded(true);
-    places.set_expanded(true);
-    folders.set_expanded(true);
+    assert!(!folders.is_active());
+    preview.set_active(true);
+    favorites.set_active(true);
+    folders.set_active(true);
 
     until("Folders is mapped after reopening", || tree.is_mapped());
     show_row(&large_tree_row, &large);
@@ -1025,7 +1016,7 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
             let (mut marker, mut rows) = reference.get();
             if marker.is_none()
                 && descendants(&crumbs).iter().any(|crumb| {
-                    crumb.has_css_class("active")
+                    crumb.has_css_class("crumb-leaf")
                         && crumb.tooltip_text().as_deref() == desired.to_str()
                 })
             {
@@ -1156,14 +1147,20 @@ fn check_opacity_wheel(
     window: &adw::ApplicationWindow,
     native: &str,
     direction: &gtk::ToggleButton,
+    opacity_menu: &gtk::MenuButton,
     opacity: &gtk::Scale,
 ) {
     use std::{cell::Cell, cell::RefCell, process::Command, rc::Rc};
 
     let prior_focus = gtk::prelude::GtkWindowExt::focus(window);
     direction.set_active(true);
+    assert!(opacity_menu.is_sensitive());
     assert!(opacity.is_sensitive());
     opacity.set_value(50.);
+    opacity_menu.popup();
+    until("opacity popover maps for wheel test", || {
+        opacity.is_mapped() && opacity.width() > 0 && opacity.height() > 0
+    });
     assert!(opacity.grab_focus());
     let motion = gtk::EventControllerMotion::new();
     motion.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1233,6 +1230,7 @@ fn check_opacity_wheel(
     parent.remove_controller(&parent_probe);
     opacity.remove_controller(&motion);
     opacity.set_value(100.);
+    opacity_menu.popdown();
     direction.set_active(false);
     if let Some(focus) = prior_focus {
         focus.grab_focus();
@@ -1412,9 +1410,14 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     let crumbs = named(&window, "browser-breadcrumbs");
     assert!(descendants(&crumbs)
         .iter()
-        .any(|widget| widget.has_css_class("active")
+        .any(|widget| widget.has_css_class("crumb-leaf")
             && widget.tooltip_text().as_deref() == directory.to_str()));
-    assert!(named(&window, "browser-places").is_mapped());
+    let folders_disc = named(&window, "browser-folders-disclosure");
+    let favorites_disc = named(&window, "browser-places-disclosure");
+    assert!(
+        !favorites_disc.is_ancestor(&folders_disc) && named(&window, "browser-places").is_mapped(),
+        "Favorites and Folders are independent sibling sections and both are mapped"
+    );
     until("current folder ancestor chain", || {
         descendants(tree.upcast_ref())
             .iter()
@@ -1521,12 +1524,27 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     let selection = grid.model().unwrap();
     selection.select_item(1, true);
     selection.select_item(2, false);
-    let modes = named(&window, "browser-view-modes");
-    let layouts: Vec<_> = descendants(&modes)
+    let sort = named(&window, "browser-sort-menu")
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    let popup = sort.popover().unwrap();
+    let all_view_sort_rows: Vec<_> = descendants(popup.upcast_ref())
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
         .collect();
-    assert_eq!(layouts.len(), 3);
+    assert_eq!(all_view_sort_rows.len(), 9);
+    let layouts = &all_view_sort_rows[0..3];
+    let view_switch = named(&window, "browser-view-switch")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    view_switch.emit_clicked();
+    until("primary view switch toggles Grid to List", || {
+        layouts[1].is_active()
+    });
+    view_switch.emit_clicked();
+    until("primary view switch toggles List back to Grid", || {
+        layouts[0].is_active() && grid.is_mapped()
+    });
     let native = native_window_id(&window);
     xdotool(&["windowfocus", "--sync", &native]);
     let scroll = grid
@@ -1650,14 +1668,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     assert!(selection.is_selected(1) && selection.is_selected(2));
     selection.unselect_all();
-    let sort = named(&window, "browser-sort-menu")
-        .downcast::<gtk::MenuButton>()
-        .unwrap();
-    let popup = sort.popover().unwrap();
-    let sort_rows: Vec<_> = descendants(popup.upcast_ref())
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
-        .collect();
+    let sort_rows = &all_view_sort_rows[3..9];
     assert_eq!(sort_rows.len(), 6);
     sort.popup();
     until("Sort popup rows are allocated", || {
@@ -1711,17 +1722,19 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     let preview = named(&window, "browser-selected-preview")
         .downcast::<gtk::Picture>()
         .unwrap();
-    let facts = named(&window, "browser-preview-facts")
-        .downcast::<gtk::Label>()
-        .unwrap();
-    let preview_name = named(&window, "browser-preview-name")
-        .downcast::<gtk::Label>()
-        .unwrap();
+    assert!(
+        descendants(window.upcast_ref()).iter().all(|w| ![
+            "browser-preview-name",
+            "browser-preview-facts"
+        ]
+        .contains(&w.widget_name().as_str())),
+        "Preview pane must not repeat file name/metadata already shown in the footnote bar"
+    );
     selection.select_item(1, true);
     until("selected preview with grid thumbnails enabled", || {
         preview.paintable().is_some()
     });
-    assert_eq!(preview_name.text(), "a.jpg");
+    assert_eq!(preview.tooltip_text().as_deref(), Some("a.jpg"));
     let first_preview = texture_content(
         &preview
             .paintable()
@@ -1742,7 +1755,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     );
     selection.select_item(2, true);
     until("second selected preview", || {
-        preview.paintable().is_some() && preview_name.text() == "b.png"
+        preview.paintable().is_some() && preview.tooltip_text().as_deref() == Some("b.png")
     });
     assert_ne!(
         texture_content(
@@ -1833,10 +1846,13 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("original folder fixtures restored", || {
         selection.n_items() == 5
     });
+    let preview_empty = named(&window, "browser-preview-empty")
+        .downcast::<gtk::Label>()
+        .unwrap();
     // Identity changes clear old pixels synchronously, including an unsupported file.
     selection.select_item(4, true);
     assert!(preview.paintable().is_none());
-    assert!(facts.text().contains("Preview unavailable"));
+    assert!(preview_empty.text().contains("Preview unavailable"));
     selection.select_item(2, true);
     selection.select_item(0, true);
     assert!(preview.paintable().is_none());
@@ -1845,7 +1861,8 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         Instant::now() >= settled
     });
     assert!(preview.paintable().is_none());
-    assert!(preview_name.text() == "child");
+    assert_eq!(preview.tooltip_text().as_deref(), Some("child"));
+    assert_eq!(preview_empty.text(), "Folder");
     assert_eq!(tabs(&window), 0);
     // Activation uses the actual signal position, even with another file selected.
     selection.select_item(2, true);
@@ -1881,7 +1898,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                 .is_some_and(|texture| texture_content(&texture) == expected)
     });
     let zoom_percent = named(&window, "zoom-percent")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
     assert!(zoom_percent.grab_focus());
     xdotool(&["key", "ctrl+a", "1", "5", "0"]);
@@ -1954,18 +1971,17 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     {
         selection.select_item(0, true);
-        assert_eq!(preview_name.text(), "a.exr");
-        assert_eq!(preview_name.tooltip_text().as_deref(), exr.to_str());
+        assert_eq!(preview.tooltip_text().as_deref(), Some("a.exr"));
         assert!(preview.paintable().is_none());
-        assert!(facts.text().contains("Preview unavailable"));
+        assert!(preview_empty.text().contains("Preview unavailable"));
         assert!(!preview.is_focusable());
         assert_eq!(tabs(&window), 0, "EXR selection creates no document");
         assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
         selection.select_item(1, false);
         assert_eq!(selection.selection().size(), 2);
         assert_eq!(
-            preview_name.text(),
-            "a.exr",
+            preview.tooltip_text().as_deref(),
+            Some("a.exr"),
             "a later thumbnail-capable selection must not replace the first supported image"
         );
         assert!(preview.paintable().is_none());
@@ -2015,7 +2031,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     assert_eq!(tabs(&window), 0);
     assert!(descendants(&crumbs)
         .iter()
-        .any(|widget| widget.has_css_class("active")
+        .any(|widget| widget.has_css_class("crumb-leaf")
             && widget.tooltip_text().as_deref() == directory.join("child").to_str()));
     key(&window, gdk::Key::Left, gdk::ModifierType::ALT_MASK);
     until("browser Back retains parent", || {
@@ -2023,6 +2039,16 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     key(&window, gdk::Key::Right, gdk::ModifierType::ALT_MASK);
     until("browser Forward returns to child", || {
+        location.text().as_str() == directory.join("child").to_str().unwrap()
+            && selection.n_items() == 0
+    });
+    move_pointer(&window, &native, &grid);
+    xdotool(&["click", "8"]);
+    until("Mouse Back navigates Browser history to parent", || {
+        location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 5
+    });
+    xdotool(&["click", "9"]);
+    until("Mouse Forward navigates Browser history to child", || {
         location.text().as_str() == directory.join("child").to_str().unwrap()
             && selection.n_items() == 0
     });
@@ -2050,7 +2076,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     selection.select_range(0, 3, true);
     assert_eq!(selection.selection().size(), 3);
     until("mixed selection clears the single-image preview", || {
-        preview.paintable().is_none() && facts.text().contains("3 selected")
+        preview.paintable().is_none() && preview_empty.text().contains("3 items selected")
     });
     assert!(
         window
@@ -2148,18 +2174,43 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     let left_over_right = named(&window, "comparison-overlay-left")
         .downcast::<gtk::ToggleButton>()
         .unwrap();
-    assert_eq!(right_over_left.label().as_deref(), Some("R→L"));
-    assert_eq!(left_over_right.label().as_deref(), Some("L→R"));
     assert!(!right_over_left.is_active() && !left_over_right.is_active());
-    let topbar = named(&window, "comparison-topbar");
+    let topbar = named(&window, "image-action-bar");
     let overlay_group = named(&window, "comparison-overlay-group");
+    let opacity_menu = named(&window, "comparison-overlay-opacity-menu")
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    let opacity_btn_label = named(&window, "comparison-overlay-opacity-button-label")
+        .downcast::<gtk::Label>()
+        .unwrap();
     let opacity = named(&window, "comparison-overlay-opacity")
         .downcast::<gtk::Scale>()
         .unwrap();
     let opacity_value = named(&window, "comparison-overlay-opacity-value")
         .downcast::<gtk::Label>()
         .unwrap();
-    assert!(topbar.is_mapped() && overlay_group.is_mapped());
+    until("comparison overlay buttons mapped and allocated", || {
+        topbar.is_mapped()
+            && overlay_group.is_mapped()
+            && opacity_menu.is_mapped()
+            && right_over_left.width() > 0
+            && left_over_right.width() > 0
+    });
+    // R→L must sit to the left of L→R, and comparison tools sit centered between Back and right toggles.
+    let rl_bounds = right_over_left.compute_bounds(&topbar).unwrap();
+    let lr_bounds = left_over_right.compute_bounds(&topbar).unwrap();
+    assert!(
+        rl_bounds.x() < lr_bounds.x(),
+        "R→L button must sit to the left of L→R button (rl_x={}, lr_x={})",
+        rl_bounds.x(),
+        lr_bounds.x()
+    );
+    assert!(
+        rl_bounds.width() >= 76. && rl_bounds.height() >= 28.,
+        "Refurbished overlay buttons should be generously sized (w={}, h={})",
+        rl_bounds.width(),
+        rl_bounds.height()
+    );
     assert!(window
         .lookup_action("compare-align-centers")
         .unwrap()
@@ -2170,8 +2221,9 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     assert!((zoom_bounds.x() * 2. + zoom_bounds.width() - stage.width() as f32).abs() <= 2.);
     assert_eq!(opacity.value(), 100.);
     assert_eq!(opacity_value.text(), "100%");
+    assert_eq!(opacity_btn_label.text(), "100%");
     assert!(!opacity.is_sensitive());
-    let canvas_size = (a.width(), a.height(), b.width(), b.height());
+    assert!(!opacity_menu.is_sensitive());
     for slot in 1..=2 {
         let heading = named(&window, &format!("comparison-pane-{slot}-heading"));
         let facts = named(&window, &format!("comparison-pane-{slot}-facts"));
@@ -2183,16 +2235,18 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     }
     for (name, default) in [
         ("comparison-filenames", true),
-        ("comparison-histogram", false),
-        ("comparison-exif", false),
-        ("comparison-smoothing", true),
+        ("image-histogram", false),
+        ("image-properties-toggle", false),
+        ("image-smoothing", true),
     ] {
-        let check = named(&window, name).downcast::<gtk::CheckButton>().unwrap();
+        let check = named(&window, name)
+            .downcast::<gtk::ToggleButton>()
+            .unwrap();
         assert!(check.is_mapped());
         assert_eq!(check.is_active(), default);
-        check.activate();
+        check.emit_clicked();
         assert_eq!(check.is_active(), !default);
-        if name == "comparison-histogram" {
+        if name == "image-histogram" {
             until("histogram shows a real whole-preview plot", || {
                 [&a, &b].into_iter().all(|canvas| {
                     descendants(&canvas.parent().unwrap())
@@ -2205,18 +2259,26 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                 })
             });
         }
-        check.activate();
+        check.emit_clicked();
         assert_eq!(check.is_active(), default);
     }
-    let histogram = named(&window, "comparison-histogram")
-        .downcast::<gtk::CheckButton>()
+    let histogram = named(&window, "image-histogram")
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
-    let exif = named(&window, "comparison-exif")
-        .downcast::<gtk::CheckButton>()
+    let exif = named(&window, "image-properties-toggle")
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
-    histogram.set_active(true);
-    exif.set_active(true);
-    until(
+    let compare_film_revealer = named(&window, "browser-filmstrip")
+        .ancestor(gtk::Revealer::static_type())
+        .and_downcast::<gtk::Revealer>()
+        .unwrap();
+    until("comparison filmstrip revealer settled", || {
+        compare_film_revealer.is_mapped() && compare_film_revealer.is_child_revealed()
+    });
+    let canvas_size = (a.width(), a.height(), b.width(), b.height());
+    histogram.emit_clicked();
+    exif.emit_clicked();
+    until_with_diagnostics(
         "both readouts stack on each owning canvas without taking its allocation",
         || {
             (a.width(), a.height(), b.width(), b.height()) == canvas_size
@@ -2250,9 +2312,26 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
                         && hits_canvas(facts)
                 })
         },
+        || {
+            let cur = (a.width(), a.height(), b.width(), b.height());
+            let a_widgets = descendants(&a.parent().unwrap());
+            let a_plot = a_widgets
+                .iter()
+                .find(|w| w.widget_name() == "info-histogram-plot")
+                .map(|w| (w.is_mapped(), w.compute_bounds(&a.parent().unwrap())));
+            let a_exif = a_widgets
+                .iter()
+                .find(|w| w.widget_name() == "info-exif-grid")
+                .map(|w| (w.is_mapped(), w.compute_bounds(&a.parent().unwrap())));
+            format!(
+                "canvas_size={canvas_size:?} cur={cur:?} hist_active={} exif_active={} a_plot={a_plot:?} a_exif={a_exif:?}",
+                histogram.is_active(),
+                exif.is_active(),
+            )
+        },
     );
-    histogram.set_active(false);
-    exif.set_active(false);
+    histogram.emit_clicked();
+    exif.emit_clicked();
     until("active information closes before the pixel checks", || {
         (a.width(), a.height(), b.width(), b.height()) == canvas_size
     });
@@ -2271,25 +2350,64 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         painted_pixels(&window, &b) != base_b
     });
     assert_eq!(painted_pixels(&window, &a), base_a);
-    assert!(opacity.is_sensitive());
+    assert!(opacity.is_sensitive() && opacity_menu.is_sensitive());
     opacity.set_value(0.);
     assert_eq!(opacity_value.text(), "0%");
+    assert_eq!(opacity_btn_label.text(), "0%");
     assert!(left_over_right.is_active());
     until("zero opacity leaves destination unchanged", || {
         painted_pixels(&window, &b) == base_b
     });
     opacity.set_value(35.);
     assert_eq!(opacity_value.text(), "35%");
+    assert_eq!(opacity_btn_label.text(), "35%");
     until("partial opacity paints only the destination", || {
         painted_pixels(&window, &b) != base_b && painted_pixels(&window, &a) == base_a
     });
     opacity.set_value(100.);
+    assert_eq!(opacity_btn_label.text(), "100%");
     left_over_right.set_active(false);
-    check_opacity_wheel(&window, &native, &right_over_left, &opacity);
+    check_opacity_wheel(&window, &native, &right_over_left, &opacity_menu, &opacity);
     assert_eq!(a.inspection_view(), views[0]);
     assert_eq!(b.inspection_view(), views[1]);
     assert_eq!(a.texture().unwrap(), textures[0]);
     assert_eq!(b.texture().unwrap(), textures[1]);
+    // Hold Ctrl+Tab for quick R->L overlay check; release returns Comparison to normal.
+    xdotool(&["windowfocus", "--sync", &native]);
+    a.grab_focus();
+    xdotool(&["keydown", "Control_L", "keydown", "Tab"]);
+    until(
+        "holding Ctrl+Tab activates quick R->L overlay in Comparison",
+        || right_over_left.is_active() && painted_pixels(&window, &a) != base_a,
+    );
+    assert_eq!(painted_pixels(&window, &b), base_b);
+    xdotool(&["keyup", "Tab", "keyup", "Control_L"]);
+    until("releasing Ctrl+Tab restores Comparison to normal", || {
+        !right_over_left.is_active()
+            && !left_over_right.is_active()
+            && painted_pixels(&window, &a) == base_a
+    });
+    // BackSpace and Mouse Back/Forward navigate cleanly between Comparison and Browser.
+    xdotool(&["key", "BackSpace"]);
+    until("BackSpace returns from Comparison to Browser", || {
+        grid.is_mapped()
+    });
+    move_pointer(&window, &native, &grid);
+    xdotool(&["click", "9"]);
+    until("Mouse Forward returns from Browser to Comparison", || {
+        a.is_mapped() && b.is_mapped()
+    });
+    move_pointer(&window, &native, &a);
+    xdotool(&["click", "8"]);
+    until("Mouse Back returns from Comparison to Browser", || {
+        grid.is_mapped()
+    });
+    move_pointer(&window, &native, &grid);
+    xdotool(&["click", "9"]);
+    until("Mouse Forward restores Comparison", || {
+        a.is_mapped() && b.is_mapped()
+    });
+    a.grab_focus();
     key(&window, gdk::Key::plus, gdk::ModifierType::empty());
     assert!((a.inspection_view().zoom - 2f64.sqrt()).abs() < 1e-9);
     assert_eq!(a.inspection_view().zoom, b.inspection_view().zoom);
@@ -2320,11 +2438,11 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     assert!(status.text().contains("Linked"));
     assert_eq!([a.inspection_view(), b.inspection_view()], views_after_ctrl);
     let linked = named(&window, "comparison-linked")
-        .downcast::<gtk::CheckButton>()
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
     assert_eq!(linked.label().as_deref(), Some("Link views"));
     assert!(linked.is_active());
-    linked.activate();
+    linked.emit_clicked();
     assert!(status.text().contains("Independent"));
     key(&window, gdk::Key::plus, gdk::ModifierType::CONTROL_MASK);
     assert!(
@@ -2335,9 +2453,11 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     click(&window, "comparison-actual");
     assert_eq!(a.inspection_view().zoom, 1.);
     let percent = named(&window, "comparison-percent")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
-    percent.set_value(175.);
+    assert!(visualysium_desktop::workspace::set_stepper_value(
+        &percent, 175.
+    ));
     until("comparison percent applies to both panes", || {
         [a.inspection_view(), b.inspection_view()]
             .iter()
@@ -2374,9 +2494,19 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     click(&window, "comparison-actual");
     move_pointer(&window, &native, &b);
     xdotool(&["click", "--repeat", "2", "--delay", "75", "1"]);
-    until(
+    until_with_diagnostics(
         "double-click isolates and focuses the clicked image",
         || !a.is_mapped() && b.is_mapped() && b.has_focus() && !topbar.is_mapped(),
+        || {
+            format!(
+                "a.mapped={} b.mapped={} b.focus={} topbar.mapped={} focus={:?}",
+                a.is_mapped(),
+                b.is_mapped(),
+                b.has_focus(),
+                topbar.is_mapped(),
+                gtk::prelude::GtkWindowExt::focus(&window).map(|w| w.widget_name())
+            )
+        },
     );
     move_pointer(&window, &native, &b);
     xdotool(&["click", "--repeat", "2", "--delay", "75", "1"]);
@@ -2416,13 +2546,13 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         c.is_mapped() && c.texture().is_some()
     });
     assert!(!overlay_group.is_visible() && !overlay_group.is_sensitive());
-    let viewport = linked.ancestor(gtk::Viewport::static_type()).unwrap();
+    let bar = named(&window, "image-action-bar");
     until(
         "Link views receives and reveals focus when overlay hides",
         || {
             linked.has_focus()
-                && linked.compute_bounds(&viewport).is_some_and(|bounds| {
-                    bounds.x() >= -1. && bounds.x() + bounds.width() <= viewport.width() as f32 + 1.
+                && linked.compute_bounds(&bar).is_some_and(|bounds| {
+                    bounds.x() >= -1. && bounds.x() + bounds.width() <= bar.width() as f32 + 1.
                 })
         },
     );
@@ -2640,7 +2770,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     let incoming = third.with_extension("incoming");
     std::fs::copy(&third, &incoming).unwrap();
     std::fs::rename(&incoming, &third).unwrap();
-    exif.set_active(true);
+    exif.emit_clicked();
     until("EXIF checks the previously accepted pane source", || {
         descendants(&c.parent().unwrap()).into_iter().any(|widget| {
             widget.is_mapped()
@@ -2650,7 +2780,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         })
     });
     assert_eq!(c.published_stamp(), published);
-    exif.set_active(false);
+    exif.emit_clicked();
     activate(&window, "browser");
     until("return to Browser", || grid.is_mapped());
     assert_eq!(selection.selection().size(), 2);
@@ -2679,56 +2809,129 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("selected images in Editor", || {
         editor.is_mapped() && editor.texture().is_some() && tabs(&window) == 1
     });
-    let toggle = named(&window, "image-filmstrip-toggle")
-        .downcast::<gtk::ToggleButton>()
+    let tab = named(&window, "filmstrip-toggle-tab")
+        .downcast::<gtk::Button>()
         .unwrap();
+    let collapsed_strip = named(&window, "filmstrip-collapsed-strip");
     let action = window.lookup_action("filmstrip").unwrap();
     let strip = film
         .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap();
+    let dock = named(&window, "filmstrip-dock");
+    let resize_handle = named(&window, "filmstrip-resize-handle");
     let stage = named(&window, "image-stage");
     let hud = named(&window, "zoom-hud");
     let hud_gap = || {
         hud.compute_bounds(&stage)
             .map(|bounds| stage.height() as f32 - bounds.y() - bounds.height())
     };
-    until("Viewer shows the requested filmstrip", || {
-        strip.is_mapped()
-            && film.model().is_some_and(|model| model.n_items() >= 2)
-            && strip.height() == 72
-            && toggle.is_active()
-            && hud_gap().is_some_and(|gap| (gap - 88.).abs() <= 1.)
-    });
+    until(
+        "Viewer shows the default +25% (88px) border-tab filmstrip dock",
+        || {
+            strip.is_mapped()
+                && dock.is_mapped()
+                && tab.is_mapped()
+                && tab.has_css_class("expanded")
+                && resize_handle.is_mapped()
+                && film.model().is_some_and(|model| model.n_items() >= 2)
+                && strip.height() == 88
+                && hud_gap().is_some_and(|gap| (gap - (dock.height() as f32 + 16.)).abs() <= 2.)
+        },
+    );
+    // Filmstrip multi-selection in Viewer smoothly enters Comparison in place with A/B badges.
+    let film_selection = film.model().unwrap();
+    assert!(film_selection.select_range(0, 2, true));
+    let compare_overlay = named(&window, "comparison-overlay-right");
+    until(
+        "Filmstrip 2-photo multi-selection transitions seamlessly into Comparison",
+        || {
+            compare_overlay.is_mapped()
+                && strip.is_mapped()
+                && descendants(film.upcast_ref()).iter().any(|w| {
+                    w.widget_name() == "film-compare-badge"
+                        && w.is_mapped()
+                        && w.downcast_ref::<gtk::Label>()
+                            .is_some_and(|l| l.text() == "A")
+                })
+        },
+    );
+    // Activating a filmstrip tile (Enter/double-click or single-select) isolates back to Viewer.
+    film.emit_by_name::<()>("activate", &[&0u32]);
+    until(
+        "activating a filmstrip tile isolates back into Viewer",
+        || editor.is_mapped() && !compare_overlay.is_mapped(),
+    );
     let viewer_canvas_height = editor.height();
+    // Drag filmstrip top handle upward to verify vertical resizing up to 3x (<=210px) limit.
+    move_pointer(&window, &native, &resize_handle);
+    xdotool(&["mousedown", "1"]);
+    xdotool(&["mousemove_relative", "--", "0", "-80"]);
+    xdotool(&["mouseup", "1"]);
+    until(
+        "dragging filmstrip handle enlarges the filmstrip vertically",
+        || strip.height() > 120 && strip.height() <= 210,
+    );
+    // Double-click handle resets back to default 88px.
+    move_pointer(&window, &native, &resize_handle);
+    xdotool(&["click", "--repeat", "2", "--delay", "40", "1"]);
+    until(
+        "double-clicking filmstrip handle resets height to default 88px",
+        || strip.height() == 88,
+    );
     key(&window, gdk::Key::F9, gdk::ModifierType::empty());
-    until("F9 reclaims the entire shelf", || {
-        !strip.is_mapped()
-            && editor.height() == viewer_canvas_height + 72
-            && hud_gap().is_some_and(|gap| (gap - 16.).abs() <= 1.)
-    });
+    until(
+        "F9 collapses filmstrip into the 34px border-tab strip",
+        || {
+            !strip.is_mapped()
+                && collapsed_strip.is_mapped()
+                && tab.is_mapped()
+                && tab.has_css_class("collapsed")
+                && editor.height() > viewer_canvas_height + 40
+                && hud_gap().is_some_and(|gap| (gap - (dock.height() as f32 + 16.)).abs() <= 2.)
+        },
+    );
     assert_eq!(action.state().and_then(|state| state.get()), Some(false));
-    assert!(!toggle.is_active());
-    toggle.activate();
-    until("the action-bar toggle restores Viewer filmstrip", || {
-        strip.is_mapped() && toggle.is_active()
+    tab.emit_clicked();
+    until("clicking the border tab restores Viewer filmstrip", || {
+        strip.is_mapped() && tab.has_css_class("expanded")
     });
+    // Viewer BackSpace and Mouse Back/Forward return to Browser and back to Viewer.
+    xdotool(&["windowfocus", "--sync", &native]);
+    editor.grab_focus();
+    xdotool(&["key", "BackSpace"]);
+    until("BackSpace returns from Viewer to Browser", || {
+        grid.is_mapped()
+    });
+    move_pointer(&window, &native, &grid);
+    xdotool(&["click", "9"]);
+    until("Mouse Forward returns from Browser to Viewer", || {
+        editor.is_mapped()
+    });
+    move_pointer(&window, &native, &editor);
+    xdotool(&["click", "8"]);
+    until("Mouse Back returns from Viewer to Browser", || {
+        grid.is_mapped()
+    });
+    move_pointer(&window, &native, &grid);
+    xdotool(&["click", "9"]);
+    until("Mouse Forward restores Viewer", || editor.is_mapped());
     let edit_stamp = editor.published_stamp();
     activate(&window, "edit-image");
     until("photograph is prepared for editing", || {
         window.lookup_action("add-adjustment").unwrap().is_enabled()
     });
     assert!(
-        strip.is_mapped() && toggle.is_active(),
+        strip.is_mapped() && tab.has_css_class("expanded"),
         "Edit shares the Viewer request"
     );
     activate(&window, "filmstrip");
     until("menu action hides the Edit filmstrip", || {
-        !strip.is_mapped() && !toggle.is_active()
+        !strip.is_mapped() && tab.has_css_class("collapsed")
     });
     activate(&window, "filmstrip");
     until("menu action restores the Edit filmstrip", || {
-        strip.is_mapped() && toggle.is_active()
+        strip.is_mapped() && tab.has_css_class("expanded")
     });
     activate(&window, "add-adjustment");
     until("edited image", || {
@@ -2844,4 +3047,266 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     until("worker retirement", || Instant::now() >= retired);
     app.quit();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn native_keyboard_mouse_navigation_quick_overlay_and_panning() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1"),
+        "Run inside tests/acceptance/native_session.py"
+    );
+    let status = std::process::Command::new("dbus-run-session")
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "native_keyboard_mouse_navigation_quick_overlay_and_panning_isolated",
+            "--nocapture",
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "navigation/overlay/panning smoke: {status}"
+    );
+}
+
+#[test]
+#[ignore = "launched by native_keyboard_mouse_navigation_quick_overlay_and_panning in its own GTK process"]
+fn native_keyboard_mouse_navigation_quick_overlay_and_panning_isolated() {
+    assert_eq!(
+        std::env::var("VISUALYSIUM_PRIVATE_DISPLAY").as_deref(),
+        Ok("1"),
+        "Run inside tests/acceptance/native_session.py"
+    );
+    let directory =
+        std::env::temp_dir().join(format!("visualysium-nav-pan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let save_solid = |path: &Path, rgba: [u8; 4]| {
+        let (w, h) = (1600i32, 1200i32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            pixels.extend_from_slice(&rgba);
+        }
+        let tex = gdk::MemoryTexture::new(
+            w,
+            h,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(pixels),
+            (w * 4) as usize,
+        );
+        tex.save_to_png(path).unwrap();
+    };
+    save_solid(&directory.join("a.png"), [210, 40, 40, 255]);
+    save_solid(&directory.join("b.png"), [40, 90, 210, 255]);
+
+    adw::init().unwrap();
+    let app = visualysium_desktop::application();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    app.activate();
+    let window = app
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<adw::ApplicationWindow>().ok())
+        .unwrap();
+    until("window mapped", || window.is_mapped());
+    let native = native_window_id(&window);
+    xdotool(&["windowfocus", "--sync", &native]);
+
+    activate(&window, "browser");
+    let grid = named(&window, "browser-grid")
+        .downcast::<gtk::GridView>()
+        .unwrap();
+    let location = named(&window, "browser-location")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    until("browser mapped", || grid.is_mapped());
+    activate(&window, "location");
+    location.set_text(directory.to_str().unwrap());
+    location.emit_by_name::<()>("activate", &[]);
+    let selection = grid.model().unwrap();
+    until("two 1600x1200 images listed", || {
+        location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 2
+    });
+
+    // Open first image in Viewer and verify Ctrl+Direction zoom-only panning + clamping.
+    selection.select_item(0, true);
+    activate(&window, "open-selected");
+    let editor = named(&window, "editor-canvas")
+        .downcast::<Canvas>()
+        .unwrap();
+    until("1600x1200 Viewer image ready", || {
+        editor.is_mapped() && editor.texture().is_some()
+    });
+    activate(&window, "fit");
+    until("Viewer at Fit", || editor.inspection_view().pan == [0., 0.]);
+    editor.grab_focus();
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    assert_eq!(
+        editor.inspection_view().pan,
+        [0., 0.],
+        "Ctrl+Direction must be a no-op when not zoomed (Fit)"
+    );
+    activate(&window, "zoom-200");
+    until("Viewer zoomed to 200%", || {
+        (editor.inspection_view().zoom - 2.).abs() < 1e-6
+    });
+    editor.grab_focus();
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    until("Ctrl+Direction pans zoomed Viewer image", || {
+        let pan = editor.inspection_view().pan;
+        pan[0] < 0. && pan[1] < 0.
+    });
+    let step_pan = editor.inspection_view().pan;
+    // Pressing Ctrl+Shift+Right repeatedly clamps strictly at the drag bound.
+    for _ in 0..30 {
+        xdotool(&["key", "ctrl+shift+Right"]);
+    }
+    until("Ctrl+Shift+Right reaches Viewer pan clamp", || {
+        editor.inspection_view().pan[0] < step_pan[0]
+    });
+    let clamped_x = editor.inspection_view().pan[0];
+    xdotool(&["key", "ctrl+shift+Right"]);
+    assert!(
+        (editor.inspection_view().pan[0] - clamped_x).abs() < 1e-6,
+        "Viewer pan must stay clamped at mouse-drag limit"
+    );
+    xdotool(&["key", "ctrl+Left", "ctrl+Up"]);
+    until("Ctrl+Left/Up reverses Viewer pan", || {
+        let pan = editor.inspection_view().pan;
+        pan[0] > clamped_x && pan[1] > step_pan[1]
+    });
+
+    // BackSpace inside an editable Zoom entry edits text and stays in Viewer.
+    let zoom_entry = named(&window, "zoom-percent")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    zoom_entry.grab_focus();
+    let zoom_text_before = zoom_entry.text().to_string();
+    zoom_entry.set_position(-1);
+    xdotool(&["key", "BackSpace"]);
+    until("BackSpace edits zoom entry without leaving Viewer", || {
+        zoom_entry.text().as_str() != zoom_text_before
+    });
+    assert!(
+        editor.is_mapped() && !grid.is_mapped(),
+        "BackSpace inside editable entry must not leave Viewer"
+    );
+    zoom_entry.set_text(&zoom_text_before);
+    editor.grab_focus();
+
+    // Enter Edit with Crop tool active: Ctrl+Direction still pans zoomed image.
+    activate(&window, "edit-image");
+    until("Edit ready", || {
+        window.lookup_action("add-adjustment").unwrap().is_enabled()
+    });
+    activate(&window, "crop");
+    activate(&window, "zoom-200");
+    until("Edit zoomed to 200%", || {
+        (editor.inspection_view().zoom - 2.).abs() < 1e-6
+    });
+    editor.grab_focus();
+    let edit_before = editor.inspection_view().pan;
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    until(
+        "Ctrl+Direction pans zoomed Edit image even with Crop tool",
+        || {
+            let pan = editor.inspection_view().pan;
+            pan[0] < edit_before[0] && pan[1] < edit_before[1]
+        },
+    );
+
+    // BackSpace returns from Edit to Browser.
+    xdotool(&["key", "BackSpace"]);
+    until("BackSpace returns from Edit to Browser", || {
+        grid.is_mapped()
+    });
+
+    // Open 2-image Comparison and verify Ctrl+Tab Tab-release + Ctrl+Direction zoom-panning.
+    selection.select_all();
+    activate(&window, "compare-selected");
+    let a = named(&window, "comparison-a").downcast::<Canvas>().unwrap();
+    let b = named(&window, "comparison-b").downcast::<Canvas>().unwrap();
+    let right_over_left = named(&window, "comparison-overlay-right")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    until("1600x1200 Comparison ready", || {
+        a.is_mapped() && b.is_mapped() && a.texture().is_some() && b.texture().is_some()
+    });
+    let base_a = painted_pixels(&window, &a);
+    let base_b = painted_pixels(&window, &b);
+    a.grab_focus();
+    // Hold Ctrl+Tab, release ONLY Tab while Ctrl stays down: must return to normal!
+    xdotool(&["keydown", "Control_L", "keydown", "Tab"]);
+    until("Ctrl+Tab activates R->L overlay", || {
+        right_over_left.is_active() && painted_pixels(&window, &a) != base_a
+    });
+    assert_eq!(painted_pixels(&window, &b), base_b);
+    xdotool(&["keyup", "Tab"]);
+    until_with_diagnostics(
+        "releasing Tab alone clears quick R->L overlay",
+        || !right_over_left.is_active() && painted_pixels(&window, &a) == base_a,
+        || {
+            format!(
+                "right_over_left={}, pixels_equal={}",
+                right_over_left.is_active(),
+                painted_pixels(&window, &a) == base_a
+            )
+        },
+    );
+    xdotool(&["keyup", "Control_L"]);
+
+    // Comparison Ctrl+Direction: no-op at Fit, pans when zoomed to 200%, respects clamp.
+    click(&window, "comparison-fit");
+    until("Comparison at Fit", || a.inspection_view().pan == [0., 0.]);
+    a.grab_focus();
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    assert_eq!(
+        a.inspection_view().pan,
+        [0., 0.],
+        "Ctrl+Direction must not pan Comparison at Fit"
+    );
+    key(&window, gdk::Key::_2, gdk::ModifierType::empty());
+    until("Comparison zoomed to 200%", || {
+        (a.inspection_view().zoom - 2.).abs() < 1e-6
+    });
+    a.grab_focus();
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    until("Ctrl+Direction pans zoomed Comparison pane", || {
+        let pan = a.inspection_view().pan;
+        pan[0] < 0. && pan[1] < 0.
+    });
+    let comp_pan = a.inspection_view().pan;
+    for _ in 0..30 {
+        xdotool(&["key", "ctrl+shift+Right"]);
+    }
+    until("Ctrl+Shift+Right clamps Comparison pan", || {
+        a.inspection_view().pan[0] < comp_pan[0]
+    });
+    let comp_clamped_x = a.inspection_view().pan[0];
+    xdotool(&["key", "ctrl+shift+Right"]);
+    assert!(
+        (a.inspection_view().pan[0] - comp_clamped_x).abs() < 1e-6,
+        "Comparison pan must stay clamped at mouse-drag limit"
+    );
+
+    activate(&window, "browser");
+    until("return to Browser before closing", || grid.is_mapped());
+    window.close();
+    until("cleanup", || {
+        if let Some(dialog) = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|w| w.downcast::<adw::MessageDialog>().ok())
+        {
+            dialog.response("discard");
+        }
+        app.windows().is_empty()
+    });
+    let retired = Instant::now() + Duration::from_millis(100);
+    until("worker retirement", || Instant::now() >= retired);
+    app.quit();
+    let _ = std::fs::remove_dir_all(directory);
 }

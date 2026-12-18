@@ -158,20 +158,20 @@ impl Workspace {
         dialog.set_default_response(Some("create"));
         dialog.set_close_response("cancel");
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        let width = gtk::SpinButton::with_range(1., 131072., 1.);
-        width.set_value(1920.);
+        let width = stepper::CenteredStepper::with_range(1., 131072., 1.);
         width.set_digits(0);
-        let height = gtk::SpinButton::with_range(1., 131072., 1.);
-        height.set_value(1080.);
+        width.set_value(1920.);
+        let height = stepper::CenteredStepper::with_range(1., 131072., 1.);
         height.set_digits(0);
+        height.set_value(1080.);
         for (label, spin) in [("Width (pixels)", &width), ("Height (pixels)", &height)] {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             let l = gtk::Label::new(Some(label));
             l.set_hexpand(true);
             l.set_xalign(0.);
             row.append(&l);
-            row.append(spin);
-            spin.update_property(&[gtk::accessible::Property::Label(label)]);
+            row.append(spin.root());
+            spin.set_accessible_label(label);
             fields.append(&row);
         }
         dialog.set_extra_child(Some(&fields));
@@ -558,18 +558,17 @@ impl Workspace {
                     }
                 }
                 if let Some(ui) = weak.upgrade() {
-                    let mode = ui.pages.visible_child_name();
-                    let restored = if mode.as_deref() == Some("browser") {
+                    let mode = ui.active_page();
+                    let restored = if mode == "browser" {
                         ui.browser.focus_files()
+                    } else if mode == "compare" {
+                        let pane = &ui.comparison.panes[ui.comparison.active.get()].canvas;
+                        pane.is_mapped() && pane.grab_focus()
                     } else {
                         ui.canvas.is_mapped() && ui.canvas.grab_focus()
                     };
                     if !restored {
-                        let button = if mode.as_deref() == Some("compare") {
-                            "comparison"
-                        } else {
-                            mode.as_deref().unwrap_or("browser")
-                        };
+                        let button = if mode == "compare" { "editor" } else { mode };
                         if let Some((_, button)) =
                             ui.buttons.borrow().iter().find(|(id, _)| id == button)
                         {

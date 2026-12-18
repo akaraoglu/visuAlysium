@@ -138,7 +138,8 @@ impl Workspace {
             };
             section.set_widget_name(&name);
             section.add_css_class("photo-section");
-            let fields = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let mut section_modified = false;
+            let fields = gtk::Box::new(gtk::Orientation::Vertical, 4);
             fields.add_css_class("direct-photo");
             for &family in families {
                 let tag = editor::default_operation(family).tag();
@@ -210,7 +211,7 @@ impl Workspace {
                 let reset = gtk::Button::new();
                 let face = gtk::Overlay::new();
                 let glyph = gtk::Image::from_icon_name("edit-undo-symbolic");
-                glyph.set_pixel_size(16);
+                glyph.set_pixel_size(14);
                 face.set_child(Some(&glyph));
                 let dirty = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 dirty.add_css_class("photo-dirty-dot");
@@ -221,6 +222,7 @@ impl Workspace {
                 face.set_measure_overlay(&dirty, false);
                 reset.set_child(Some(&face));
                 reset.add_css_class("flat");
+                reset.add_css_class("photo-reset-btn");
                 reset.set_tooltip_text(Some(if family == 11 {
                     "Reset all curves"
                 } else {
@@ -235,7 +237,9 @@ impl Workspace {
                     }
                 ))]);
                 reset.set_widget_name(&format!("photo-reset-{family}"));
-                set_photo_reset(&reset, &kind, editable);
+                if set_photo_reset(&reset, &kind, editable) {
+                    section_modified = true;
+                }
                 let weak = Rc::downgrade(self);
                 reset.connect_clicked(move |button| {
                     if let Some(ui) = weak.upgrade().filter(|_| button.is_sensitive()) {
@@ -334,6 +338,9 @@ impl Workspace {
                 }
                 fields.append(&control);
             }
+            if section_modified {
+                section.add_css_class("section-modified");
+            }
             section.set_child(Some(&fields));
             self.inspector.append(&section);
         }
@@ -357,11 +364,11 @@ impl Workspace {
     }
 }
 
-fn set_photo_reset(
+pub(super) fn set_photo_reset(
     button: &gtk::Button,
     kind: &visualysium_core::ops::OperationKind,
     editable: bool,
-) {
+) -> bool {
     use visualysium_core::ops::OperationKind::Curves;
     let modified = editor::reset_operation(kind).is_some_and(|reset| {
         if let (Curves { scopes }, Curves { scopes: defaults }) = (kind, &reset) {
@@ -383,6 +390,7 @@ fn set_photo_reset(
     } else {
         button.remove_css_class("photo-modified");
     }
+    modified
 }
 
 fn connect_photo_reset(widget: &impl IsA<gtk::Widget>, reset: &gtk::Button) {

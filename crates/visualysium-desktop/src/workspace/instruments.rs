@@ -39,7 +39,7 @@ pub(super) struct HistogramState {
     pub frame: Option<ReadoutFrame>,
     result: Option<(ReadoutKey, Data<Rc<HistogramReadout>>)>,
     running: bool,
-    exif: Option<(TabId, PathBuf, Data<ExifFacts>)>,
+    pub(super) exif: Option<(TabId, PathBuf, Data<ExifFacts>)>,
     full_render: Option<(ReadoutKey, u64, CancelToken)>,
     render_failed: Option<ReadoutKey>,
 }
@@ -139,23 +139,27 @@ impl Workspace {
 
     pub(super) fn refresh_image_info(self: &Rc<Self>) {
         let (show_histogram, show_exif) = self.image_info_checks();
-        let on_photo = self.pages.visible_child_name().as_deref() == Some("editor")
-            && self.stack.visible_child_name().as_deref() == Some("canvas");
+        let on_photo =
+            self.is_single_view() && self.stack.visible_child_name().as_deref() == Some("canvas");
+        let need_footer_exif =
+            on_photo && self.viewer.get() && self.held_viewer_arrow.get().is_none();
         self.image_info
             .set_checks(on_photo && show_histogram, on_photo && show_exif);
-        if !on_photo || !(show_histogram || show_exif) {
+        if !on_photo || !(show_histogram || show_exif || need_footer_exif) {
             self.allocate_image_info();
             return;
         }
         let tabs = self.tabs.borrow();
         let Some(tab) = tabs.active() else { return };
         if self.replacement_load.get().is_some() {
-            self.image_info.present(&InfoModel {
-                source: self.replacement_load.get().unwrap_or_default(),
-                histogram: &Data::Waiting,
-                exif: &Data::Waiting,
-                dimensions: None,
-            });
+            if show_histogram || show_exif {
+                self.image_info.present(&InfoModel {
+                    source: self.replacement_load.get().unwrap_or_default(),
+                    histogram: &Data::Waiting,
+                    exif: &Data::Waiting,
+                    dimensions: None,
+                });
+            }
             self.allocate_image_info();
             return;
         }
@@ -200,7 +204,11 @@ impl Workspace {
         let histogram = histogram.clone();
         state.running |= histogram_job.is_some();
         let mut exif_job = None;
-        if let Some(path) = tab.source.as_ref().filter(|_| show_exif) {
+        if let Some(path) = tab
+            .source
+            .as_ref()
+            .filter(|_| show_exif || need_footer_exif)
+        {
             if state
                 .exif
                 .as_ref()
@@ -215,16 +223,18 @@ impl Workspace {
                 state.exif = Some((tab.id, path.clone(), exif));
             }
         }
-        self.image_info.present(&InfoModel {
-            source: tab.id,
-            histogram: &histogram,
-            exif: state
-                .exif
-                .as_ref()
-                .filter(|(id, path, _)| *id == tab.id && tab.source.as_ref() == Some(path))
-                .map_or(&Data::Empty, |(_, _, exif)| exif),
-            dimensions: tab.dimensions(),
-        });
+        if show_histogram || show_exif {
+            self.image_info.present(&InfoModel {
+                source: tab.id,
+                histogram: &histogram,
+                exif: state
+                    .exif
+                    .as_ref()
+                    .filter(|(id, path, _)| *id == tab.id && tab.source.as_ref() == Some(path))
+                    .map_or(&Data::Empty, |(_, _, exif)| exif),
+                dimensions: tab.dimensions(),
+            });
+        }
         drop(state);
         drop(tabs);
         self.allocate_image_info();
@@ -268,6 +278,7 @@ impl Workspace {
                     }
                     drop(state);
                     ui.refresh_image_info();
+                    ui.update_status();
                 }
             });
         }
@@ -286,9 +297,7 @@ impl Workspace {
         let was_suppressed = self.image_info.suppressed();
         self.image_info
             .allocate(self.canvas.width(), self.canvas.height() - chip_shelf);
-        if was_suppressed != self.image_info.suppressed()
-            && self.pages.visible_child_name().as_deref() == Some("editor")
-        {
+        if was_suppressed != self.image_info.suppressed() && self.is_single_view() {
             self.update_status();
         }
     }
@@ -303,9 +312,6 @@ pub(super) struct LocalDraft {
     pub(super) points: Vec<[f64; 2]>,
     source: Option<[f64; 2]>,
     pub(super) cursor: Option<[f64; 2]>,
-    guides: Vec<(bool, f64)>,
-    selected_guide: Option<usize>,
-    rulers: bool,
     diameter: f64,
     pub(super) numbers: Vec<(String, f64)>,
     pub(super) closed: bool,
@@ -347,7 +353,7 @@ impl LocalDraft {
             return None;
         }
         Some(match self.tool {
-            "crop" | "rotate" | "transform" => "Geometry pending · Release to apply",
+            "crop" | "rotate" | "transform" => "Geometry staged · Enter to apply · Esc to cancel",
             "region" => "Zoom region · release to zoom",
             "marquee" | "freehand" | "contiguous" => {
                 "Selection draft · Select applies · Esc cancels"
@@ -382,57 +388,126 @@ fn region_intersection(a: [f64; 2], b: [f64; 2], d: [u32; 2]) -> Option<[f64; 4]
 }
 
 impl Workspace {
+    pub(super) fn clear_comparison_drag(&self) {
+        self.drag_active.set(false);
+        self.drag_wipe.set(false);
+        self.canvas.set_cursor_from_name(None);
+    }
+
+    pub(super) fn set_comparison_mode(self: &Rc<Self>, mode: u8, horizontal: Option<bool>) {
+        if self.viewer.get() {
+            return;
+        }
+        self.holding_before.set(false);
+        self.clear_comparison_drag();
+        if let Some(h) = horizontal {
+            self.wipe_horizontal.set(h);
+            self.canvas.set_wipe_horizontal(h);
+        }
+        if let Some(t) = self.tabs.borrow_mut().active_mut() {
+            let was_off = t.comparison == 0;
+            t.comparison = mode;
+            if mode == 2 && was_off && (t.wipe <= 0.02 || t.wipe >= 0.98) {
+                t.wipe = 0.5;
+            }
+        }
+        self.refresh(false);
+    }
+
     pub(super) fn wipe_hit(&self, point: [f64; 2], position: f64) -> bool {
+        let w = f64::from(self.canvas.width());
+        let h = f64::from(self.canvas.height());
+        if w <= 0. || h <= 0. {
+            return false;
+        }
         if self.wipe_horizontal.get() {
-            (point[1] - f64::from(self.canvas.height()) * position).abs() <= 16.
-                && (point[0] - f64::from(self.canvas.width()) / 2.).abs() <= 16.
+            let edge = h * position;
+            let on_line = (point[1] - edge).abs() <= 10. && point[0] >= 0. && point[0] <= w;
+            let on_puck = ((point[0] - w / 2.).powi(2) + (point[1] - edge).powi(2)).sqrt() <= 18.;
+            on_line || on_puck
         } else {
-            (point[0] - f64::from(self.canvas.width()) * position).abs() <= 16.
-                && (point[1] - f64::from(self.canvas.height()) / 2.).abs() <= 16.
+            let edge = w * position;
+            let on_line = (point[0] - edge).abs() <= 10. && point[1] >= 0. && point[1] <= h;
+            let on_puck = ((point[0] - edge).powi(2) + (point[1] - h / 2.).powi(2)).sqrt() <= 18.;
+            on_line || on_puck
         }
     }
     fn install_comparison_grip(self: &Rc<Self>) {
         let grip = &self.comparison_grip;
         grip.set_widget_name("comparison-wipe-grip");
-        grip.set_size_request(32, 32);
+        grip.add_css_class("comparison-wipe-puck");
+        grip.set_size_request(28, 28);
         grip.set_halign(gtk::Align::Start);
         grip.set_valign(gtk::Align::Start);
         grip.update_property(&[gtk::accessible::Property::Label("Comparison wipe grip")]);
-        grip.set_tooltip_text(Some("Before: Opening / After: Current · arrows 1%, Shift 10%, Home/End, double-click resets"));
-        let diamond = gtk::DrawingArea::new();
-        diamond.set_content_width(16);
-        diamond.set_content_height(16);
-        diamond.set_draw_func(|_, cr, w, h| {
-            let (w, h) = (f64::from(w), f64::from(h));
-            cr.move_to(w / 2., 1.);
-            cr.line_to(w - 1., h / 2.);
-            cr.line_to(w / 2., h - 1.);
-            cr.line_to(1., h / 2.);
-            cr.close_path();
-            cr.set_source_rgb(0.58, 0.75, 1.);
+        grip.set_tooltip_text(Some(
+            "Drag anywhere along divider · arrows 1%, Shift 10%, Home/End, double-click resets",
+        ));
+        let puck = gtk::DrawingArea::new();
+        puck.set_content_width(24);
+        puck.set_content_height(24);
+        let weak_draw = Rc::downgrade(self);
+        puck.set_draw_func(move |_, cr, w, h| {
+            let horizontal = weak_draw
+                .upgrade()
+                .is_some_and(|ui| ui.wipe_horizontal.get());
+            let (cx, cy) = (f64::from(w) / 2., f64::from(h) / 2.);
+            let r = (f64::from(w.min(h)) / 2. - 1.5).max(8.);
+            cr.arc(cx, cy, r, 0., std::f64::consts::TAU);
+            cr.set_source_rgba(0.08, 0.09, 0.10, 0.88);
             let _ = cr.fill_preserve();
-            dual_stroke(cr);
+            cr.set_line_width(1.25);
+            cr.set_source_rgba(1., 1., 1., 0.92);
+            let _ = cr.stroke();
+            // Crisp bidirectional studio arrows (↔ for vertical split, ↕ for horizontal split)
+            cr.set_line_width(1.5);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            if horizontal {
+                cr.move_to(cx - 3.5, cy - 2.5);
+                cr.line_to(cx, cy - 6.0);
+                cr.line_to(cx + 3.5, cy - 2.5);
+                cr.move_to(cx - 3.5, cy + 2.5);
+                cr.line_to(cx, cy + 6.0);
+                cr.line_to(cx + 3.5, cy + 2.5);
+            } else {
+                cr.move_to(cx - 2.5, cy - 3.5);
+                cr.line_to(cx - 6.0, cy);
+                cr.line_to(cx - 2.5, cy + 3.5);
+                cr.move_to(cx + 2.5, cy - 3.5);
+                cr.line_to(cx + 6.0, cy);
+                cr.line_to(cx + 2.5, cy + 3.5);
+            }
+            let _ = cr.stroke();
         });
-        grip.set_child(Some(&diamond));
-        for (chip, align) in [
-            (&self.before_chip, gtk::Align::Start),
-            (&self.after_chip, gtk::Align::End),
-        ] {
-            chip.set_widget_name(if align == gtk::Align::Start {
+        grip.set_child(Some(&puck));
+        for (chip, is_before) in [(&self.before_chip, true), (&self.after_chip, false)] {
+            chip.set_widget_name(if is_before {
                 "comparison-before-chip"
             } else {
                 "comparison-after-chip"
             });
             chip.add_css_class("osd");
-            chip.set_halign(align);
-            chip.set_valign(gtk::Align::End);
-            chip.set_margin_start(24);
-            chip.set_margin_end(24);
-            chip.set_margin_bottom(88);
+            chip.add_css_class(if is_before {
+                "comparison-before-chip"
+            } else {
+                "comparison-after-chip"
+            });
+            chip.set_halign(if is_before {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+            chip.set_valign(gtk::Align::Start);
+            chip.set_margin_start(14);
+            chip.set_margin_end(14);
+            chip.set_margin_top(12);
+            chip.set_margin_bottom(14);
             chip.set_height_request(24);
             chip.set_can_target(false);
         }
         let drag = gtk::GestureDrag::new();
+        drag.set_button(1);
         let grip_origin = Rc::new(Cell::new([0., 0.]));
         let origin = grip_origin.clone();
         let weak = Rc::downgrade(self);
@@ -454,7 +529,7 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         drag.connect_drag_update(move |_, x, y| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.drag_active.get() {
+                if !ui.drag_active.get() || !ui.drag_wipe.get() {
                     return;
                 }
                 let Some(point) = ui
@@ -463,8 +538,6 @@ impl Workspace {
                 else {
                     return;
                 };
-                // Gesture offsets are local to the grip, which moves after
-                // each update. Restore the stable overlay displacement.
                 let x = x + f64::from(point.x()) - grip_origin.get()[0];
                 let y = y + f64::from(point.y()) - grip_origin.get()[1];
                 let delta = if ui.wipe_horizontal.get() {
@@ -473,28 +546,32 @@ impl Workspace {
                     x / f64::from(ui.canvas.width().max(1))
                 };
                 ui.wipe
-                    .set_value((ui.drag_wipe_origin.get() + delta) * 100.);
+                    .set_value((ui.drag_wipe_origin.get() + delta).clamp(0., 1.) * 100.);
             }
         });
         let weak = Rc::downgrade(self);
         drag.connect_drag_end(move |_, _, _| {
             if let Some(ui) = weak.upgrade() {
-                ui.drag_active.set(false);
+                ui.clear_comparison_drag();
             }
         });
         let weak = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             if let Some(ui) = weak.upgrade() {
-                ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
-                ui.drag_active.set(false);
+                if ui.drag_active.get() && ui.drag_wipe.get() {
+                    ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
+                }
+                ui.clear_comparison_drag();
             }
         });
         grip.add_controller(drag);
         let click = gtk::GestureClick::new();
+        click.set_button(1);
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |_, n, _, _| {
             if n == 2 {
                 if let Some(ui) = weak.upgrade() {
+                    ui.clear_comparison_drag();
                     ui.wipe.set_value(50.);
                 }
             }
@@ -518,7 +595,7 @@ impl Workspace {
                 gdk::Key::Right | gdk::Key::Down => ui.wipe.value() + step,
                 _ => return glib::Propagation::Proceed,
             };
-            ui.wipe.set_value(value);
+            ui.wipe.set_value(value.clamp(0., 100.));
             glib::Propagation::Stop
         });
         grip.add_controller(keys);
@@ -531,10 +608,24 @@ impl Workspace {
             self.after_chip.set_visible(false);
             return;
         };
-        let shown = tab.comparison == 2 && tab.before.is_some();
+        let effective = if self.holding_before.get() {
+            1
+        } else {
+            tab.comparison
+        };
+        let shown = effective == 2 && tab.before.is_some();
         self.comparison_grip.set_visible(shown);
+        self.comparison_grip
+            .set_cursor_from_name(Some(if self.wipe_horizontal.get() {
+                "row-resize"
+            } else {
+                "col-resize"
+            }));
+        if let Some(child) = self.comparison_grip.child() {
+            child.queue_draw();
+        }
         self.comparison_grip.set_tooltip_text(Some(&format!(
-            "Opening / Current · {:.0}% · arrows 1%, Shift 10%, Home/End; right-click for orientation",
+            "Opening / Current · {:.0}% · drag divider, arrows 1%, Shift 10%, Home/End, double-click resets",
             tab.wipe * 100.
         )));
         self.comparison_grip
@@ -542,34 +633,47 @@ impl Workspace {
                 "Opening / Current wipe, {:.0} percent",
                 tab.wipe * 100.
             ))]);
-        self.before_chip
-            .set_visible(tab.comparison != 0 || self.holding_before.get());
-        self.after_chip.set_visible(tab.comparison == 2);
-        self.before_chip.set_text(if tab.before.is_none() {
-            "Before: Opening · unavailable"
-        } else if tab.pending_since.is_some() {
-            "Before: Opening · reference updating"
+        let horizontal = self.wipe_horizontal.get();
+        self.before_chip.set_halign(gtk::Align::Start);
+        self.before_chip.set_valign(gtk::Align::Start);
+        if horizontal {
+            self.after_chip.set_halign(gtk::Align::Start);
+            self.after_chip.set_valign(gtk::Align::End);
         } else {
-            "Before: Opening"
+            self.after_chip.set_halign(gtk::Align::End);
+            self.after_chip.set_valign(gtk::Align::Start);
+        }
+        self.before_chip.set_visible(effective != 0);
+        self.after_chip.set_visible(effective == 2);
+        self.before_chip.set_text(if tab.before.is_none() {
+            "BEFORE · Unavailable"
+        } else if self.holding_before.get() {
+            "BEFORE · Holding \\"
+        } else if effective == 1 {
+            "BEFORE · Esc to return"
+        } else if tab.pending_since.is_some() {
+            "BEFORE · Updating…"
+        } else {
+            "BEFORE"
         });
         self.after_chip.set_text(if tab.pending_since.is_some() {
-            "After: Current · updating"
+            "AFTER · Updating…"
         } else {
-            "After: Current"
+            "AFTER"
         });
         let size = [
             f64::from(self.canvas.width()),
             f64::from(self.canvas.height()),
         ];
-        let p = if self.wipe_horizontal.get() {
+        let p = if horizontal {
             [size[0] / 2., size[1] * tab.wipe]
         } else {
             [size[0] * tab.wipe, size[1] / 2.]
         };
         self.comparison_grip
-            .set_margin_start((p[0] - 16.).clamp(0., (size[0] - 32.).max(0.)) as i32);
+            .set_margin_start((p[0] - 14.).clamp(0., (size[0] - 28.).max(0.)) as i32);
         self.comparison_grip
-            .set_margin_top((p[1] - 16.).clamp(0., (size[1] - 32.).max(0.)) as i32);
+            .set_margin_top((p[1] - 14.).clamp(0., (size[1] - 28.).max(0.)) as i32);
     }
     pub(super) fn connect_instruments(self: &Rc<Self>) {
         let overlay = &self.draft_overlay;
@@ -610,47 +714,23 @@ impl Workspace {
         self.canvas_overlay.add_overlay(overlay);
         self.install_comparison_grip();
 
-        let click = gtk::GestureClick::new();
-        let weak = Rc::downgrade(self);
-        click.connect_pressed(move |_, n, x, y| {
-            if n != 2 {
-                return;
-            }
-            if let Some(ui) = weak.upgrade() {
-                if ui.viewer.get() || ui.active_tool.get() != "navigate" {
-                    return;
-                }
-                if let Some(i) = ui.guide_at([x, y]) {
-                    ui.local.borrow_mut().selected_guide = Some(i);
-                    ui.refresh_guide_list();
-                    ui.show_guide_controls();
-                    if let Some(spin) = ui.guide_position() {
-                        spin.grab_focus();
-                    }
-                }
-            }
-        });
-        self.canvas.add_controller(click);
         let weak = Rc::downgrade(self);
         self.window.connect_is_active_notify(move |window| {
             if !window.is_active() {
                 if let Some(ui) = weak.upgrade() {
                     ui.temporary_pan.set(false);
                     ui.hold_before(false);
-                    // X11 can deactivate the main surface while an attached
-                    // popover holds focus. The editor still owns that input.
                     if !has_mapped_popover(window.upcast_ref()) {
                         ui.cancel_pending_numeric();
-                        if ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
-                        {
-                            ui.cancel_geometry_values(ui.active_tool.get());
-                        } else {
+                        // Cancel only an in-progress pointer gesture on blur; never discard a staged geometry draft!
+                        if ui.local_drag.get().is_some() {
                             ui.cancel_local();
                         }
                     }
-                    if ui.drag_active.replace(false) && ui.drag_wipe.get() {
+                    if ui.drag_active.get() && ui.drag_wipe.get() {
                         ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
                     }
+                    ui.clear_comparison_drag();
                 }
             }
         });
@@ -730,16 +810,13 @@ impl Workspace {
         self.cancel_local();
         self.local_handle.set(None);
         let mut draft = self.local.borrow_mut();
-        let guides = draft.guides.clone();
-        let rulers = draft.rulers;
         let pins = draft.pins.clone();
         let numbers = self
             .tool_pages
             .child_by_name(id)
             .map(|p| {
-                widgets(&p)
+                stepper::steppers_in(&p)
                     .into_iter()
-                    .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
                     .map(|s| (s.widget_name().to_string(), s.value()))
                     .collect()
             })
@@ -747,8 +824,6 @@ impl Workspace {
         *draft = LocalDraft {
             tab: self.tabs.borrow().active,
             tool: id,
-            guides,
-            rulers,
             diameter: 40.,
             numbers,
             pins,
@@ -805,17 +880,6 @@ impl Workspace {
             return false;
         };
         let tool = self.active_tool.get();
-        if tool == "transform" && self.tool_choice_index(tool, "Transform") == 0 && !region {
-            return false;
-        }
-        let hit_guide = if tool == "navigate" && !region {
-            self.guide_at(point)
-        } else {
-            None
-        };
-        if ["crop", "rotate", "transform"].contains(&tool) && !region {
-            p = self.snap_to_guides(p);
-        }
         if tool == "crop" {
             if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
                 p = [
@@ -824,16 +888,8 @@ impl Workspace {
                 ];
             }
         }
-        if tool == "navigate"
-            && !region
-            && hit_guide.is_none()
-            && !(self.local.borrow().rulers && (point[0] < 20. || point[1] < 20.))
-        {
-            return false;
-        }
         if !region
             && ![
-                "navigate",
                 "crop",
                 "rotate",
                 "transform",
@@ -856,19 +912,18 @@ impl Workspace {
             if tool == "transform" && self.local.borrow().corners.is_none() {
                 self.read_local_numbers(tool);
             }
+            if tool == "crop" && self.local.borrow().rect.is_none() {
+                self.read_local_numbers(tool);
+            }
         }
         self.local_before.replace(Some(self.local.borrow().clone()));
         self.local_drag.set(Some(p));
         self.local_handle.set(None);
         let mut draft = self.local.borrow_mut();
         if draft.tab != self.tabs.borrow().active || draft.tool != tool {
-            let guides = draft.guides.clone();
-            let rulers = draft.rulers;
             *draft = LocalDraft {
                 tab: self.tabs.borrow().active,
                 tool,
-                guides,
-                rulers,
                 diameter: 40.,
                 ..Default::default()
             };
@@ -878,19 +933,9 @@ impl Workspace {
         draft.from_center = state.contains(gdk::ModifierType::ALT_MASK) && tool == "marquee";
         draft.setting_source =
             (tool == "clone" || tool == "heal") && state.contains(gdk::ModifierType::ALT_MASK);
-        if let Some(i) = hit_guide {
-            draft.selected_guide = Some(i);
-            self.local_handle.set(Some(8));
-        } else if draft.rulers && tool == "navigate" && !region && draft.guides.len() < 128 {
-            let horizontal = point[0] < 20.;
-            draft.guides.push((horizontal, p[usize::from(horizontal)]));
-            draft.selected_guide = Some(draft.guides.len() - 1);
-            self.local_handle.set(Some(8));
-        } else if draft.setting_source {
+        if draft.setting_source {
             draft.source = Some(p);
-        } else if tool == "crop"
-            || (tool == "transform" && self.tool_choice_index(tool, "Transform") == 1)
-        {
+        } else if tool == "crop" || tool == "transform" {
             let handles = draft.rect.map(rect_handles).unwrap_or_default();
             let factor = self.tabs.borrow().active().map_or(1., |t| {
                 t.view().factor(
@@ -902,31 +947,78 @@ impl Workspace {
                     self.canvas.scale_factor(),
                 )
             });
+            let is_affine = tool == "transform" && self.tool_choice_index(tool, "Transform") == 0;
             let target = if tool == "transform" {
                 draft
                     .corners
                     .map(|corners| {
-                        let mut p = corners.to_vec();
-                        p.push(corner_center(corners));
-                        p
+                        let mut pts = corners.to_vec();
+                        pts.push(corner_center(corners));
+                        if is_affine {
+                            pts.push(affine_rotate_handle(corners, factor));
+                        }
+                        pts
                     })
                     .unwrap_or_default()
             } else {
                 handles.to_vec()
             };
-            let hit = target.iter().position(|h| {
-                (h[0] - p[0]).abs() * factor <= 12. && (h[1] - p[1]).abs() * factor <= 12.
+            let mut hit = target.iter().position(|h| {
+                (h[0] - p[0]).abs() * factor <= 14. && (h[1] - p[1]).abs() * factor <= 14.
             });
             if region && hit.is_none() {
                 draft.tool = "region";
                 draft.points = vec![p, p];
                 draft.rect = None;
                 draft.corners = None;
+            } else if hit.is_none() && tool == "crop" {
+                if let Some(r) = draft.rect {
+                    let is_full_frame = self
+                        .tabs
+                        .borrow()
+                        .active()
+                        .and_then(|t| t.dimensions())
+                        .is_some_and(|[cw, ch]| {
+                            r[0] <= 0.5
+                                && r[1] <= 0.5
+                                && (r[0] + r[2] - f64::from(cw)).abs() <= 0.5
+                                && (r[1] + r[3] - f64::from(ch)).abs() <= 0.5
+                        });
+                    if is_full_frame {
+                        // On an untouched full-frame crop, dragging inside draws a new crop rect
+                        // while corners/edges resize directly.
+                        draft.rect = Some([p[0], p[1], 0., 0.]);
+                    } else if p[0] >= r[0]
+                        && p[0] <= r[0] + r[2]
+                        && p[1] >= r[1]
+                        && p[1] <= r[1] + r[3]
+                    {
+                        // On an active sub-rect crop, dragging inside moves it cleanly!
+                        hit = Some(8);
+                    } else {
+                        // Clicking outside leaves the existing crop box undisturbed.
+                        drop(draft);
+                        self.local_drag.set(None);
+                        self.local_before.take();
+                        return false;
+                    }
+                } else {
+                    draft.rect = Some([p[0], p[1], 0., 0.]);
+                }
+            } else if hit.is_none() && tool == "transform" {
+                // Dragging anywhere inside the transform quad moves it cleanly.
+                if let Some(corners) = draft.corners {
+                    if point_in_quad(p, corners) {
+                        hit = Some(4);
+                    } else {
+                        drop(draft);
+                        self.local_drag.set(None);
+                        self.local_before.take();
+                        return false;
+                    }
+                }
             }
             self.local_handle.set(hit);
-            if hit.is_none() && draft.tool != "region" {
-                draft.rect = Some([p[0], p[1], 0., 0.]);
-            }
         } else if tool == "freehand" {
             if self.tool_choice_index(tool, "Path") == 0 {
                 draft.points.clear();
@@ -952,9 +1044,6 @@ impl Workspace {
         let Some(start) = self.local_drag.get() else {
             return;
         };
-        if ["crop", "rotate", "transform"].contains(&self.local.borrow().tool) {
-            p = self.snap_to_guides(p);
-        }
         let mut draft = self.local.borrow_mut();
         if draft.tool == "crop" {
             if let Some(d) = self.tabs.borrow().active().and_then(|t| t.dimensions()) {
@@ -967,12 +1056,74 @@ impl Workspace {
         draft.cursor = Some(p);
         if draft.setting_source {
             draft.source = Some(p);
-        } else if self.local_handle.get() == Some(8) {
-            if let Some(i) = draft.selected_guide {
-                let (horizontal, value) = &mut draft.guides[i];
-                *value = p[usize::from(*horizontal)];
-            }
         } else if draft.tool == "transform" {
+            let is_affine = self.tool_choice_index("transform", "Transform") == 0;
+            if is_affine {
+                // Affine on-canvas direct manipulation:
+                // handle 0..4 = scale around center, handle 4 = translate, handle 5 = rotate around center
+                let before_nums = self
+                    .local_before
+                    .borrow()
+                    .as_ref()
+                    .map(|b| b.numbers.clone())
+                    .unwrap_or_default();
+                let before_val = |name: &str, fallback: f64| {
+                    before_nums
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map_or(fallback, |(_, v)| *v)
+                };
+                let orig_corners = self.local_before.borrow().as_ref().and_then(|b| b.corners);
+                let handle = self.local_handle.get().unwrap_or(4);
+                drop(draft);
+                if let Some(orig) = orig_corners {
+                    let center = corner_center(orig);
+                    self.geometry_initializing.set(true);
+                    if handle == 4 {
+                        let tx = before_val("Translate x", 0.) + (p[0] - start[0]);
+                        let ty = before_val("Translate y", 0.) + (p[1] - start[1]);
+                        if let Some(s) = self.tool_spin("transform", "Translate x") {
+                            s.set_value(tx);
+                        }
+                        if let Some(s) = self.tool_spin("transform", "Translate y") {
+                            s.set_value(ty);
+                        }
+                    } else if handle == 5 {
+                        let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+                        let a1 = (p[1] - center[1]).atan2(p[0] - center[0]);
+                        let mut delta_deg = (a1 - a0).to_degrees();
+                        while delta_deg > 180. {
+                            delta_deg -= 360.;
+                        }
+                        while delta_deg < -180. {
+                            delta_deg += 360.;
+                        }
+                        let rot =
+                            (before_val("Rotation (degrees)", 0.) + delta_deg).clamp(-180., 180.);
+                        if let Some(s) = self.tool_spin("transform", "Rotation (degrees)") {
+                            s.set_value(rot);
+                        }
+                    } else if handle < 4 {
+                        let d0 = ((start[0] - center[0]).hypot(start[1] - center[1])).max(1.);
+                        let d1 = ((p[0] - center[0]).hypot(p[1] - center[1])).max(1.);
+                        let ratio = (d1 / d0).clamp(0.05, 10.);
+                        let sx = (before_val("Scale x (%)", 100.) * ratio).clamp(5., 1000.);
+                        let sy = (before_val("Scale y (%)", 100.) * ratio).clamp(5., 1000.);
+                        if let Some(s) = self.tool_spin("transform", "Scale x (%)") {
+                            s.set_value(sx);
+                        }
+                        if let Some(s) = self.tool_spin("transform", "Scale y (%)") {
+                            s.set_value(sy);
+                        }
+                    }
+                    self.sync_affine_quick_sliders();
+                    self.geometry_initializing.set(false);
+                    self.read_local_numbers("transform");
+                    self.update_geometry_preview();
+                    self.update_geometry_actions();
+                }
+                return;
+            }
             if let Some(handle) = self.local_handle.get() {
                 if let Some(corners) = draft.corners.as_mut() {
                     if handle < 4 {
@@ -995,25 +1146,42 @@ impl Workspace {
                     .as_ref()
                     .and_then(|d| d.rect)
                     .unwrap_or([start[0], start[1], 0., 0.]);
-                let mut edges = [old[0], old[1], old[0] + old[2], old[1] + old[3]];
-                if [0, 6, 7].contains(&handle) {
-                    edges[0] = p[0];
+                if handle == 8 {
+                    // Move entire crop box clamped inside canvas bounds
+                    let dims = self
+                        .tabs
+                        .borrow()
+                        .active()
+                        .and_then(|t| t.dimensions())
+                        .map(|[w, h]| [f64::from(w), f64::from(h)]);
+                    let mut nx = old[0] + (p[0] - start[0]);
+                    let mut ny = old[1] + (p[1] - start[1]);
+                    if let Some([cw, ch]) = dims {
+                        nx = nx.clamp(0., (cw - old[2]).max(0.));
+                        ny = ny.clamp(0., (ch - old[3]).max(0.));
+                    }
+                    draft.rect = Some([nx, ny, old[2], old[3]]);
+                } else {
+                    let mut edges = [old[0], old[1], old[0] + old[2], old[1] + old[3]];
+                    if [0, 6, 7].contains(&handle) {
+                        edges[0] = p[0];
+                    }
+                    if [0, 1, 2].contains(&handle) {
+                        edges[1] = p[1];
+                    }
+                    if [2, 3, 4].contains(&handle) {
+                        edges[2] = p[0];
+                    }
+                    if [4, 5, 6].contains(&handle) {
+                        edges[3] = p[1];
+                    }
+                    draft.rect = Some([
+                        edges[0].min(edges[2]),
+                        edges[1].min(edges[3]),
+                        (edges[2] - edges[0]).abs().max(1.),
+                        (edges[3] - edges[1]).abs().max(1.),
+                    ]);
                 }
-                if [0, 1, 2].contains(&handle) {
-                    edges[1] = p[1];
-                }
-                if [2, 3, 4].contains(&handle) {
-                    edges[2] = p[0];
-                }
-                if [4, 5, 6].contains(&handle) {
-                    edges[3] = p[1];
-                }
-                draft.rect = Some([
-                    edges[0].min(edges[2]),
-                    edges[1].min(edges[3]),
-                    (edges[2] - edges[0]).abs(),
-                    (edges[3] - edges[1]).abs(),
-                ]);
             } else {
                 let mut delta = [p[0] - start[0], p[1] - start[1]];
                 if draft.tool == "marquee"
@@ -1035,7 +1203,7 @@ impl Workspace {
                     (b[1] - a[1]).abs(),
                 ]);
             }
-            if draft.tool == "crop" {
+            if draft.tool == "crop" && self.local_handle.get() != Some(8) {
                 if let Some(r) = draft.rect.and_then(|r| self.crop_preview(r)) {
                     draft.rect = Some(r);
                 }
@@ -1054,6 +1222,7 @@ impl Workspace {
         }
         drop(draft);
         self.sync_local_numbers();
+        self.update_geometry_preview();
         self.update_local_overlay();
     }
 
@@ -1069,13 +1238,27 @@ impl Workspace {
         if draft.tool == "freehand" && self.tool_choice_index("freehand", "Path") == 0 {
             self.local.borrow_mut().closed = true;
         }
+        if draft.tool == "crop" && draft.rect.is_some_and(|r| r[2] < 1. || r[3] < 1.) {
+            // A stray click without dragging must not collapse an active/full-frame crop to 0x0.
+            if let Some(before) = self.local_before.take() {
+                self.local.replace(before);
+                self.sync_local_numbers();
+                self.update_geometry_preview();
+                self.update_geometry_actions();
+                self.update_local_overlay();
+                return;
+            }
+        }
         self.local_before.take();
-        match draft.tool {
-            "crop" | "rotate" | "transform" => self.finish_geometry_gesture(draft.tool, true),
-            _ => {}
+        // NEVER auto-commit geometry on pointer release! Keep Crop, Straighten,
+        // and Transform visibly staged with handles until the user explicitly
+        // clicks Apply or presses Enter.
+        if matches!(draft.tool, "crop" | "rotate" | "transform") {
+            self.update_geometry_preview();
+            self.update_geometry_actions();
+            self.update_local_overlay();
         }
         self.render_path_rows();
-        self.refresh_guide_list();
         if ["marquee", "contiguous"].contains(&draft.tool)
             || draft.tool == "freehand" && self.tool_choice_index("freehand", "Path") == 0
         {
@@ -1119,6 +1302,77 @@ impl Workspace {
     pub(super) fn local_motion(&self, point: [f64; 2]) {
         if let Some(p) = self.image_point(point) {
             self.local.borrow_mut().cursor = Some(p);
+            // Set responsive native OS hover cursors for Crop & Transform handles
+            let tool = self.active_tool.get();
+            if !self.viewer.get() && (tool == "crop" || tool == "transform") {
+                let factor = self.tabs.borrow().active().map_or(1., |t| {
+                    t.view().factor(
+                        t.dimensions().unwrap_or([1, 1]),
+                        [
+                            f64::from(self.canvas.width()),
+                            f64::from(self.canvas.height()),
+                        ],
+                        self.canvas.scale_factor(),
+                    )
+                });
+                let draft = self.local.borrow();
+                let cursor_name = if tool == "crop" {
+                    if let Some(r) = draft.rect {
+                        let handles = rect_handles(r);
+                        match handles.iter().position(|h| {
+                            (h[0] - p[0]).abs() * factor <= 14.
+                                && (h[1] - p[1]).abs() * factor <= 14.
+                        }) {
+                            Some(0 | 4) => Some("nwse-resize"),
+                            Some(2 | 6) => Some("nesw-resize"),
+                            Some(1 | 5) => Some("ns-resize"),
+                            Some(3 | 7) => Some("ew-resize"),
+                            None if p[0] >= r[0]
+                                && p[0] <= r[0] + r[2]
+                                && p[1] >= r[1]
+                                && p[1] <= r[1] + r[3] =>
+                            {
+                                Some("grab")
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(corners) = draft.corners {
+                    let is_affine = self.tool_choice_index("transform", "Transform") == 0;
+                    let mut pts = corners.to_vec();
+                    pts.push(corner_center(corners));
+                    if is_affine {
+                        pts.push(affine_rotate_handle(corners, factor));
+                    }
+                    match pts.iter().position(|h| {
+                        (h[0] - p[0]).abs() * factor <= 14. && (h[1] - p[1]).abs() * factor <= 14.
+                    }) {
+                        Some(0..=3) => Some("crosshair"),
+                        Some(4) => Some("grab"),
+                        Some(5) => Some("grab"),
+                        None if point_in_quad(p, corners) => Some("grab"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                drop(draft);
+                if let Some(name) = cursor_name {
+                    self.canvas.set_cursor_from_name(Some(name));
+                } else {
+                    let wipe_pos = self
+                        .tabs
+                        .borrow()
+                        .active()
+                        .filter(|t| t.comparison == 2 && t.before.is_some())
+                        .map(|t| t.wipe);
+                    if !wipe_pos.is_some_and(|w| self.wipe_hit(point, w)) {
+                        self.canvas.set_cursor(None);
+                    }
+                }
+            }
             self.update_local_overlay();
         }
     }
@@ -1151,24 +1405,46 @@ impl Workspace {
             self.select_local();
             return true;
         }
-        if key == gdk::Key::Return && ["crop", "rotate"].contains(&self.active_tool.get()) {
-            if let Some(panel) = self.tool_pages.child_by_name(self.active_tool.get()) {
-                let label = if self.active_tool.get() == "crop" {
-                    "Apply crop"
-                } else {
-                    "Apply straighten"
-                };
-                if let Some(button) = widgets(&panel)
-                    .into_iter()
-                    .filter_map(|w| w.downcast::<gtk::Button>().ok())
-                    .find(|b| b.label().as_deref() == Some(label) && b.is_sensitive())
-                {
-                    button.emit_clicked();
-                    return true;
+        if key == gdk::Key::Return
+            && ["crop", "rotate", "resize", "transform"].contains(&self.active_tool.get())
+            && self.apply_geometry_for_replacement()
+        {
+            return true;
+        }
+        if state.is_empty() && self.active_tool.get() == "crop" {
+            if key == gdk::Key::o || key == gdk::Key::O {
+                if let Some(panel) = self.tool_pages.child_by_name("crop") {
+                    if let Some(dd) = widgets(&panel).into_iter().find_map(|w| {
+                        w.downcast::<gtk::DropDown>()
+                            .ok()
+                            .filter(|d| d.tooltip_text().as_deref() == Some("Crop guides"))
+                    }) {
+                        dd.set_selected((dd.selected() + 1) % 5);
+                        self.update_local_overlay();
+                        return true;
+                    }
+                }
+            }
+            if key == gdk::Key::x || key == gdk::Key::X {
+                if let Some(panel) = self.tool_pages.child_by_name("crop") {
+                    if let Some(btn) = widgets(&panel).into_iter().find_map(|w| {
+                        w.downcast::<gtk::ToggleButton>()
+                            .ok()
+                            .filter(|b| b.widget_name() == "crop-swap-button")
+                    }) {
+                        btn.set_active(!btn.is_active());
+                        return true;
+                    }
                 }
             }
         }
         if key == gdk::Key::Escape {
+            let tool = self.active_tool.get();
+            if ["crop", "rotate", "resize", "transform"].contains(&tool)
+                && self.cancel_geometry_values(tool)
+            {
+                return true;
+            }
             if self.cancel_local() {
                 return true;
             }
@@ -1192,29 +1468,26 @@ impl Workspace {
             }
         }
         let perspective = self.tool_choice_index("transform", "Transform") == 1;
-        let navigate = self.active_tool.get() == "navigate";
         let mut draft = self.local.borrow_mut();
         if key == gdk::Key::Return && draft.tool == "freehand" {
             draft.closed = true;
         } else if key == gdk::Key::BackSpace && draft.tool == "freehand" {
             draft.points.pop();
             draft.closed = false;
-        } else if key == gdk::Key::Delete && navigate && draft.selected_guide.is_some() {
-            let i = draft.selected_guide.take().unwrap();
-            draft.guides.remove(i);
         } else if key == gdk::Key::Tab
             && (draft.rect.is_some() || perspective && draft.corners.is_some())
         {
             let n = if draft.tool == "transform" { 5 } else { 8 };
             self.local_handle
                 .set(Some((self.local_handle.get().unwrap_or(n - 1) + 1) % n));
-        } else if matches!(
-            key,
-            gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
-        ) && (draft.rect.is_some()
-            || perspective && draft.corners.is_some()
-            || draft.cursor.is_some() && self.active_tool.get() == "sampler"
-            || navigate && draft.selected_guide.is_some())
+        } else if !state.contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(
+                key,
+                gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+            )
+            && (draft.rect.is_some()
+                || perspective && draft.corners.is_some()
+                || draft.cursor.is_some() && self.active_tool.get() == "sampler")
         {
             if matches!(draft.tool, "crop" | "rotate" | "transform") {
                 self.stage_geometry();
@@ -1240,10 +1513,7 @@ impl Workspace {
             } else {
                 0.
             };
-            if let Some(i) = draft.selected_guide.filter(|_| navigate) {
-                let (horizontal, value) = &mut draft.guides[i];
-                *value += if *horizontal { dy } else { dx };
-            } else if let Some(corners) = &mut draft.corners {
+            if let Some(corners) = &mut draft.corners {
                 let handle = self.local_handle.get().unwrap_or(4);
                 for (i, corner) in corners.iter_mut().enumerate() {
                     if handle == 4 || handle == i {
@@ -1283,7 +1553,6 @@ impl Workspace {
         drop(draft);
         self.sync_local_numbers();
         self.render_path_rows();
-        self.refresh_guide_list();
         self.update_local_overlay();
         true
     }
@@ -1308,60 +1577,6 @@ impl Workspace {
         cr.rectangle(0., 0., size[0], size[1]);
         cr.clip();
         cr.set_line_width(1.);
-        cr.set_source_rgba(0.05, 0.06, 0.08, 0.95);
-        if draft.rulers {
-            cr.rectangle(0., 0., size[0], 20.);
-            cr.rectangle(0., 0., 20., size[1]);
-            let _ = cr.fill();
-            cr.set_source_rgb(0.85, 0.85, 0.85);
-            let step = 10f64.powf((70. / f).log10().ceil()).max(1.);
-            for axis in 0..2 {
-                let origin = rect[axis];
-                let start = ((20. - origin) / f / step).floor() as i64;
-                let end = ((size[axis] - origin) / f / step).ceil() as i64;
-                for i in start..end.min(start + 100) {
-                    let p = origin + i as f64 * step * f;
-                    if axis == 0 {
-                        cr.move_to(p, 19.);
-                        cr.line_to(p, 14.);
-                        cr.move_to(p + 2., 11.);
-                    } else {
-                        cr.move_to(19., p);
-                        cr.line_to(14., p);
-                        cr.move_to(1., p - 2.);
-                    }
-                    let _ = cr.show_text(&format!("{}", (i as f64 * step) as i64));
-                }
-            }
-            let _ = cr.stroke();
-        }
-        if self.show_grid.get() {
-            cr.set_source_rgba(0.75, 0.8, 0.85, 0.45);
-            for i in 1..4 {
-                let x = rect[0] + rect[2] * f64::from(i) / 4.;
-                let y = rect[1] + rect[3] * f64::from(i) / 4.;
-                cr.move_to(x, rect[1]);
-                cr.line_to(x, rect[1] + rect[3]);
-                cr.move_to(rect[0], y);
-                cr.line_to(rect[0] + rect[2], y);
-            }
-            let _ = cr.stroke();
-        }
-        cr.set_source_rgb(0.5, 0.8, 1.);
-        cr.set_dash(&[5., 3.], 0.);
-        for (horizontal, position) in draft.guides.iter().filter(|_| self.show_guides.get()) {
-            if *horizontal {
-                let y = map([0., *position])[1];
-                cr.move_to(0., y);
-                cr.line_to(size[0], y);
-            } else {
-                let x = map([*position, 0.])[0];
-                cr.move_to(x, 0.);
-                cr.line_to(x, size[1]);
-            }
-        }
-        let _ = cr.stroke();
-        cr.set_dash(&[], 0.);
         for (i, p) in draft.pins.iter().enumerate() {
             let p = map(*p);
             crosshair(cr, p, 8.);
@@ -1369,22 +1584,84 @@ impl Workspace {
             let _ = cr.show_text(&format!("P{} · no sample data", i + 1));
         }
         if draft.tool == self.active_tool.get() || draft.tool == "region" {
+            // Straighten 32px viewport-aligned leveling grid when angle != 0 or dragging horizon
+            if draft.tool == "rotate"
+                && (self.tool_value("rotate", "Angle (degrees)").abs() > 1e-4
+                    || self.local_drag.get().is_some())
+            {
+                cr.set_line_width(1.);
+                cr.set_source_rgba(1., 1., 1., 0.22);
+                let step = 32.;
+                let mut gx = (rect[0] % step).abs();
+                while gx < size[0] {
+                    cr.move_to(gx.floor() + 0.5, 0.);
+                    cr.line_to(gx.floor() + 0.5, size[1]);
+                    gx += step;
+                }
+                let mut gy = (rect[1] % step).abs();
+                while gy < size[1] {
+                    cr.move_to(0., gy.floor() + 0.5);
+                    cr.line_to(size[0], gy.floor() + 0.5);
+                    gy += step;
+                }
+                let _ = cr.stroke();
+            }
             if let Some(corners) = draft.corners {
-                let p = map(corners[0]);
-                cr.move_to(p[0], p[1]);
+                let is_perspective = self.tool_choice_index("transform", "Transform") == 1;
+                // Draw subtle 4x4 interior mesh for Perspective (or 2x2 center cross for Affine)
+                let divisions = if is_perspective { 4 } else { 2 };
+                cr.set_line_width(1.);
+                cr.set_source_rgba(1., 1., 1., 0.32);
+                for k in 1..divisions {
+                    let t = f64::from(k) / f64::from(divisions);
+                    let top = lerp2(corners[0], corners[1], t);
+                    let bot = lerp2(corners[3], corners[2], t);
+                    let a = map(top);
+                    let b = map(bot);
+                    cr.move_to(a[0], a[1]);
+                    cr.line_to(b[0], b[1]);
+                    let left = lerp2(corners[0], corners[3], t);
+                    let right = lerp2(corners[1], corners[2], t);
+                    let c = map(left);
+                    let d = map(right);
+                    cr.move_to(c[0], c[1]);
+                    cr.line_to(d[0], d[1]);
+                }
+                let _ = cr.stroke();
+
+                // Outer transform quad frame
+                let p0 = map(corners[0]);
+                cr.move_to(p0[0], p0[1]);
                 for corner in corners.iter().skip(1) {
                     let p = map(*corner);
                     cr.line_to(p[0], p[1]);
                 }
                 cr.close_path();
                 dual_stroke(cr);
-                if self.tool_choice_index("transform", "Transform") == 1 {
-                    for p in corners.into_iter().chain([corner_center(corners)]) {
-                        let p = map(p);
-                        cr.rectangle(p[0] - 6., p[1] - 6., 12., 12.);
-                        dual_stroke(cr);
-                    }
+
+                // Affine top rotation lollipop handle
+                if !is_perspective {
+                    let top_mid = map(lerp2(corners[0], corners[1], 0.5));
+                    let rot_pt = map(affine_rotate_handle(corners, f));
+                    cr.set_line_width(1.5);
+                    cr.set_source_rgba(0., 0., 0., 0.7);
+                    cr.move_to(top_mid[0], top_mid[1]);
+                    cr.line_to(rot_pt[0], rot_pt[1]);
+                    let _ = cr.stroke();
+                    cr.set_line_width(1.);
+                    cr.set_source_rgba(1., 1., 1., 0.92);
+                    cr.move_to(top_mid[0], top_mid[1]);
+                    cr.line_to(rot_pt[0], rot_pt[1]);
+                    let _ = cr.stroke();
+                    draw_anchor_pin(cr, rot_pt, self.local_handle.get() == Some(5), true);
                 }
+
+                // 4 interactive corner anchor pins + center move handle (BOTH Affine & Perspective!)
+                for (idx, pt) in corners.into_iter().enumerate() {
+                    draw_anchor_pin(cr, map(pt), self.local_handle.get() == Some(idx), false);
+                }
+                let center_pt = map(corner_center(corners));
+                draw_center_pin(cr, center_pt, self.local_handle.get() == Some(4));
             }
             if let Some(r) = draft.rect {
                 let r = if draft.tool == "crop" {
@@ -1394,11 +1671,14 @@ impl Workspace {
                 };
                 let a = map([r[0], r[1]]);
                 let b = map([r[0] + r[2], r[1] + r[3]]);
+                let w_px = (b[0] - a[0]).max(0.);
+                let h_px = (b[1] - a[1]).max(0.);
                 if draft.tool == "crop" {
-                    cr.set_source_rgba(0., 0., 0., 0.6);
+                    // 62% dark outer scrim keeping focus sharply on the framed crop area
+                    cr.set_source_rgba(0., 0., 0., 0.62);
                     cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
                     cr.rectangle(0., 0., size[0], size[1]);
-                    cr.rectangle(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+                    cr.rectangle(a[0], a[1], w_px, h_px);
                     let _ = cr.fill();
                     cr.set_fill_rule(gtk::cairo::FillRule::Winding);
                 }
@@ -1413,57 +1693,152 @@ impl Workspace {
                     cr.arc(0., 0., 1., 0., std::f64::consts::TAU);
                     let _ = cr.restore();
                 } else {
-                    cr.rectangle(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+                    cr.rectangle(a[0], a[1], w_px, h_px);
                 }
                 dual_stroke(cr);
-                if draft.tool == "crop" && self.tool_choice_index("crop", "Crop guides") != 2 {
-                    cr.set_source_rgba(1., 1., 1., 0.65);
-                    let divisions = if self.tool_choice_index("crop", "Crop guides") == 1 {
-                        [0.382, 0.618]
-                    } else {
-                        [1. / 3., 2. / 3.]
-                    };
-                    for v in divisions {
-                        cr.move_to(a[0] + (b[0] - a[0]) * v, a[1]);
-                        cr.line_to(a[0] + (b[0] - a[0]) * v, b[1]);
-                        cr.move_to(a[0], a[1] + (b[1] - a[1]) * v);
-                        cr.line_to(b[0], a[1] + (b[1] - a[1]) * v);
+                if draft.tool == "crop" {
+                    // All 5 Crop Guide modes: 0=Rule of thirds, 1=Golden ratio, 2=Diagonal, 3=Center cross, 4=Off
+                    let guide_mode = self.tool_choice_index("crop", "Crop guides");
+                    if guide_mode != 4 && w_px > 12. && h_px > 12. {
+                        cr.set_line_width(1.);
+                        cr.set_source_rgba(1., 1., 1., 0.58);
+                        match guide_mode {
+                            0 | 1 => {
+                                let divisions = if guide_mode == 1 {
+                                    [0.382, 0.618]
+                                } else {
+                                    [1. / 3., 2. / 3.]
+                                };
+                                for v in divisions {
+                                    let x = (a[0] + w_px * v).floor() + 0.5;
+                                    let y = (a[1] + h_px * v).floor() + 0.5;
+                                    cr.move_to(x, a[1]);
+                                    cr.line_to(x, b[1]);
+                                    cr.move_to(a[0], y);
+                                    cr.line_to(b[0], y);
+                                }
+                            }
+                            2 => {
+                                cr.move_to(a[0], a[1]);
+                                cr.line_to(b[0], b[1]);
+                                cr.move_to(b[0], a[1]);
+                                cr.line_to(a[0], b[1]);
+                            }
+                            3 => {
+                                let mx = (a[0] + w_px * 0.5).floor() + 0.5;
+                                let my = (a[1] + h_px * 0.5).floor() + 0.5;
+                                cr.move_to(mx, a[1]);
+                                cr.line_to(mx, b[1]);
+                                cr.move_to(a[0], my);
+                                cr.line_to(b[0], my);
+                            }
+                            _ => {}
+                        }
+                        let _ = cr.stroke();
                     }
-                    let _ = cr.stroke();
-                }
-                for (i, p) in rect_handles(r).iter().enumerate() {
-                    let p = map(*p);
-                    cr.rectangle(p[0] - 6., p[1] - 6., 12., 12.);
-                    cr.set_source_rgb(
-                        if self.local_handle.get() == Some(i) {
-                            0.5
+                    // Pro studio L-shaped 16px corner brackets + 18px centered edge bars
+                    let arm = 16.0_f64.min(w_px * 0.25).min(h_px * 0.25).max(5.);
+                    let edge_arm = 9.0_f64.min(w_px * 0.2).min(h_px * 0.2).max(4.);
+                    let draw_crop_handles = |cr: &gtk::cairo::Context, width: f64| {
+                        cr.set_line_width(width);
+                        cr.set_line_cap(gtk::cairo::LineCap::Square);
+                        // TL
+                        cr.move_to(a[0], a[1] + arm);
+                        cr.line_to(a[0], a[1]);
+                        cr.line_to(a[0] + arm, a[1]);
+                        // TR
+                        cr.move_to(b[0] - arm, a[1]);
+                        cr.line_to(b[0], a[1]);
+                        cr.line_to(b[0], a[1] + arm);
+                        // BR
+                        cr.move_to(b[0], b[1] - arm);
+                        cr.line_to(b[0], b[1]);
+                        cr.line_to(b[0] - arm, b[1]);
+                        // BL
+                        cr.move_to(a[0] + arm, b[1]);
+                        cr.line_to(a[0], b[1]);
+                        cr.line_to(a[0], b[1] - arm);
+                        // Mid-edge grab bars (T, R, B, L)
+                        let mx = (a[0] + b[0]) * 0.5;
+                        let my = (a[1] + b[1]) * 0.5;
+                        cr.move_to(mx - edge_arm, a[1]);
+                        cr.line_to(mx + edge_arm, a[1]);
+                        cr.move_to(mx - edge_arm, b[1]);
+                        cr.line_to(mx + edge_arm, b[1]);
+                        cr.move_to(a[0], my - edge_arm);
+                        cr.line_to(a[0], my + edge_arm);
+                        cr.move_to(b[0], my - edge_arm);
+                        cr.line_to(b[0], my + edge_arm);
+                        let _ = cr.stroke();
+                    };
+                    cr.set_source_rgba(0., 0., 0., 0.85);
+                    draw_crop_handles(cr, 5.0);
+                    cr.set_source_rgb(0.96, 0.97, 0.98);
+                    draw_crop_handles(cr, 2.8);
+
+                    // Compact live dimension badge anchored cleanly inside top-left of crop rect
+                    let dim_text = format!("{} × {}", r[2].round() as u32, r[3].round() as u32);
+                    let badge_x = (a[0] + 8.).clamp(8., (size[0] - 96.).max(8.));
+                    let badge_y = (a[1] + 8.).clamp(8., (size[1] - 28.).max(8.));
+                    cr.set_source_rgba(0.08, 0.09, 0.10, 0.78);
+                    cr.rectangle(badge_x, badge_y, 82., 20.);
+                    let _ = cr.fill();
+                    cr.set_source_rgb(0.95, 0.96, 0.98);
+                    cr.move_to(badge_x + 7., badge_y + 14.);
+                    let _ = cr.show_text(&dim_text);
+                } else {
+                    for (i, p) in rect_handles(r).iter().enumerate() {
+                        let p = map(*p);
+                        let active = self.local_handle.get() == Some(i);
+                        let size = if active { 11. } else { 9. };
+                        let half = size / 2.;
+                        cr.rectangle(p[0] - half, p[1] - half, size, size);
+                        if active {
+                            cr.set_source_rgb(0.565, 0.694, 0.808);
                         } else {
-                            1.
-                        },
-                        0.8,
-                        1.,
-                    );
-                    let _ = cr.fill_preserve();
-                    cr.set_source_rgb(0., 0., 0.);
-                    let _ = cr.stroke();
+                            cr.set_source_rgb(0.925, 0.937, 0.953);
+                        }
+                        let _ = cr.fill_preserve();
+                        cr.set_line_width(1.25);
+                        cr.set_source_rgb(0.078, 0.086, 0.094);
+                        let _ = cr.stroke();
+                    }
                 }
             }
             if let Some(first) = draft.points.first() {
-                let first = map(*first);
-                cr.move_to(first[0], first[1]);
-                for point in draft.points.iter().skip(1) {
-                    let p = map(*point);
-                    cr.line_to(p[0], p[1]);
+                if draft.tool == "rotate" && self.local_drag.get().is_none() {
+                    // Hide static horizon line when not actively drawing one; canvas rotates live!
+                } else {
+                    let first = map(*first);
+                    cr.move_to(first[0], first[1]);
+                    for point in draft.points.iter().skip(1) {
+                        let p = map(*point);
+                        cr.line_to(p[0], p[1]);
+                    }
+                    if draft.closed {
+                        cr.close_path();
+                    }
+                    if draft.tool == "region" && draft.points.len() > 1 {
+                        let p = map(*draft.points.last().unwrap());
+                        cr.new_path();
+                        cr.rectangle(first[0], first[1], p[0] - first[0], p[1] - first[1]);
+                    }
+                    dual_stroke(cr);
+                    if draft.tool == "rotate" && draft.points.len() >= 2 {
+                        let last = map(*draft.points.last().unwrap());
+                        draw_anchor_pin(cr, first, true, false);
+                        draw_anchor_pin(cr, last, true, false);
+                        let deg = self.tool_value("rotate", "Angle (degrees)");
+                        let mx = (first[0] + last[0]) * 0.5;
+                        let my = (first[1] + last[1]) * 0.5 - 16.;
+                        cr.set_source_rgba(0.08, 0.09, 0.10, 0.85);
+                        cr.rectangle(mx - 28., my - 13., 56., 20.);
+                        let _ = cr.fill();
+                        cr.set_source_rgb(0.95, 0.96, 0.98);
+                        cr.move_to(mx - 21., my + 1.);
+                        let _ = cr.show_text(&format!("{deg:+.1}°"));
+                    }
                 }
-                if draft.closed {
-                    cr.close_path();
-                }
-                if draft.tool == "region" && draft.points.len() > 1 {
-                    let p = map(*draft.points.last().unwrap());
-                    cr.new_path();
-                    cr.rectangle(first[0], first[1], p[0] - first[0], p[1] - first[1]);
-                }
-                dual_stroke(cr);
             }
             if let Some(p) = draft.source {
                 crosshair(cr, map(p), 10.);
@@ -1485,23 +1860,33 @@ impl Workspace {
                 crosshair(cr, p, 6.);
             }
         }
-        if let Some(explanation) = draft.explanation(self.active_tool.get()) {
-            cr.set_source_rgba(0., 0., 0., 0.85);
-            cr.rectangle(24., size[1] - 28., 310., 24.);
+        if let Some(explanation) = draft
+            .explanation(self.active_tool.get())
+            .filter(|_| !matches!(draft.tool, "crop" | "rotate" | "transform"))
+        {
+            cr.set_source_rgba(0.11, 0.12, 0.13, 0.88);
+            cr.rectangle(20., size[1] - 28., 296., 22.);
             let _ = cr.fill();
-            cr.set_source_rgb(1., 1., 1.);
-            cr.move_to(30., size[1] - 11.);
+            cr.set_source_rgb(0.92, 0.93, 0.95);
+            cr.move_to(26., size[1] - 13.);
             let _ = cr.show_text(explanation);
         }
         let _ = cr.restore();
     }
 
-    pub(super) fn tool_spin(&self, id: &str, name: &str) -> Option<gtk::SpinButton> {
-        widgets(&self.tool_pages.child_by_name(id)?)
+    pub(super) fn geometry_draft_status(&self) -> Option<&'static str> {
+        let draft = self.local.borrow();
+        matches!(draft.tool, "crop" | "rotate" | "transform")
+            .then(|| draft.explanation(self.active_tool.get()))
+            .flatten()
+    }
+
+    pub(super) fn tool_spin(&self, id: &str, name: &str) -> Option<stepper::CenteredStepper> {
+        let panel = self.tool_pages.child_by_name(id)?;
+        widgets(&panel)
             .into_iter()
-            .find(|w| w.widget_name() == name)?
-            .downcast()
-            .ok()
+            .find(|w| w.widget_name() == name)
+            .and_then(|w| stepper::from_widget(&w))
     }
     pub(super) fn tool_choice_index(&self, id: &str, label: &str) -> u32 {
         self.tool_pages
@@ -1515,63 +1900,6 @@ impl Workspace {
             })
             .map_or(0, |d| d.selected())
     }
-    fn snap_to_guides(&self, mut point: [f64; 2]) -> [f64; 2] {
-        if !self.snap_guides.get() || !self.show_guides.get() {
-            return point;
-        }
-        let tabs = self.tabs.borrow();
-        let Some(tab) = tabs.active() else {
-            return point;
-        };
-        let Some(dimensions) = tab.dimensions() else {
-            return point;
-        };
-        let threshold = 6.
-            / tab.view().factor(
-                dimensions,
-                [
-                    f64::from(self.canvas.width()),
-                    f64::from(self.canvas.height()),
-                ],
-                self.canvas.scale_factor(),
-            );
-        let draft = self.local.borrow();
-        for (axis, coordinate) in point.iter_mut().enumerate() {
-            if let Some(nearest) = draft
-                .guides
-                .iter()
-                .filter(|(horizontal, _)| usize::from(*horizontal) == axis)
-                .map(|(_, position)| *position)
-                .filter(|position| (*position - *coordinate).abs() <= threshold)
-                .min_by(|a, b| (a - *coordinate).abs().total_cmp(&(b - *coordinate).abs()))
-            {
-                *coordinate = nearest;
-            }
-        }
-        point
-    }
-
-    fn guide_at(&self, point: [f64; 2]) -> Option<usize> {
-        if !self.show_guides.get() {
-            return None;
-        }
-        let p = self.image_point(point)?;
-        let tabs = self.tabs.borrow();
-        let tab = tabs.active()?;
-        let factor = tab.view().factor(
-            tab.dimensions()?,
-            [
-                f64::from(self.canvas.width()),
-                f64::from(self.canvas.height()),
-            ],
-            self.canvas.scale_factor(),
-        );
-        self.local
-            .borrow()
-            .guides
-            .iter()
-            .position(|(h, value)| (p[usize::from(*h)] - value).abs() * factor <= 4.)
-    }
     fn crop_preview(&self, r: [f64; 4]) -> Option<[f64; 4]> {
         let tabs = self.tabs.borrow();
         let session = tabs.active()?.session.as_ref()?;
@@ -1580,9 +1908,10 @@ impl Workspace {
             0 => None,
             1 => Some(f64::from(canvas.width) / f64::from(canvas.height)),
             2 => Some(1.),
-            3 => Some(1.5),
-            4 => Some(4. / 3.),
+            3 => Some(4. / 3.),
+            4 => Some(3. / 2.),
             5 => Some(16. / 9.),
+            6 => Some(5. / 4.),
             _ => Some(self.tool_value("crop", "Custom aspect")),
         };
         let swapped = self.tool_pages.child_by_name("crop").is_some_and(|p| {
@@ -1672,7 +2001,7 @@ impl Workspace {
         let page = widgets(&panel)
             .into_iter()
             .find(|w| w.widget_name() == "draft-path-page")
-            .and_then(|w| w.downcast::<gtk::SpinButton>().ok())
+            .and_then(|w| stepper::from_widget(&w))
             .map_or(0, |s| s.value_as_int().saturating_sub(1) as usize);
         for (i, point) in points.iter().enumerate().skip(page * 128).take(128) {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1728,10 +2057,7 @@ impl Workspace {
                 }
             });
         }
-        for spin in widgets(panel.upcast_ref())
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
-        {
+        for spin in stepper::steppers_in(panel.upcast_ref()) {
             let weak = Rc::downgrade(self);
             spin.connect_value_changed(move |spin| {
                 if let Some(ui) = weak.upgrade() {
@@ -1758,19 +2084,7 @@ impl Workspace {
                 }
             });
         }
-        if [
-            "crop",
-            "rotate",
-            "transform",
-            "brush",
-            "eraser",
-            "gradient",
-            "clone",
-            "heal",
-            "sampler",
-        ]
-        .contains(&id)
-        {
+        if ["brush", "eraser", "gradient", "clone", "heal", "sampler"].contains(&id) {
             panel.append(&body("Canvas marks are local drafts. Escape cancels; numeric fields share document coordinates. No image data is synthesized."));
         }
     }
@@ -1940,174 +2254,21 @@ impl Workspace {
                 set(name, value);
             }
             if id == "rotate" {
-                set(
-                    "Angle (degrees)",
-                    (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees(),
-                );
+                let mut deg = -(b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+                // Normalize to nearest horizontal OR vertical reference in [-45°, +45°]
+                while deg > 45. {
+                    deg -= 90.;
+                }
+                while deg < -45. {
+                    deg += 90.;
+                }
+                set("Angle (degrees)", deg.clamp(-45., 45.));
             }
         }
         self.geometry_initializing.set(false);
         self.update_geometry_actions();
     }
 
-    pub(super) fn show_guide_controls(self: &Rc<Self>) {
-        self.ensure_guides_popover();
-        self.image_guides.popup();
-    }
-
-    pub(super) fn navigation_instruments(self: &Rc<Self>, panel: &gtk::Box) {
-        let guides = gtk::Expander::builder()
-            .label("Guides")
-            .expanded(true)
-            .build();
-        guides.set_widget_name("session-guides-details");
-        let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        guides.set_child(Some(&fields));
-        panel.append(&guides);
-        let panel = &fields;
-        let orientation = tools::choice(panel, "Guide orientation", &["Vertical", "Horizontal"]);
-        let position = tools::number(panel, "Guide position (document px)", 0., 131072., 0., 1.);
-        for (label, setting) in [
-            ("Grid", &self.show_grid),
-            ("Guides", &self.show_guides),
-            ("Snap to guides", &self.snap_guides),
-        ] {
-            let toggle = tools::check(panel, label, setting.get());
-            let weak = Rc::downgrade(self);
-            toggle.connect_toggled(move |toggle| {
-                if let Some(ui) = weak.upgrade() {
-                    let setting = match label {
-                        "Grid" => &ui.show_grid,
-                        "Guides" => &ui.show_guides,
-                        _ => &ui.snap_guides,
-                    };
-                    setting.set(toggle.is_active());
-                    ui.update_local_overlay();
-                }
-            });
-        }
-        let rulers = tools::check(panel, "Session rulers / guides", false);
-        let weak = Rc::downgrade(self);
-        rulers.connect_toggled(move |c| {
-            if let Some(ui) = weak.upgrade() {
-                ui.local.borrow_mut().rulers = c.is_active();
-                ui.update_local_overlay();
-            }
-        });
-        let list = gtk::DropDown::from_strings(&["No session guides"]);
-        list.set_widget_name("session-guides");
-        panel.append(&list);
-        let weak = Rc::downgrade(self);
-        let selected_orientation = orientation.downgrade();
-        list.connect_selected_notify(move |d| {
-            if let Some(ui) = weak.upgrade() {
-                let guide = ui.local.borrow().guides.get(d.selected() as usize).copied();
-                ui.local.borrow_mut().selected_guide = guide.map(|_| d.selected() as usize);
-                if let Some((horizontal, value)) = guide {
-                    if let Some(spin) = ui.guide_position() {
-                        spin.set_value(value);
-                    }
-                    if let Some(orientation) = selected_orientation.upgrade() {
-                        orientation.set_selected(u32::from(horizontal));
-                    }
-                }
-            }
-        });
-        for label in [
-            "Add guide",
-            "Update selected guide",
-            "Remove selected guide",
-        ] {
-            let button = gtk::Button::with_label(label);
-            panel.append(&button);
-            let weak = Rc::downgrade(self);
-            let list = list.downgrade();
-            let position = position.downgrade();
-            let orientation = orientation.downgrade();
-            button.connect_clicked(move |_| {
-                if let (Some(ui), Some(list), Some(position), Some(orientation)) = (
-                    weak.upgrade(),
-                    list.upgrade(),
-                    position.upgrade(),
-                    orientation.upgrade(),
-                ) {
-                    position.update();
-                    if position.has_css_class("error") && label != "Remove selected guide" {
-                        return;
-                    }
-                    let horizontal = orientation.selected() == 1;
-                    let value = position.value();
-                    let mut draft = ui.local.borrow_mut();
-                    let selected = list.selected() as usize;
-                    match label {
-                        "Add guide" if draft.guides.len() < 128 => {
-                            draft.guides.push((horizontal, value));
-                            draft.selected_guide = Some(draft.guides.len() - 1);
-                        }
-                        "Update selected guide" if selected < draft.guides.len() => {
-                            draft.guides[selected] = (horizontal, value);
-                            draft.selected_guide = Some(selected);
-                        }
-                        "Remove selected guide" if selected < draft.guides.len() => {
-                            draft.guides.remove(selected);
-                            draft.selected_guide = None;
-                        }
-                        _ => {}
-                    }
-                    drop(draft);
-                    ui.refresh_guide_list();
-                    ui.update_local_overlay();
-                }
-            });
-        }
-        tools::unavailable(
-            panel,
-            "Store guides in document",
-            "The document contract has no guide fields. Guides are session-only and are not saved or undoable.",
-        );
-    }
-
-    fn guide_position(&self) -> Option<gtk::SpinButton> {
-        widgets(&self.image_guides.popover()?.child()?)
-            .into_iter()
-            .find(|w| w.widget_name() == "Guide position (document px)")?
-            .downcast()
-            .ok()
-    }
-
-    pub(super) fn refresh_guide_list(&self) {
-        let Some(panel) = self.image_guides.popover().and_then(|p| p.child()) else {
-            return;
-        };
-        let Some(list) = widgets(&panel)
-            .into_iter()
-            .find(|w| w.widget_name() == "session-guides")
-            .and_then(|w| w.downcast::<gtk::DropDown>().ok())
-        else {
-            return;
-        };
-        let draft = self.local.borrow();
-        let labels = draft
-            .guides
-            .iter()
-            .enumerate()
-            .map(|(i, (h, p))| {
-                format!(
-                    "Guide {} · {} {} px",
-                    i + 1,
-                    if *h { "Y" } else { "X" },
-                    numeric_text(*p, 2)
-                )
-            })
-            .collect::<Vec<_>>();
-        let selected = draft.selected_guide;
-        drop(draft);
-        list.set_model(Some(&gtk::StringList::new(
-            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-        )));
-        list.set_selected(selected.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
-        self.local.borrow_mut().selected_guide = selected;
-    }
     pub(super) fn sampler_markers(self: &Rc<Self>, panel: &gtk::Box) {
         let list = gtk::DropDown::from_strings(&[]);
         list.set_widget_name("sampler-coordinate-markers");
@@ -2157,13 +2318,86 @@ impl Workspace {
     }
 
     pub(super) fn comparison_controls(self: &Rc<Self>) {
+        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        group.add_css_class("linked");
+        group.add_css_class("comparison-control");
+        group.set_widget_name("comparison-control");
+
         let toggle = gtk::ToggleButton::with_label("Before / after");
         toggle.set_widget_name("comparison-toggle");
-        toggle.set_action_name(Some("win.wipe"));
         toggle.set_tooltip_text(Some(
-            "Opening / Current · drag the on-image handle; right-click it for orientation",
+            "Toggle Before / after split · drag divider anywhere, or hold \\ to peek",
         ));
-        self.options.append(&toggle);
+        let weak = Rc::downgrade(self);
+        toggle.connect_toggled(move |button| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.wipe_sync.get() {
+                    return;
+                }
+                let current = ui.tabs.borrow().active().map_or(0, |t| t.comparison);
+                let next = if button.is_active() {
+                    if current == 0 {
+                        2
+                    } else {
+                        current
+                    }
+                } else {
+                    0
+                };
+                ui.set_comparison_mode(next, None);
+            }
+        });
+        group.append(&toggle);
+
+        let mode_menu = gtk::MenuButton::new();
+        mode_menu.set_widget_name("comparison-mode-menu");
+        mode_menu.set_icon_name("pan-down-symbolic");
+        mode_menu.set_tooltip_text(Some("Before / after modes"));
+        let mode_pop = gtk::Popover::new();
+        mode_pop.add_css_class("comparison-menu");
+        let mode_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        mode_list.set_margin_top(4);
+        mode_list.set_margin_bottom(4);
+        mode_list.set_margin_start(4);
+        mode_list.set_margin_end(4);
+        for (label, target_mode, axis) in [
+            ("Off", 0u8, None),
+            ("Split Vertical", 2u8, Some(false)),
+            ("Split Horizontal", 2u8, Some(true)),
+            ("Full Before", 1u8, None),
+        ] {
+            let item = gtk::Button::with_label(label);
+            item.add_css_class("flat");
+            item.set_halign(gtk::Align::Fill);
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.);
+            }
+            let weak = Rc::downgrade(self);
+            let pop = mode_pop.downgrade();
+            item.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_comparison_mode(target_mode, axis);
+                }
+            });
+            mode_list.append(&item);
+        }
+        mode_list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let hint = gtk::Label::new(Some("Hold \\ to peek original"));
+        hint.add_css_class("dim-label");
+        hint.set_xalign(0.);
+        hint.set_margin_start(8);
+        hint.set_margin_end(8);
+        hint.set_margin_top(4);
+        hint.set_margin_bottom(4);
+        mode_list.append(&hint);
+        mode_pop.set_child(Some(&mode_list));
+        mode_menu.set_popover(Some(&mode_pop));
+        group.append(&mode_menu);
+        self.options.append(&group);
+
         let popover = gtk::Popover::new();
         let orientation = gtk::DropDown::from_strings(&["Vertical wipe", "Horizontal wipe"]);
         orientation.set_widget_name("wipe-orientation");
@@ -2223,6 +2457,76 @@ fn corner_center(corners: [[f64; 2]; 4]) -> [f64; 2] {
         corners.iter().map(|p| p[0]).sum::<f64>() / 4.,
         corners.iter().map(|p| p[1]).sum::<f64>() / 4.,
     ]
+}
+fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+/// Computes the top-center rotation lollipop handle for Affine Transform, positioned
+/// 26 screen pixels outward along the top edge's outward normal.
+fn affine_rotate_handle(corners: [[f64; 2]; 4], factor: f64) -> [f64; 2] {
+    let top_mid = lerp2(corners[0], corners[1], 0.5);
+    let dx = corners[1][0] - corners[0][0];
+    let dy = corners[1][1] - corners[0][1];
+    let len = dx.hypot(dy).max(1e-6);
+    // Outward normal for clockwise image quad (TL->TR goes +X, outward is -Y = [dy, -dx])
+    let nx = dy / len;
+    let ny = -dx / len;
+    let offset = 26. / factor.max(0.05);
+    [top_mid[0] + nx * offset, top_mid[1] + ny * offset]
+}
+fn point_in_quad(p: [f64; 2], q: [[f64; 2]; 4]) -> bool {
+    let mut sign = 0.0_f64;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        if cross.abs() < 1e-9 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross;
+        } else if (cross > 0.0) != (sign > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+fn draw_anchor_pin(cr: &gtk::cairo::Context, p: [f64; 2], active: bool, is_rotate: bool) {
+    let r = if active { 7.5 } else { 6.2 };
+    cr.arc(p[0], p[1], r, 0., std::f64::consts::TAU);
+    if is_rotate {
+        cr.set_source_rgb(0.35, 0.65, 0.96);
+    } else if active {
+        cr.set_source_rgb(0.565, 0.694, 0.808);
+    } else {
+        cr.set_source_rgb(0.95, 0.96, 0.98);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_line_width(1.6);
+    cr.set_source_rgb(0.07, 0.08, 0.09);
+    let _ = cr.stroke();
+    cr.arc(p[0], p[1], 1.8, 0., std::f64::consts::TAU);
+    cr.set_source_rgb(0.07, 0.08, 0.09);
+    let _ = cr.fill();
+}
+fn draw_center_pin(cr: &gtk::cairo::Context, p: [f64; 2], active: bool) {
+    let r = if active { 8.0 } else { 6.8 };
+    cr.arc(p[0], p[1], r, 0., std::f64::consts::TAU);
+    cr.set_source_rgba(0.08, 0.09, 0.11, 0.78);
+    let _ = cr.fill_preserve();
+    cr.set_line_width(1.5);
+    if active {
+        cr.set_source_rgb(0.565, 0.694, 0.808);
+    } else {
+        cr.set_source_rgb(0.95, 0.96, 0.98);
+    }
+    let _ = cr.stroke();
+    cr.set_line_width(1.2);
+    cr.move_to(p[0] - 3.5, p[1]);
+    cr.line_to(p[0] + 3.5, p[1]);
+    cr.move_to(p[0], p[1] - 3.5);
+    cr.line_to(p[0], p[1] + 3.5);
+    let _ = cr.stroke();
 }
 fn dual_stroke(cr: &gtk::cairo::Context) {
     cr.set_line_width(3.);
@@ -2326,8 +2630,6 @@ mod tests {
         let mut draft = LocalDraft {
             tool: "navigate",
             cursor: Some([7., 9.]),
-            rulers: true,
-            guides: vec![(true, 8.)],
             pins: vec![[7., 9.]],
             ..Default::default()
         };
@@ -2337,7 +2639,7 @@ mod tests {
         draft.rect = Some([1., 2., 20., 10.]);
         assert_eq!(
             draft.explanation("crop"),
-            Some("Geometry pending · Release to apply")
+            Some("Geometry staged · Enter to apply · Esc to cancel")
         );
         assert_eq!(draft.explanation("navigate"), None);
         draft.rect = None;

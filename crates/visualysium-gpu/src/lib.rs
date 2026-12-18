@@ -29,8 +29,10 @@ mod tests {
 }
 
 pub mod adapter;
+pub mod edit_engine;
 mod executor;
 pub mod readback;
 mod viewport;
+pub use edit_engine::VulkanEditEngine;
 pub use executor::{compute_probe, compute_probe_frame, ProbeOutput};
 pub use viewport::{FitPacker, PackedFit};

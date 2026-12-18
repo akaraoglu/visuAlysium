@@ -19,7 +19,9 @@ pub(crate) fn held_frame_remaining(painted_at: Instant, now: Instant) -> Duratio
 
 fn native_edit_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
-        return key.to_unicode().is_some_and(|c| c.is_ascii_digit())
+        return key
+            .to_unicode()
+            .is_some_and(|c| c.is_ascii_digit() && c != '0')
             || matches!(
                 key.to_lower(),
                 gdk::Key::a | gdk::Key::c | gdk::Key::v | gdk::Key::z
@@ -124,6 +126,83 @@ impl Workspace {
         });
     }
 
+    pub(super) fn pan_view(self: &Rc<Self>, delta: [f64; 2]) {
+        let size = [
+            f64::from(self.canvas.width()),
+            f64::from(self.canvas.height()),
+        ];
+        let scale = self.canvas.scale_factor();
+        let can_pan = self.tabs.borrow().active().is_some_and(|tab| {
+            !tab.view().fit
+                && tab
+                    .dimensions()
+                    .is_some_and(|d| tab.view().can_pan(d, size, scale))
+        });
+        if !can_pan {
+            return;
+        }
+        self.change_view(|v, d, size, scale| {
+            if !v.fit && v.can_pan(d, size, scale) {
+                v.pan_by(delta);
+            }
+        });
+    }
+
+    pub(super) fn back_to_browser(self: &Rc<Self>) -> bool {
+        match self.active_page() {
+            "editor" => {
+                if self.replacement_busy() {
+                    return false;
+                }
+                if self.window.is_fullscreen() {
+                    self.window.unfullscreen();
+                }
+                self.back_forward_mode.set(Some("editor"));
+                self.set_mode("browser");
+                true
+            }
+            "compare" => {
+                self.back_forward_mode.set(Some("compare"));
+                self.set_mode("browser");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn mouse_back(self: &Rc<Self>) {
+        match self.active_page() {
+            "browser" => {
+                self.back_forward_mode.set(None);
+                self.folder_history(-1);
+            }
+            "editor" | "compare" => {
+                self.back_to_browser();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn mouse_forward(self: &Rc<Self>) {
+        if !self.is_browser() {
+            return;
+        }
+        if let Some(mode) = self.back_forward_mode.take() {
+            match mode {
+                "editor" if self.tabs.borrow().active().is_some() => {
+                    self.set_mode("editor");
+                    return;
+                }
+                "compare" if self.has_comparison() => {
+                    self.set_mode("compare");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.folder_history(1);
+    }
+
     pub(super) fn dispatch_viewer_arrow(self: &Rc<Self>, key: gdk::Key) {
         let action = if key == gdk::Key::Left {
             "previous-image"
@@ -140,7 +219,7 @@ impl Workspace {
 
     pub(super) fn update_pointer_coordinates(&self) {
         let point = self.pointer.get().filter(|point| {
-            self.pages.visible_child_name().as_deref() == Some("editor")
+            self.is_single_view()
                 && self.canvas.is_mapped()
                 && self.canvas.contains(point[0], point[1])
         });
@@ -205,20 +284,6 @@ impl Workspace {
             }
             glib::Propagation::Proceed
         });
-        let weak = Rc::downgrade(self);
-        canvas_keys.connect_key_released(move |_, key, _, _| {
-            if matches!(
-                key,
-                gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
-            ) {
-                if let Some(ui) = weak
-                    .upgrade()
-                    .filter(|ui| ui.geometry_gesture.get().is_some())
-                {
-                    ui.finish_geometry_gesture(ui.active_tool.get(), true);
-                }
-            }
-        });
         self.canvas.add_controller(canvas_keys);
 
         let click = gtk::GestureClick::new();
@@ -228,10 +293,25 @@ impl Workspace {
         let pressed = double_click.clone();
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |_, count, x, y| {
-            pressed.set(
-                (count == 2 && weak.upgrade().is_some_and(|ui| ui.viewer.get()))
-                    .then_some((x as i32, y as i32)),
-            );
+            if count == 2 {
+                if let Some(ui) = weak.upgrade() {
+                    if !ui.viewer.get()
+                        && ui
+                            .tabs
+                            .borrow()
+                            .active()
+                            .is_some_and(|t| t.comparison == 2 && ui.wipe_hit([x, y], t.wipe))
+                    {
+                        ui.clear_comparison_drag();
+                        ui.wipe.set_value(50.);
+                        pressed.set(None);
+                        return;
+                    }
+                    pressed.set(ui.viewer.get().then_some((x as i32, y as i32)));
+                    return;
+                }
+            }
+            pressed.set(None);
         });
         let stopped = double_click.clone();
         click.connect_stopped(move |_| stopped.set(None));
@@ -300,10 +380,7 @@ impl Workspace {
             let Some(ui) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if key != gdk::Key::Escape
-                || !ui.viewer.get()
-                || ui.pages.visible_child_name().as_deref() != Some("editor")
-            {
+            if key != gdk::Key::Escape || !ui.viewer.get() || !ui.is_single_view() {
                 return glib::Propagation::Proceed;
             }
             let mut focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
@@ -331,7 +408,7 @@ impl Workspace {
             let Some(ui) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if ui.pages.visible_child_name().as_deref() != Some("browser") {
+            if !ui.is_browser() {
                 return glib::Propagation::Proceed;
             }
             let modifiers = state
@@ -376,6 +453,161 @@ impl Workspace {
             }
         });
         self.window.add_controller(browser_keys);
+        let mouse_nav = gtk::EventControllerLegacy::new();
+        mouse_nav.set_name(Some("window-mouse-nav"));
+        mouse_nav.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let pressed_nav_button = Rc::new(Cell::new(None::<u32>));
+        let weak = Rc::downgrade(self);
+        mouse_nav.connect_event(move |_, event| {
+            let Some(button) = event
+                .downcast_ref::<gdk::ButtonEvent>()
+                .map(|e| e.button())
+                .filter(|b| matches!(*b, 8 | 9))
+            else {
+                return glib::Propagation::Proceed;
+            };
+            match event.event_type() {
+                gdk::EventType::ButtonPress => {
+                    pressed_nav_button.set(Some(button));
+                    glib::Propagation::Stop
+                }
+                gdk::EventType::ButtonRelease => {
+                    if pressed_nav_button.take() == Some(button) {
+                        let weak = weak.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                // GTK4 on X11 only releases implicit pointer grabs on
+                                // ButtonRelease when a BUTTON1..5 modifier bit is set, so
+                                // buttons 8/9 leave the clicked widget grabbed/ACTIVE.
+                                // A synchronous invisible autohide popover grab triggers
+                                // GTK4's own gtk_window_maybe_revoke_implicit_grab,
+                                // resetting grab_widget to NULL and clearing ACTIVE state
+                                // before any frame paints while preserving pointer focus.
+                                let grab_reset = gtk::Popover::builder()
+                                    .autohide(true)
+                                    .has_arrow(false)
+                                    .can_focus(false)
+                                    .focusable(false)
+                                    .opacity(0.0)
+                                    .build();
+                                grab_reset.set_parent(&ui.window);
+                                grab_reset.popup();
+                                grab_reset.popdown();
+                                grab_reset.unparent();
+                                if button == 8 {
+                                    ui.mouse_back();
+                                } else {
+                                    ui.mouse_forward();
+                                }
+                            }
+                        });
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        self.window.add_controller(mouse_nav);
+        let weak = Rc::downgrade(self);
+        self.window.connect_is_active_notify(move |window| {
+            if !window.is_active() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.comparison_quick_overlay_release_now();
+                    let mut pace = ui.browser.arrow_pace.get();
+                    pace.clear();
+                    ui.browser.arrow_pace.set(pace);
+                }
+            }
+        });
+        let navigation_keys = gtk::EventControllerKey::new();
+        navigation_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        navigation_keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let mut focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
+            while let Some(w) = focus {
+                if w.is::<gtk::Popover>() {
+                    return glib::Propagation::Proceed;
+                }
+                focus = w.parent();
+            }
+            if editable_focus(&ui.window).is_some() {
+                return glib::Propagation::Proceed;
+            }
+            let modifiers = state
+                & (gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK);
+            match ui.active_page() {
+                "compare" => {
+                    if matches!(key, gdk::Key::p | gdk::Key::P) && modifiers.is_empty() {
+                        ui.compare_selected();
+                        return glib::Propagation::Stop;
+                    }
+                    if matches!(key, gdk::Key::Tab | gdk::Key::KP_Tab)
+                        && modifiers == gdk::ModifierType::CONTROL_MASK
+                    {
+                        ui.comparison_quick_overlay_press();
+                        return glib::Propagation::Stop;
+                    }
+                    if matches!(
+                        key,
+                        gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+                    ) && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !modifiers
+                            .intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
+                        && ui.comparison_key(key, state)
+                    {
+                        return glib::Propagation::Stop;
+                    }
+                }
+                "editor" => {
+                    if matches!(key, gdk::Key::p | gdk::Key::P) && modifiers.is_empty() {
+                        ui.compare_selected();
+                        return glib::Propagation::Stop;
+                    }
+                    if matches!(
+                        key,
+                        gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+                    ) && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !modifiers
+                            .intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
+                    {
+                        let step = if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
+                            128.
+                        } else {
+                            48.
+                        };
+                        let delta = match key {
+                            gdk::Key::Left => [step, 0.],
+                            gdk::Key::Right => [-step, 0.],
+                            gdk::Key::Up => [0., step],
+                            gdk::Key::Down => [0., -step],
+                            _ => [0., 0.],
+                        };
+                        ui.pan_view(delta);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(self);
+        navigation_keys.connect_key_released(move |_, key, _, _| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if matches!(key, gdk::Key::Tab | gdk::Key::KP_Tab) {
+                ui.comparison_quick_overlay_tab_released();
+            } else if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
+                ui.comparison_quick_overlay_release_now();
+            }
+        });
+        self.window.add_controller(navigation_keys);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
         let weak = Rc::downgrade(self);
@@ -391,7 +623,7 @@ impl Workspace {
                 }
                 focus = w.parent();
             }
-            if ui.pages.visible_child_name().as_deref() == Some("compare")
+            if ui.is_compare()
                 && editable_focus(&ui.window).is_none()
                 && ui.comparison_key(key, state)
             {
@@ -401,22 +633,17 @@ impl Workspace {
                 if ui.cancel_pending_numeric() {
                     return glib::Propagation::Stop;
                 }
-                if ui.pages.visible_child_name().as_deref() == Some("editor")
+                if ui.is_single_view()
                     && ["crop", "rotate", "resize", "transform"].contains(&ui.active_tool.get())
                     && ui.cancel_geometry_values(ui.active_tool.get())
                 {
                     return glib::Propagation::Stop;
                 }
-                if ui.window.is_fullscreen()
-                    && ui.pages.visible_child_name().as_deref() != Some("compare")
-                    && !ui.zoom_has_draft()
-                {
+                if ui.window.is_fullscreen() && !ui.is_compare() && !ui.zoom_has_draft() {
                     ui.window.unfullscreen();
                     return glib::Propagation::Stop;
                 }
-                if ui.pages.visible_child_name().as_deref() == Some("compare")
-                    && editable_focus(&ui.window).is_some()
-                {
+                if ui.is_compare() && editable_focus(&ui.window).is_some() {
                     ui.comparison.panes[ui.comparison.active.get()]
                         .canvas
                         .grab_focus();
@@ -430,19 +657,15 @@ impl Workspace {
                         }
                     }
                 }
-                if ui.pages.visible_child_name().as_deref() == Some("compare")
-                    && ui.comparison_escape()
-                {
+                if ui.is_compare() && ui.comparison_escape() {
                     return glib::Propagation::Stop;
                 }
-                if ui.pages.visible_child_name().as_deref() == Some("browser")
-                    && ui.browser.escape()
-                {
+                if ui.is_browser() && ui.browser.escape() {
                     return glib::Propagation::Stop;
                 }
                 // A hidden editor draft belongs to Editor. Escape on another
                 // screen must never cancel it or change document history.
-                if ui.pages.visible_child_name().as_deref() != Some("editor") {
+                if !ui.is_single_view() {
                     return glib::Propagation::Proceed;
                 }
                 if ui.cancel_selection() {
@@ -458,7 +681,7 @@ impl Workspace {
                     ui.cancel_draft();
                     return glib::Propagation::Stop;
                 }
-                if ui.drag_active.replace(false) {
+                if ui.drag_active.get() {
                     if ui.drag_wipe.get() {
                         ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
                     } else {
@@ -468,12 +691,17 @@ impl Workspace {
                             view.epoch += 1;
                         });
                     }
-                    ui.canvas.set_cursor_from_name(None);
+                    ui.clear_comparison_drag();
                     return glib::Propagation::Stop;
                 }
                 if ui.holding_before.get() {
                     ui.temporary_pan.set(false);
                     ui.hold_before(false);
+                    return glib::Propagation::Stop;
+                }
+                if !ui.viewer.get() && ui.tabs.borrow().active().is_some_and(|t| t.comparison != 0)
+                {
+                    ui.set_comparison_mode(0, None);
                     return glib::Propagation::Stop;
                 }
                 if ui.split.is_collapsed() && ui.split.shows_sidebar() {
@@ -490,8 +718,24 @@ impl Workspace {
             if editable_focus(&ui.window).is_some() && native_edit_key(key, modifiers) {
                 return glib::Propagation::Proceed;
             }
+            if modifiers.is_empty() {
+                match key {
+                    gdk::Key::Back => {
+                        ui.mouse_back();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Forward => {
+                        ui.mouse_forward();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::BackSpace if ui.back_to_browser() => {
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
             if modifiers.is_empty()
-                && ui.pages.visible_child_name().as_deref() == Some("editor")
+                && ui.is_single_view()
                 && matches!(key, gdk::Key::Left | gdk::Key::Right)
             {
                 if gtk::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|focus| {
@@ -502,7 +746,7 @@ impl Workspace {
                         || focus.is_ancestor(&ui.rail)
                         || focus.is_ancestor(&ui.inspector_pane)
                         || focus.is_ancestor(&ui.browser.filmstrip)
-                        || focus.is_ancestor(&ui.options_slot)
+                        || focus.is_ancestor(&ui.action_bar)
                 }) {
                     return glib::Propagation::Proceed;
                 }
@@ -555,6 +799,15 @@ impl Workspace {
                 ui.dispatch_viewer_arrow(key);
                 return glib::Propagation::Stop;
             }
+            if modifiers.is_empty()
+                && key == gdk::Key::backslash
+                && ui.is_single_view()
+                && !ui.viewer.get()
+                && editable_focus(&ui.window).is_none()
+            {
+                ui.hold_before(true);
+                return glib::Propagation::Stop;
+            }
             for a in INVENTORY {
                 if ui.action_keys(a).iter().any(|s| {
                     gtk::accelerator_parse(s)
@@ -599,12 +852,18 @@ impl Workspace {
                 });
                 ui.viewer_arrow_release_source.replace(Some(source));
             }
+            if matches!(key, gdk::Key::Tab | gdk::Key::KP_Tab) {
+                ui.comparison_quick_overlay_tab_released();
+            }
             if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
                 ui.comparison_modifier_released();
             }
             if key == gdk::Key::space {
                 ui.temporary_pan.set(false);
                 ui.canvas.set_cursor_from_name(None);
+            }
+            if key == gdk::Key::backslash {
+                ui.hold_before(false);
             }
         });
         self.window.add_controller(keys);
@@ -638,20 +897,32 @@ impl Workspace {
                 }
                 if !wipe_hit
                     && gesture.current_button() != 2
-                    && ui.active_tool.get() != "navigate"
+                    && !matches!(
+                        ui.active_tool.get(),
+                        "navigate" | "photography" | "curves" | "resize"
+                    )
                     && !ui.temporary_pan.get()
                 {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 }
                 ui.drag_active.set(true);
+                let mut is_wipe = false;
                 if let Some(t) = ui.tabs.borrow().active() {
                     ui.drag_wipe_origin.set(t.wipe);
                     ui.drag_origin.set(t.view().pan);
-                    ui.drag_wipe
-                        .set(t.comparison == 2 && ui.wipe_hit([x, y], t.wipe));
+                    is_wipe = t.comparison == 2 && ui.wipe_hit([x, y], t.wipe);
+                    ui.drag_wipe.set(is_wipe);
                 }
-                ui.canvas.set_cursor_from_name(Some("grabbing"));
+                ui.canvas.set_cursor_from_name(Some(if is_wipe {
+                    if ui.wipe_horizontal.get() {
+                        "row-resize"
+                    } else {
+                        "col-resize"
+                    }
+                } else {
+                    "grabbing"
+                }));
             }
         });
         let weak = Rc::downgrade(self);
@@ -687,23 +958,19 @@ impl Workspace {
         drag.connect_drag_end(move |_, _, _| {
             if let Some(ui) = weak.upgrade() {
                 ui.local_end();
-                ui.drag_active.set(false);
-                ui.canvas.set_cursor_from_name(None);
+                ui.clear_comparison_drag();
             }
         });
         let weak = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             if let Some(ui) = weak.upgrade() {
-                if matches!(ui.active_tool.get(), "crop" | "rotate" | "transform") {
-                    ui.cancel_geometry_values(ui.active_tool.get());
-                } else {
+                if ui.local_drag.get().is_some() {
                     ui.cancel_local();
                 }
                 if ui.drag_active.get() && ui.drag_wipe.get() {
                     ui.wipe.set_value(ui.drag_wipe_origin.get() * 100.);
                 }
-                ui.drag_active.set(false);
-                ui.canvas.set_cursor_from_name(None);
+                ui.clear_comparison_drag();
             }
         });
         self.canvas.add_controller(drag);
@@ -726,7 +993,25 @@ impl Workspace {
                     moved.set(None);
                 }
                 ui.pointer.set(Some([x, y]));
-                ui.local_motion([x, y]);
+                if !ui.drag_active.get() && !ui.viewer.get() {
+                    let over_wipe = ui
+                        .tabs
+                        .borrow()
+                        .active()
+                        .is_some_and(|t| t.comparison == 2 && ui.wipe_hit([x, y], t.wipe));
+                    if over_wipe {
+                        ui.canvas
+                            .set_cursor_from_name(Some(if ui.wipe_horizontal.get() {
+                                "row-resize"
+                            } else {
+                                "col-resize"
+                            }));
+                    } else {
+                        ui.local_motion([x, y]);
+                    }
+                } else {
+                    ui.local_motion([x, y]);
+                }
                 ui.update_pointer_coordinates();
             }
         });
@@ -798,7 +1083,7 @@ impl Workspace {
             let (Some(ui), Ok(files)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
                 return false;
             };
-            if ui.pages.visible_child_name().as_deref() == Some("compare") {
+            if ui.is_compare() {
                 return ui.comparison_add_paths(
                     files
                         .files()
@@ -817,8 +1102,6 @@ impl Workspace {
             accepted
         });
         self.window.add_controller(drop);
-        self.zoom
-            .set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
         let weak = Rc::downgrade(self);
         let last_value = Cell::new(self.zoom.value());
         self.zoom.connect_value_changed(move |spin| {
@@ -835,12 +1118,22 @@ impl Workspace {
             if let Some(ui) = weak.upgrade() {
                 if !ui.zoom_sync.get() {
                     let previous = spin.value();
-                    spin.update();
-                    if spin.value() == previous {
-                        let readout = format!("{previous:.0}");
-                        if spin.text() != readout {
-                            spin.set_text(&readout);
+                    let raw = spin.text();
+                    let parsed = raw
+                        .trim()
+                        .trim_end_matches('%')
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (1.0..=6400.0).contains(v));
+                    if let Some(value) = parsed {
+                        if (value - previous).abs() >= 0.5 {
+                            spin.set_value(value.round());
+                        } else {
+                            spin.sync_text_from_value();
                         }
+                    } else {
+                        spin.sync_text_from_value();
                     }
                     ui.canvas.grab_focus();
                 }

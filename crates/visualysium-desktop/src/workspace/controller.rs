@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct FitFrame {
     pub(super) identity: FrameIdentity,
-    current: gdk::Texture,
+    pub(super) current: gdk::Texture,
     before: gdk::Texture,
 }
 impl FitFrame {
@@ -32,23 +32,29 @@ impl Workspace {
         if id == "filmstrip" {
             return self.filmstrip_unavailable().map(str::to_owned);
         }
-        let mode = self.pages.visible_child_name();
+        let mode = self.active_page();
         if id.starts_with("compare-pane-") {
-            return (mode.as_deref() != Some("compare"))
-                .then(|| "Open Comparison to select a pane.".into());
+            return (mode != "compare").then(|| "Open Comparison to select a pane.".into());
         }
-        if mode.as_deref() != Some("editor") && ["inspector", "panels"].contains(&id) {
+        if mode != "editor" && id == "panels" {
             return Some("Switch to Editor to use this document action.".into());
         }
-        if mode.as_deref() == Some("compare")
-            && ["close", "fullscreen", "properties", "histogram"].contains(&id)
+        if mode == "compare"
+            && [
+                "close",
+                "fullscreen",
+                "properties",
+                "histogram",
+                "smoothing",
+            ]
+            .contains(&id)
         {
             return None;
         }
-        if mode.as_deref() == Some("compare") && ["previous-image", "next-image"].contains(&id) {
+        if mode == "compare" && ["previous-image", "next-image"].contains(&id) {
             return (!self.comparison.fullscreen.get()).then(||"Use numbered panes in the grid; Previous / Next switches fullscreen candidates.".into());
         }
-        if mode.as_deref() == Some("compare") && comparison::view_action(id) {
+        if mode == "compare" && comparison::view_action(id) {
             return self.comparison_view_reason();
         }
         if self.viewer.get() && ["before", "wipe", "hold-before"].contains(&id) {
@@ -79,7 +85,7 @@ impl Workspace {
         {
             return Some("Wait for the photograph to finish opening.".into());
         }
-        if mode.as_deref() != Some("editor")
+        if mode != "editor"
             && [
                 "View",
                 "Canvas",
@@ -98,26 +104,15 @@ impl Workspace {
             "edit-image",
             "histogram",
             "properties",
+            "smoothing",
             "curve-visibility",
         ]
         .contains(&id)
         {
-            return (mode.as_deref() != Some("editor"))
-                .then(|| "Open the image workspace first.".into());
-        }
-        if id == "guides" {
-            return if mode.as_deref() != Some("editor") || self.viewer.get() {
-                Some("Open Edit Image to use guides.".into())
-            } else {
-                (!self.tabs.borrow().active().is_some_and(|tab| {
-                    tab.dimensions().is_some() && tab.error.is_none() && !tab.opening
-                }))
-                .then(|| "Open an image to use guides.".into())
-            };
+            return (mode != "editor").then(|| "Open the image workspace first.".into());
         }
         if a.context == "Tools" {
-            return (mode.as_deref() != Some("editor"))
-                .then(|| "Switch to Editor to select an editor tool.".into());
+            return (mode != "editor").then(|| "Switch to Editor to select an editor tool.".into());
         }
         if [
             "new",
@@ -134,7 +129,6 @@ impl Workspace {
             "fullscreen",
             "focus-next",
             "focus-prev",
-            "inspector",
             "history",
             "presets",
             "batch",
@@ -160,15 +154,22 @@ impl Workspace {
         .contains(&id)
         {
             return match id {
-                "compare-selected" => (!(2..=4).contains(&self.browser.selected_images().len()))
-                    .then(|| "Select 2–4 files in Browser to compare.".into()),
+                "compare-selected" => {
+                    let count = if self.is_browser() {
+                        self.browser.selected_images().len()
+                    } else {
+                        self.film_selected_paths().len()
+                    };
+                    (!(2..=4).contains(&count)).then(|| "Select 2–4 files to compare.".into())
+                }
                 "open-selected" => self
                     .browser
                     .primary_photo()
                     .is_none()
                     .then(|| "Select a photo to open.".into()),
-                "location" => (self.pages.visible_child_name().as_deref() != Some("browser"))
-                    .then(|| "Switch to Browser to edit its location.".into()),
+                "location" => {
+                    (!self.is_browser()).then(|| "Switch to Browser to edit its location.".into())
+                }
                 "folder-back" => self.browser.history_reason(-1),
                 "folder-forward" => self.browser.history_reason(1),
                 _ => self.browser.folder_reason(id == "folder-up"),
@@ -184,7 +185,7 @@ impl Workspace {
                 .then(|| "Wait for the current native save receipt.".into());
         }
         if id == "previous-image" || id == "next-image" {
-            if self.pages.visible_child_name().as_deref() == Some("browser") {
+            if self.is_browser() {
                 return Some("Switch to Viewer or Edit to navigate images.".into());
             }
             return self
@@ -357,13 +358,7 @@ impl Workspace {
             self.message(&reason);
             return;
         }
-        if id == "guides" {
-            self.show_guide_controls();
-            return;
-        }
-        if self.pages.visible_child_name().as_deref() == Some("compare")
-            && ["close", "fullscreen"].contains(&id)
-        {
+        if self.is_compare() && ["close", "fullscreen"].contains(&id) {
             if id == "close" {
                 self.comparison_fullscreen(false);
                 self.set_mode("browser");
@@ -392,6 +387,7 @@ impl Workspace {
                 "open-folder",
                 "histogram",
                 "properties",
+                "smoothing",
                 "filmstrip",
                 "curve-visibility",
             ]
@@ -406,9 +402,16 @@ impl Workspace {
             });
             return;
         }
-        if self.pages.visible_child_name().as_deref() == Some("compare")
+        if self.is_compare()
             && (comparison::view_action(id)
-                || ["properties", "histogram", "previous-image", "next-image"].contains(&id))
+                || [
+                    "properties",
+                    "histogram",
+                    "smoothing",
+                    "previous-image",
+                    "next-image",
+                ]
+                .contains(&id))
         {
             self.comparison_action(id);
             return;
@@ -437,9 +440,8 @@ impl Workspace {
                 self.set_viewer(true);
                 self.resume_prepared_action();
             }
-            "viewer" | "edit-image" | "histogram" | "properties" | "curve-visibility" => {
-                self.instrument_command(id)
-            }
+            "viewer" | "edit-image" | "histogram" | "properties" | "smoothing"
+            | "curve-visibility" => self.instrument_command(id),
             "comparison" => self.set_mode("compare"),
             "open-folder" => self.folder_dialog(),
             "location" => self.browser.edit_location(),
@@ -470,7 +472,7 @@ impl Workspace {
                 }
             }
             "quit" => {
-                if self.pages.visible_child_name().as_deref() == Some("compare") {
+                if self.is_compare() {
                     self.comparison_fullscreen(false);
                     self.set_mode("browser");
                 }
@@ -517,20 +519,6 @@ impl Workspace {
                     self.window.fullscreen();
                 }
             }
-            "inspector" => {
-                if self.viewer.get() {
-                    self.set_viewer(false);
-                    self.show_inspector(true);
-                    return;
-                }
-                self.show_inspector(!self.inspector_shown());
-                if !self.split.is_collapsed()
-                    && !self.inspector_shown()
-                    && !self.image_inspector.has_focus()
-                {
-                    self.canvas.grab_focus();
-                }
-            }
             "panels" => {
                 if self.viewer.get() {
                     self.set_viewer(false);
@@ -567,22 +555,30 @@ impl Workspace {
                 self.canvas.grab_focus();
                 self.canvas.set_cursor_from_name(Some("grab"));
             }
-            "pan-left" => self.change_view(|v, _, _, _| v.pan_by([32., 0.])),
-            "pan-right" => self.change_view(|v, _, _, _| v.pan_by([-32., 0.])),
-            "pan-up" => self.change_view(|v, _, _, _| v.pan_by([0., 32.])),
-            "pan-down" => self.change_view(|v, _, _, _| v.pan_by([0., -32.])),
+            "pan-left" => self.pan_view([32., 0.]),
+            "pan-right" => self.pan_view([-32., 0.]),
+            "pan-up" => self.pan_view([0., 32.]),
+            "pan-down" => self.pan_view([0., -32.]),
             "before" | "wipe" => {
                 if let Some(t) = self.tabs.borrow_mut().active_mut() {
                     let mode = if id == "before" { 1 } else { 2 };
-                    t.comparison = if t.comparison == mode { 0 } else { mode };
+                    if mode == 2 && t.comparison != 0 {
+                        // Clicking the primary Before/After toggle while in Split OR Full returns cleanly to Off.
+                        t.comparison = 0;
+                    } else {
+                        t.comparison = if t.comparison == mode { 0 } else { mode };
+                    }
                 }
+                self.holding_before.set(false);
+                self.clear_comparison_drag();
                 self.refresh(false);
             }
             "hold-before" => {
-                if let Some(t) = self.tabs.borrow_mut().active_mut() {
-                    t.comparison = if t.comparison == 1 { 0 } else { 1 };
-                }
-                self.refresh(false);
+                // Momentary hold is driven by key/button press+release; invoking as a bare
+                // action never permanently latches Full Before.
+                self.message(
+                    "Hold \\ (backslash) to peek at the original photo, or use Before / after.",
+                );
             }
             "rename" => self.rename_dialog(),
             "duplicate" => self.edit(move |s| s.duplicate(), true),
@@ -682,6 +678,12 @@ impl Workspace {
         };
         match result {
             Some(Ok(())) => {
+                // Auto-exit Full Before so slider/tool edits are immediately visible
+                if let Some(tab) = self.tabs.borrow_mut().active_mut() {
+                    if tab.comparison == 1 {
+                        tab.comparison = 0;
+                    }
+                }
                 self.schedule_active();
                 self.refresh(rebuild);
                 let selected = self
@@ -885,7 +887,7 @@ impl Workspace {
             self.provisional.show(id, signature, texture, dimensions);
             self.stack.set_visible_child_name("canvas");
             self.apply_viewer(true);
-            if self.pages.visible_child_name().as_deref() != Some("editor") {
+            if !self.is_single_view() {
                 self.set_mode("editor");
             }
             crate::worker::loading_stage("viewer_provisional_installed", started);
@@ -1119,8 +1121,10 @@ impl Workspace {
         self.wipe_horizontal.set(false);
         self.canvas.set_wipe_horizontal(false);
         self.apply_viewer(viewer);
-        if reveal {
+        if reveal && !self.is_single_view() {
             self.set_mode("editor");
+        } else if reveal {
+            self.sync_filmstrip();
         }
         let path = self
             .tabs
@@ -1128,7 +1132,7 @@ impl Workspace {
             .active()
             .and_then(|tab| tab.source.clone());
         if let Some(path) = path {
-            if self.pages.visible_child_name().as_deref() == Some("editor") {
+            if self.is_single_view() {
                 self.index_image_folder_after_paint(path);
             } else if let Some(parent) = path.parent() {
                 self.remember_location(parent);
@@ -1140,7 +1144,7 @@ impl Workspace {
             .borrow()
             .active()
             .is_some_and(|tab| tab.dimensions().is_some())
-            && self.pages.visible_child_name().as_deref() == Some("editor")
+            && self.is_single_view()
         {
             self.canvas.grab_focus();
         }
@@ -1166,8 +1170,11 @@ impl Workspace {
     }
 
     pub(super) fn view_fit_edge(&self) -> u32 {
-        let scale = self.window.scale_factor().max(1);
-        (self.canvas.width().max(self.canvas.height()) * scale).clamp(1440, 2560) as u32
+        view_fit_edge_for(
+            [self.canvas.width(), self.canvas.height()],
+            [self.window.width(), self.window.height()],
+            self.window.scale_factor(),
+        )
     }
 
     pub(super) fn prepare_view(self: &Rc<Self>, action: PrepareAction) -> bool {
@@ -1226,7 +1233,7 @@ impl Workspace {
     }
 
     pub(super) fn resume_prepared_action(self: &Rc<Self>) {
-        if self.pages.visible_child_name().as_deref() != Some("editor") {
+        if !self.is_single_view() {
             return;
         }
         let prepared = self
@@ -1323,7 +1330,7 @@ impl Workspace {
             t.pending_since = None;
             t.error = Some(error.into());
         }
-        if self.pages.visible_child_name().as_deref() == Some("editor")
+        if self.is_single_view()
             && self.tabs.borrow().active == Some(id)
             && !self.replacement_in_progress()
         {
@@ -1331,10 +1338,27 @@ impl Workspace {
         }
     }
     pub(super) fn schedule_active(self: &Rc<Self>) {
+        self.live_preview_dirty.set(false);
         self.request_active_render(false);
     }
     pub(super) fn schedule_view_render(self: &Rc<Self>) {
         self.request_active_render(true);
+    }
+    /// Frame-paced live preview render for interactive GPU drags: dispatches immediately
+    /// when the render lane is idle, or marks dirty so the next completion re-renders
+    /// with the latest staged parameters without cancelling in-flight GPU work.
+    pub(super) fn schedule_live_preview_render(self: &Rc<Self>) {
+        let busy = self
+            .tabs
+            .borrow()
+            .active()
+            .is_some_and(|t| t.pending_since.is_some());
+        if busy {
+            self.live_preview_dirty.set(true);
+        } else {
+            self.live_preview_dirty.set(false);
+            self.request_active_render(true);
+        }
     }
     fn request_active_render(self: &Rc<Self>, reuse_region: bool) {
         let Some(id) = self.tabs.borrow().active else {
@@ -1392,8 +1416,8 @@ impl Workspace {
                     t.current = Some(frame.current.clone());
                     t.before = Some(frame.before.clone());
                     t.current_stamp = identity.serial;
-                    t.current_region = Some(region);
-                    t.before_region = Some(region);
+                    t.current_region = Some(frame.identity.region);
+                    t.before_region = Some(frame.identity.region);
                     t.pending_since = None;
                     drop(cached);
                     drop(tabs);
@@ -1674,9 +1698,7 @@ impl Workspace {
                             session.view = t.view;
                             t.session = Some(session);
                             t.error = None;
-                            if active
-                                && self.pages.visible_child_name().as_deref() == Some("editor")
-                            {
+                            if active && self.is_single_view() {
                                 prepared_action = Some(action);
                                 render = true;
                             } else {
@@ -1739,7 +1761,14 @@ impl Workspace {
                                         )
                                     });
                             }
-                            if active && t.view().fit && identity.preview.is_none() {
+                            if active
+                                && identity.preview.is_none()
+                                && (t.view().fit
+                                    || dimensions.is_some_and(|d| {
+                                        identity.region.roi
+                                            == crate::view::RenderRegion::full(d).roi
+                                    }))
+                            {
                                 self.fit_frame.replace(FitFrame::capture(&identity, t));
                             }
                             t.error = None;
@@ -1841,7 +1870,7 @@ impl Workspace {
                 .find(|t| t.id == done.tab && t.error.is_none())
                 .and_then(|t| t.source.clone());
             if let Some(path) = path {
-                if active && self.pages.visible_child_name().as_deref() == Some("editor") {
+                if active && self.is_single_view() {
                     if !render {
                         self.index_image_folder_after_paint(path);
                     }
@@ -1858,11 +1887,7 @@ impl Workspace {
         }
         if active || closed {
             self.refresh(opened || closed);
-            if opened
-                && active
-                && self.viewer.get()
-                && self.pages.visible_child_name().as_deref() == Some("editor")
-            {
+            if opened && active && self.viewer.get() && self.is_single_view() {
                 self.note_viewer_image_committed(done.tab);
             }
             if opened
@@ -1871,13 +1896,13 @@ impl Workspace {
                     .borrow()
                     .active()
                     .is_some_and(|t| t.dimensions().is_some())
-                && self.pages.visible_child_name().as_deref() == Some("editor")
+                && self.is_single_view()
             {
                 self.canvas.grab_focus();
             }
             let error = self.tabs.borrow().active().and_then(|t| t.error.clone());
             if active
-                && self.pages.visible_child_name().as_deref() == Some("editor")
+                && self.is_single_view()
                 && self.replacement_load.get().is_none()
                 && error != previous_error
             {
@@ -1888,6 +1913,8 @@ impl Workspace {
         }
         if render && active {
             self.schedule_active();
+        } else if active && !closed && self.live_preview_dirty.replace(false) {
+            self.request_active_render(true);
         }
         if let Some(action) = prepared_action {
             self.run_prepared_action(done.tab, action);
@@ -1988,9 +2015,21 @@ fn render_viewport_extent(
     extent.map(|size| f64::from(size.max(1)))
 }
 
+fn view_fit_edge_for(canvas: [i32; 2], window: [i32; 2], scale: i32) -> u32 {
+    let scale = scale.max(1);
+    let extent = if canvas[0] > 0 && canvas[1] > 0 {
+        canvas[0].max(canvas[1])
+    } else if window[0] > 0 && window[1] > 0 {
+        window[0].max(window[1])
+    } else {
+        1920
+    };
+    (extent * scale).clamp(1440, 2560) as u32
+}
+
 #[cfg(test)]
 mod tests {
-    use super::render_viewport_extent;
+    use super::{render_viewport_extent, view_fit_edge_for};
 
     #[test]
     fn unallocated_canvas_falls_back_to_pages_then_window_default() {
@@ -2006,5 +2045,14 @@ mod tests {
             render_viewport_extent(false, [0, 0], [0, 0], [1280, 800]),
             [1280., 800.]
         );
+    }
+
+    #[test]
+    fn view_fit_edge_falls_back_to_window_before_default_and_clamps() {
+        assert_eq!(view_fit_edge_for([0, 0], [1280, 800], 1), 1440);
+        assert_eq!(view_fit_edge_for([0, 0], [1600, 900], 1), 1600);
+        assert_eq!(view_fit_edge_for([0, 0], [1920, 1080], 2), 2560);
+        assert_eq!(view_fit_edge_for([0, 0], [0, 0], 1), 1920);
+        assert_eq!(view_fit_edge_for([1500, 1000], [1920, 1080], 1), 1500);
     }
 }

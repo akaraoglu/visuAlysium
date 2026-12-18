@@ -152,6 +152,27 @@ fn temperature(t: f32, tint: f32, baseline: f32, baseline_tint: f32) -> Result<M
     ))
 }
 
+pub fn temperature_matrix(
+    kelvin: f32,
+    tint: f32,
+    baseline_kelvin: f32,
+    baseline_tint: f32,
+) -> Result<[[f32; 3]; 3], CoreError> {
+    if kelvin == baseline_kelvin && tint == baseline_tint {
+        return Ok([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+    }
+    let m = temperature(kelvin, tint, baseline_kelvin, baseline_tint)?;
+    Ok(m.map(|row| row.map(|v| v as f32)))
+}
+
+pub fn curve_spline_table(curve: &Curve) -> (Vec<[f32; 2]>, Vec<f32>) {
+    let s = Spline::new(curve);
+    (
+        s.nodes.iter().map(|n| [n[0] as f32, n[1] as f32]).collect(),
+        s.slopes.iter().map(|&v| v as f32).collect(),
+    )
+}
+
 pub(crate) struct Spline {
     nodes: Vec<[f64; 2]>,
     slopes: Vec<f64>,

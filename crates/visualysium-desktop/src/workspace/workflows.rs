@@ -159,17 +159,29 @@ impl Workspace {
             {
                 let row = gtk::ListBoxRow::new();
                 row.set_widget_name(&format!("history-state-{at}"));
-                row.set_height_request(40);
+                row.set_height_request(34);
                 let contents = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let dot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                dot.add_css_class("history-dot");
+                dot.set_valign(gtk::Align::Center);
+                contents.append(&dot);
                 let index = gtk::Label::new(Some(&at.to_string()));
                 index.add_css_class("history-index");
+                index.add_css_class("numeric");
                 contents.append(&index);
-                let text = gtk::Label::new(Some(label));
+                let display_label = if at == 0 && capture.history().len() == 0 {
+                    "Original image"
+                } else if at == 0 {
+                    "Initial state"
+                } else {
+                    label
+                };
+                let text = gtk::Label::new(Some(display_label));
                 text.set_xalign(0.);
                 text.set_hexpand(true);
                 text.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 text.set_tooltip_text(Some(label));
-                let labels = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let labels = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 labels.set_hexpand(true);
                 labels.append(&text);
                 contents.append(&labels);
@@ -179,13 +191,13 @@ impl Workspace {
                 let cue = if at == cursor {
                     row.add_css_class("current");
                     if capture.history().len() == 0 {
-                        "Current · No edits yet".into()
+                        "No edits yet".into()
                     } else {
                         "Current".into()
                     }
                 } else if at > cursor {
                     row.add_css_class("undone");
-                    format!("+{delta} {steps} · Undone")
+                    format!("+{delta} {steps}")
                 } else {
                     format!("−{delta} {steps}")
                 };
@@ -507,6 +519,7 @@ impl Workspace {
             dialog.close();
             if let Some(ui) = weak.upgrade() {
                 ui.redo_prompt.set(false);
+                ui.window.present();
                 if response == "continue" {
                     let same = ui.tabs.borrow().active().filter(|t| t.id == key.0).and_then(|t| t.session.as_ref()).is_some_and(|s| s.document.revision() == key.1);
                     if same {

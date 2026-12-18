@@ -1,404 +1,1272 @@
-/* Native GTK material. System fonts, semantic states and high contrast remain authoritative. */
+/* Precision Darkroom — Compact, minimalist OS-native material across all 5 themes. */
 .bootstrap-status { padding: 32px; }
-.editor.theme-dark, .editor.theme-gray, .editor.theme-light, .editor.theme-system { background: @v_window; color: @v_ink; }
-.workspace-header { min-height: 0; padding: 0; }
-.workspace-header > windowhandle > box { min-height: 48px; padding: 0 12px; }
-.workspace-header button { min-height: 32px; min-width: 32px; padding: 0 8px; }
-.workspace-header button.image-button { min-width: 32px; padding: 0; }
+.editor.theme-dark, .editor.theme-gray, .editor.theme-light, .editor.theme-system {
+  background: @v_window;
+  color: @v_ink;
+}
+
+/* 1. Compact 40px Main Header Bar & Recessed Mode Switcher */
+.workspace-header { min-height: 0; padding: 0; box-shadow: inset 0 -1px @v_line; }
+.workspace-header > windowhandle > box { min-height: 40px; padding: 0 10px; }
+.workspace-header button { min-height: 28px; min-width: 28px; padding: 0 8px; border-radius: 6px; }
+.workspace-header button.image-button { min-width: 28px; padding: 0; }
 .workspace-header button:not(.suggested-action),
 .workspace-header menubutton > button,
 .tool-options button,
 .browser-location button,
 .selection-bar button:not(.suggested-action) { background: transparent; box-shadow: none; }
-.workspace-modes button { min-width: 64px; }
-.tool-options button, .tool-options dropdown { min-height: 32px; }
-.tool-rail { min-width: 56px; }
-.tool-rail button { min-width: 40px; min-height: 40px; padding: 0; border: 0; border-radius: 8px; box-shadow: none; }
-.tool-rail .rail-accent { min-width: 3px; min-height: 24px; border-radius: 2px; }
-.tool-rail button.selected-action .rail-accent { background: @v_selected_rule; }
-#edit-tool-divider { background: @v_line; }
-#inspector-pane { background: @v_dock; color: @v_dock_ink; box-shadow: inset 1px 0 @v_line; }
-#inspector-pane:dir(rtl) { box-shadow: inset -1px 0 @v_line; }
-.inspector { padding: 0; }
-#inspector-scroll scrollbar.vertical, #history-scroll scrollbar.vertical { margin: 0; }
-.inspector-tab-band { padding: 6px 8px; }
-.inspector-tabs { border-radius: 9px; box-shadow: inset 0 0 0 1px @v_line; }
-.editor .inspector-tabs button { min-width: 0; min-height: 36px; border: 0; border-radius: 9px; padding: 0 8px; }
-.editor .inspector-tabs button:not(:checked) { color: @v_quiet; }
-.editor .inspector-tabs button:checked { font-weight: 600; }
-.inspector .heading { margin-top: 4px; }
-.inspector list { background: transparent; }
-.inspector list row { min-height: 34px; border-radius: 6px; }
-.inspector .history-list row, .history-list row { min-height: 40px; padding: 0 8px; }
-.history-list row.current { background: @v_selected; color: @v_selected_ink; }
-.history-list row.current:dir(ltr) { box-shadow: inset 3px 0 @v_selected_rule; }
-.history-list row.current:dir(rtl) { box-shadow: inset -3px 0 @v_selected_rule; }
-.history-list row.undone, .history-list .history-metadata { color: @v_quiet; }
-.history-list row.current .history-metadata { color: @v_selected_ink; }
-.history-list .history-metadata { font-size: 12px; }
-.history-index { min-width: 32px; font-feature-settings: "tnum"; background-image: linear-gradient(@v_line, @v_line); background-size: 1px 100%; background-position: right; background-repeat: no-repeat; }
-.history-index:dir(rtl) { background-position: left; }
-.undone .history-index { outline: 1px solid @v_edge; outline-offset: -8px; border-radius: 50%; }
-#history-footer { min-height: 48px; padding: 0 8px; box-shadow: inset 0 1px @v_line; }
-#history-footer button { min-width: 32px; min-height: 32px; padding: 0; margin: 8px 0; }
-overlay-split-view > dimming { background: rgba(0, 0, 0, .36); }
-.high-contrast overlay-split-view > dimming { background: black; }
-overlay-split-view > sidebar { box-shadow: none; }
-.geometry-card { padding: 12px; border-radius: 8px; background: @v_card; box-shadow: none; }
-.geometry-footer button { min-height: 32px; padding: 0 8px; }
-.inspector .adjustment-list row { padding: 4px 8px; }
-.status-bar { min-height: 26px; padding: 0 12px; font-size: .92em; }
-.photo-opening-progress > trough, .photo-opening-progress > trough > progress {
-    min-height: 3px;
-    border-radius: 3px;
+.workspace-modes {
+  background: @v_stage;
+  border: 1px solid @v_line;
+  border-radius: 7px;
+  padding: 2px;
 }
-.recents-heading { min-height: 16px; font-size: 12px; font-weight: 600; }
-.recents-card { box-shadow: inset 0 0 0 1px @v_line; border-radius: 10px; background: @v_card; color: @v_ink; }
-.recent-location { min-height: 36px; padding: 0 8px; }
-.editor .recent-locations button { min-height: 32px; min-width: 32px; padding: 0; border: 0; border-radius: 8px; box-shadow: none; }
-.recent-leaf { font-size: 13px; font-weight: 600; }
-.recent-parent { font-size: 12px; color: @v_quiet; }
-.recents-card scrollbar.vertical slider { min-width: 4px; }
-.numeric, spinbutton text { font-feature-settings: "tnum"; }
-.direct-photo { padding: 4px 0 8px; }
-.direct-photo spinbutton { min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo spinbutton text { min-width: 64px; padding: 0 4px; }
-.direct-photo spinbutton button { min-width: 32px; min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo scale { margin: 0; }
-.direct-photo scale.outside-quick-range { box-shadow: inset -2px 0 @v_rule; }
-.direct-photo .quick-range-hint { font-size: .85em; }
-.direct-photo .parameter-row { padding: 0; }
-.direct-photo .parameter-row > box { min-height: 32px; }
-.direct-photo .parameter-row scale { min-height: 32px; padding: 0; border-width: 0; }
-.direct-photo .parameter-row scale trough { min-height: 2px; border: 1px solid @v_edge; border-radius: 2px; background: @v_card; }
-.direct-photo .parameter-row scale highlight { background: @v_rule; }
-.direct-photo .parameter-row scale slider { min-width: 14px; min-height: 14px; border: 0; border-radius: 50%; background: @v_ink; box-shadow: 0 0 0 2px @v_card; }
-.direct-photo .parameter-row scale:not(:disabled):hover slider,
-.direct-photo .parameter-row scale:focus-visible slider { background: @v_rule; }
-.direct-photo .pending-edit scale slider, .direct-photo scale.pending-edit slider { box-shadow: 0 0 0 1px @v_card, 0 0 0 2px @v_rule; }
-.photo-dirty-dot { min-width: 5px; min-height: 5px; border-radius: 50%; background: transparent; }
-.photo-modified .photo-dirty-dot { background: @v_rule; }
-.photo-settings { box-shadow: inset 0 1px @v_line; }
-.photo-settings > title { min-height: 32px; }
-.photo-settings > box { margin-top: 6px; }
-#photo-operations { border: 1px solid @v_line; border-radius: 10px; background: @v_card; padding: 0 9px; box-shadow: none; }
-.direct-photo button.flat { min-width: 32px; min-height: 32px; padding: 0; border-width: 0; }
-.export-form { padding: 8px; }
-.editor paned > separator { min-width: 6px; background: @v_window; box-shadow: inset -1px 0 @v_line; }
-.editor #image-bench > separator { background-color: @v_window; background-image: linear-gradient(@v_line, @v_line); background-position: center; background-size: 1px 100%; background-repeat: no-repeat; box-shadow: none; }
-.notice-bar { padding: 8px 12px; background: @v_card; border-top: 1px solid @v_line; }
-.action-result { min-height: 40px; padding: 0 8px; }
-.zoom-hud {
+.workspace-modes button {
+  min-width: 60px;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.workspace-modes button:not(.active) { color: @v_quiet; }
+.workspace-modes button.active {
+  background: @v_selected;
+  color: @v_selected_ink;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px @v_selected_rule;
+}
+
+/* 2. Compact 44px Edit Tool Rail */
+.tool-rail { min-width: 44px; padding: 6px 0; box-shadow: inset -1px 0 @v_line; }
+.tool-rail:dir(rtl) { box-shadow: inset 1px 0 @v_line; }
+.tool-rail button {
+  min-width: 32px;
+  min-height: 32px;
+  margin: 0 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  background: transparent;
+}
+.tool-rail .rail-accent { min-width: 2px; min-height: 18px; border-radius: 2px; }
+.tool-rail button.selected-action .rail-accent { background: @v_selected_rule; }
+#edit-tool-divider { background: @v_line; margin: 4px 6px; }
+
+/* 3. Universal Centered Stepper: [ - | value | + ] */
+.stepper {
+  min-height: 26px;
   background: @v_card;
   color: @v_ink;
   border: 1px solid @v_edge;
-  border-radius: 10px;
-  box-shadow: 0 6px 18px @v_lift;
+  border-radius: 6px;
+  padding: 0;
 }
-.zoom-hud { padding: 4px 8px; }
-.zoom-hud button, .zoom-hud menubutton > button { min-width: 32px; min-height: 32px; padding: 0 4px; background: transparent; box-shadow: none; }
-.zoom-hud spinbutton, .comparison-hud spinbutton { min-height: 32px; padding: 0; border: 0; }
-.zoom-hud spinbutton text { min-width: 42px; padding: 0 4px; }
-.zoom-hud spinbutton button, .comparison-hud spinbutton button { min-width: 32px; min-height: 32px; padding: 0; border: 0; }
-.zoom-hud separator { margin: 4px; }
-.instrument-title { min-height: 36px; padding: 2px 8px; border-bottom: 1px solid @v_line; }
-.instrument-title button, .instrument-title menubutton > button { min-height: 32px; min-width: 32px; padding: 0; background: transparent; box-shadow: none; }
-.instrument-body { padding: 12px; }
-.docked-instrument { background: @v_window; border-bottom: 1px solid @v_line; }
-.browser-location { min-height: 40px; padding: 0 12px; }
-.browser-location button, .browser-location menubutton > button { min-width: 32px; min-height: 32px; padding: 0 6px; }
-.browser-tools { min-height: 36px; padding: 0 12px; }
-#browser-view-modes { margin-right: 4px; }
-#browser-search {
-  min-width: 168px;
-  min-height: 32px;
-  border-radius: 8px;
-  transition: min-width 180ms ease, box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
+.stepper:focus-within {
+  border-color: @v_focus;
+  outline: 2px solid alpha(@v_focus, 0.35);
+  outline-offset: -1px;
 }
-#browser-search.compact { min-width: 112px; }
-#browser-search:focus-within, #browser-search.search-active {
-  min-width: 300px;
-  box-shadow: 0 0 0 2px @v_focus, 0 4px 12px alpha(black, 0.14);
+.stepper.error {
+  border-color: @v_danger;
+  outline: 2px solid alpha(@v_danger, 0.35);
+  outline-offset: -1px;
 }
-#browser-search.compact:focus-within, #browser-search.compact.search-active {
-  min-width: 200px;
+.stepper .stepper-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: @v_quiet;
+  box-shadow: none;
 }
-#browser-places button, #browser-folder-tree .current-folder { min-height: 32px; border-radius: 6px; }
-#browser-places button.current-folder, #browser-folder-tree .current-folder, #browser-breadcrumbs button.active {
+.stepper .stepper-btn:hover:not(:disabled) {
+  background: alpha(currentColor, 0.10);
+  color: @v_ink;
+}
+.stepper .stepper-btn:active:not(:disabled) {
+  background: alpha(currentColor, 0.16);
+  color: @v_ink;
+}
+.stepper .stepper-btn:disabled { opacity: 0.32; }
+.stepper .stepper-dec { border-right: 1px solid @v_line; border-radius: 5px 0 0 5px; }
+.stepper .stepper-inc { border-left: 1px solid @v_line; border-radius: 0 5px 5px 0; }
+.stepper .stepper-entry {
+  min-width: 44px;
+  min-height: 24px;
+  padding: 0 4px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: @v_ink;
+  box-shadow: none;
+  outline: none;
+  font-size: 12.5px;
+  font-feature-settings: "tnum";
+}
+.stepper .stepper-entry text { padding: 0; font-feature-settings: "tnum"; }
+.stepper .stepper-entry selection { background: @v_selected; color: @v_selected_ink; }
+.pending-edit .stepper-entry text,
+.stepper.pending-edit .stepper-entry text { text-decoration-line: underline; }
+.editor.high-contrast .stepper {
+  background: @v_dock;
+  color: @v_dock_ink;
+  border: 1px solid @v_dock_ink;
+}
+.editor.high-contrast .stepper .stepper-dec { border-right-color: @v_dock_ink; }
+.editor.high-contrast .stepper .stepper-inc { border-left-color: @v_dock_ink; }
+.editor.high-contrast .stepper .stepper-btn,
+.editor.high-contrast .stepper .stepper-entry { color: @v_dock_ink; }
+
+/* 4. Zero-Warning Bipolar Precision Sliders (.studio-scale) */
+.studio-scale-wrap { min-height: 22px; }
+scale.studio-scale {
+  min-height: 22px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+scale.studio-scale contents { padding: 0; margin: 0; }
+scale.studio-scale trough {
+  min-height: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+scale.studio-scale highlight, scale.studio-scale fill {
+  min-height: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+scale.studio-scale slider {
+  min-width: 12px;
+  min-height: 12px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid alpha(black, 0.35);
+  border-radius: 50%;
+  background: @v_ink;
+  box-shadow: 0 1px 3px alpha(black, 0.45);
+}
+scale.studio-scale:not(:disabled):hover slider,
+scale.studio-scale:focus-visible slider {
+  background: @v_rule;
+  border-color: @v_rule;
+  box-shadow: 0 0 0 3px alpha(@v_rule, 0.25);
+}
+.pending-edit scale.studio-scale slider,
+scale.studio-scale.pending-edit slider {
+  background: @v_rule;
+  border-color: @v_ink;
+  box-shadow: 0 0 0 2px @v_rule;
+}
+.studio-scale.outside-quick-range { box-shadow: inset -2px 0 @v_rule; }
+.editor.high-contrast scale.studio-scale slider {
+  background: @v_dock_ink;
+  border: 2px solid @v_dock;
+  box-shadow: 0 0 0 1px @v_dock_ink;
+}
+
+/* 5. Inspector Dock, Flat Hairline Photo Edit & Inline Curves */
+#inspector-pane {
+  background: @v_dock;
+  color: @v_dock_ink;
+  box-shadow: inset 1px 0 @v_line;
+}
+#inspector-pane:dir(rtl) { box-shadow: inset -1px 0 @v_line; }
+.inspector { padding: 0; }
+#inspector-scroll scrollbar.vertical, #history-scroll scrollbar.vertical { margin: 0; }
+.inspector-tab-band { padding: 6px 10px 6px; border-bottom: 1px solid @v_line; }
+.inspector-tabs {
+  background: @v_stage;
+  border: 1px solid @v_line;
+  border-radius: 7px;
+  padding: 2px;
+}
+.editor .inspector-tabs button {
+  min-width: 0;
+  min-height: 26px;
+  border: 0;
+  border-radius: 5px;
+  padding: 0 8px;
+  font-size: 12.5px;
+}
+.editor .inspector-tabs button:not(:checked) { color: @v_quiet; background: transparent; }
+.editor .inspector-tabs button:checked {
   background: @v_selected;
   color: @v_selected_ink;
-  box-shadow: inset 3px 0 @v_selected_rule;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px @v_selected_rule;
 }
-.browser-photo-inset { background: @v_card; border-radius: 6px; }
-.browser-location > .browser-tools { padding: 0; }
-.browser-menu-options { min-width: 132px; background: transparent; }
-.browser-menu-options > row { min-height: 32px; padding: 0 8px; border-radius: 6px; }
-.browser-menu-options > row:selected { box-shadow: inset 3px 0 @v_selected_rule; }
-.browser-navigation { padding: 8px 0; }
-.browser-disclosure > title { min-height: 32px; padding: 0 8px; }
-#browser-places, #browser-folder-tree { margin: 0 12px; }
-.browser-split-collapsed > separator { min-height: 0; padding: 0; margin: 0; border: 0; }
-#browser-tree-preview > separator {
+.inspector .heading { margin-top: 2px; font-size: 13px; font-weight: 600; }
+.inspector list { background: transparent; }
+.inspector list row { min-height: 30px; border-radius: 6px; }
+
+#photo-target { min-height: 28px; margin: 4px 0 6px; }
+#photo-target .photo-target-title { font-size: 14px; font-weight: 600; }
+#photo-target .photo-target-subtitle { font-size: 11.5px; color: @v_quiet; }
+.direct-photo { padding: 2px 0 8px; }
+.direct-photo .parameter-row { padding: 2px 0; }
+.direct-photo .parameter-row > box { min-height: 26px; }
+.direct-photo .parameter-row .stepper { min-width: 128px; }
+.direct-photo .photo-label { font-size: 12.5px; color: @v_dock_ink; }
+.direct-photo .quick-range-hint { font-size: 11px; color: @v_quiet; }
+.photo-dirty-dot { min-width: 5px; min-height: 5px; border-radius: 50%; background: transparent; }
+.photo-modified .photo-dirty-dot { background: @v_rule; }
+.direct-photo button.photo-reset-btn {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: @v_quiet;
+}
+.direct-photo button.photo-reset-btn:not(.photo-modified):not(:focus-visible) {
+  opacity: 0;
+}
+.direct-photo button.photo-reset-btn.photo-modified,
+.direct-photo button.photo-reset-btn:focus-visible {
+  opacity: 1;
+}
+.direct-photo button.photo-reset-btn.photo-modified:hover {
+  color: @v_ink;
+  background: alpha(currentColor, 0.10);
+}
+.direct-photo button.flat { min-width: 24px; min-height: 24px; padding: 0; border: 0; }
+
+/* Flat Hairline Section Disclosures */
+.photo-section {
+  background: transparent;
+  border: 0;
+  border-top: 1px solid @v_line;
+  border-radius: 0;
+  margin: 0;
+  padding: 2px 0 6px;
+}
+.photo-section > title {
+  min-height: 28px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: @v_dock_ink;
+}
+.photo-section.section-modified > title { color: @v_rule; }
+.photo-settings { border-top: 1px solid @v_line; margin-top: 4px; padding-top: 2px; }
+.photo-settings > title { min-height: 26px; font-size: 12px; color: @v_quiet; }
+.photo-settings > box { margin-top: 4px; }
+#photo-operations {
+  border: 0;
+  border-top: 1px solid @v_line;
+  border-radius: 0;
+  background: transparent;
+  padding: 2px 0 6px;
+  box-shadow: none;
+}
+
+#curve-canvas {
+  background-color: @v_stage;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px @v_edge;
+}
+#curve-canvas:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
+#curve-channel {
+  background: @v_stage;
+  border: 1px solid @v_line;
+  border-radius: 6px;
+  padding: 2px;
+}
+#curve-channel button {
+  min-width: 0;
+  min-height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+#curve-channel button:checked {
+  background: @v_selected;
+  color: @v_selected_ink;
+  font-weight: 600;
+}
+
+/* 6. Geometry 2x2 Layout */
+.geometry-card {
+  padding: 8px;
+  border-radius: 7px;
+  background: @v_card;
+  border: 1px solid @v_line;
+  box-shadow: none;
+}
+.geometry-pair { margin: 2px 0; }
+.geometry-quick-pair button { min-height: 26px; padding: 0 6px; font-size: 12px; }
+.geometry-footer { margin-top: 6px; }
+.geometry-footer button { min-height: 28px; padding: 0 10px; border-radius: 6px; }
+.geometry-footer button.suggested-action { background: @v_primary; color: @v_primary_ink; }
+
+/* 7. History Vertical Timeline & Balanced Footer */
+.inspector .history-list row, .history-list row { min-height: 34px; padding: 0 8px; }
+.history-list row.current { background: @v_selected; color: @v_selected_ink; }
+.history-list row.current:dir(ltr) { box-shadow: inset 2px 0 @v_selected_rule; }
+.history-list row.current:dir(rtl) { box-shadow: inset -2px 0 @v_selected_rule; }
+.history-list row.undone, .history-list .history-metadata { color: @v_quiet; }
+.history-list row.current .history-metadata { color: @v_selected_ink; }
+.history-list .history-metadata { font-size: 11.5px; }
+.history-index {
+  min-width: 24px;
+  font-size: 11.5px;
+  font-feature-settings: "tnum";
+  color: @v_quiet;
+}
+.history-dot {
+  min-width: 6px;
   min-height: 6px;
+  border-radius: 50%;
+  background: @v_edge;
+  margin: 0 4px;
+}
+.history-list row.current .history-dot { background: @v_selected_rule; }
+.history-list row.undone .history-dot { background: transparent; border: 1px solid @v_edge; }
+.history-list row.current:focus-visible { outline: 2px solid @v_selected_focus; outline-offset: -2px; }
+#history-footer {
+  min-height: 38px;
+  padding: 4px 8px;
   box-shadow: inset 0 1px @v_line;
 }
-#browser-folder-tree { background: transparent; }
-#browser-folder-tree > row { min-height: 32px; border-radius: 6px; }
-#browser-folder-tree > row:selected, .browser-rows > row:selected, .photo-grid > child:selected {
-  background: @v_selected;
-  color: @v_selected_ink;
-  border-left-color: @v_selected_rule;
-}
-#browser-folder-tree > row:focus-visible, .browser-rows > row:focus-visible,
-.photo-grid > child:focus-visible {
-  outline: 2px solid @v_focus;
-  outline-offset: -2px;
-}
-.browser-rows { background: transparent; }
-.browser-rows > row { padding: 0; border-radius: 6px; }
-.browser-file-row { min-height: 36px; }
-.browser-file-row, .browser-details-header { padding: 0 12px; }
-.browser-details-header { min-height: 32px; box-shadow: inset 0 -1px @v_line; }
-.browser-details-header label { font-weight: 600; }
-.browser-preview { padding: 12px; }
-.browser-preview .heading { min-height: 24px; }
-#browser-selected-preview:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
-.browser-metadata { padding: 0; font-size: .92em; }
-.browser-state { padding: 16px; }
-.photo-grid { padding: 12px; }
-.photo-grid > child { padding: 4px; border-radius: 8px; border: 1px solid transparent; border-left-width: 3px; }
-.browser-tile { padding: 0; }
-.browser-tile label { min-height: 20px; }
-.browser-tile picture, .film-tile picture { border-radius: 6px; }
-.selection-bar { min-height: 39px; padding: 0 12px; border-radius: 0; border-top: 1px solid @v_line; }
-.selection-bar button { min-height: 32px; padding: 0 8px; }
-.filmstrip { background: @v_stage; color: @v_stage_ink; box-shadow: inset 0 1px @v_line; }
-#browser-filmstrip { padding: 7px 8px 8px; background: transparent; }
-#browser-filmstrip > row { padding: 0; margin: 0 3px; background: transparent; border-radius: 6px; }
-#browser-filmstrip > row:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
-.film-tile { min-width: 80px; min-height: 56px; border-radius: 6px; }
-.film-tile.film-active { box-shadow: inset 0 0 0 2px @v_rule; }
-.film-tick { min-width: 12px; min-height: 2px; }
-.film-active .film-tick { background: @v_rule; }
-.editor #image-filmstrip-toggle { min-width: 16px; min-height: 32px; padding: 0 8px; border: 0; border-radius: 6px; }
-.editor #image-filmstrip-toggle.compact-toggle { min-width: 32px; padding: 0; }
-.editor #image-filmstrip-toggle:checked { background: @v_selected; color: @v_selected_ink; box-shadow: inset 0 -2px @v_selected_rule; }
-.utility-footer { border-top: 1px solid @v_line; padding: 12px; }
-.utility-footer button { min-height: 32px; padding: 0 8px; }
-.utility-footer button:not(.suggested-action) { background: transparent; box-shadow: none; }
-.secondary-action-bar { padding: 3px 8px 4px; background: @v_dock; color: @v_dock_ink; border-bottom: 1px solid @v_line; }
-.secondary-action-bar separator, .comparison-hud separator { min-width: 1px; margin: 4px; background: @v_line; }
-.secondary-action-bar button, .secondary-action-bar checkbutton, .secondary-action-bar scale,
-.comparison-hud button { min-width: 32px; min-height: 32px; padding: 0; border-radius: 6px; }
-.secondary-action-bar button, .comparison-hud button { padding: 0 4px; border: 0; background: transparent; box-shadow: none; }
-.secondary-action-bar > button { padding: 0; }
-.secondary-action-bar #comparison-return { padding: 0 4px; }
-.secondary-action-bar #comparison-settings > button { padding: 0; }
-#comparison-overlay-opacity-value, .comparison-hud { font-feature-settings: "tnum"; }
-#comparison-overlay-opacity-value { font-size: .92em; }
-.comparison-hud { margin: 0 8px 4px; padding: 4px 8px; background: @v_card; color: @v_ink; border: 1px solid @v_edge; border-radius: 21px; }
-.comparison-hud spinbutton text { min-width: 42px; padding: 0 4px; }
-.secondary-action-bar button:checked, .comparison-hud button.checked-preset { box-shadow: inset 0 -2px @v_selected_rule; }
-.editor:not(.high-contrast) .secondary-action-bar button:not(:disabled):hover,
-.editor:not(.high-contrast) .secondary-action-bar checkbutton:not(:disabled):hover,
-.editor:not(.high-contrast) .comparison-hud button:not(:disabled):hover { background-color: alpha(currentColor, .07); }
-.editor:not(.high-contrast) .secondary-action-bar button:not(:disabled):active,
-.editor:not(.high-contrast) .secondary-action-bar checkbutton:not(:disabled):active,
-.editor:not(.high-contrast) .comparison-hud button:not(:disabled):active { background-color: alpha(currentColor, .12); }
-.editor .secondary-action-bar button:focus-visible, .editor .secondary-action-bar checkbutton:focus-visible,
-.editor .secondary-action-bar scale:focus-visible,
-.editor .comparison-hud button:focus-visible, .editor .comparison-hud spinbutton:focus-within { outline: 2px solid currentColor; outline-offset: -2px; }
-.editor.high-contrast .secondary-action-bar { border-color: @v_dock_ink; }
-.editor.high-contrast .secondary-action-bar separator { background: @v_dock_ink; }
-.editor.high-contrast .comparison-hud { background: @v_dock; color: @v_dock_ink; border-color: @v_dock_ink; box-shadow: none; }
-.editor.high-contrast .comparison-hud spinbutton,
-.editor.high-contrast .comparison-hud spinbutton text { background: @v_dock; color: @v_dock_ink; }
-.editor.high-contrast .secondary-action-bar button:not(:disabled),
-.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled),
-.editor.high-contrast .comparison-hud button:not(:disabled) { color: @v_dock_ink; }
-.editor.high-contrast .secondary-action-bar button:not(:disabled):hover,
-.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled):hover,
-.editor.high-contrast .comparison-hud button:not(:disabled):hover { box-shadow: inset 0 0 0 1px @v_dock_ink; }
-.editor.high-contrast .secondary-action-bar button:not(:disabled):checked,
-.editor.high-contrast .secondary-action-bar button:not(:disabled):active,
-.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled):active,
-.editor.high-contrast .comparison-hud button:not(:disabled).checked-preset,
-.editor.high-contrast .comparison-hud button:not(:disabled):active { background: @v_dock_ink; color: @v_dock; box-shadow: inset 0 -3px @v_dock; }
-.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled) check {
-  color: @v_dock_ink; background: @v_dock; border: 1px solid @v_dock_ink; box-shadow: none;
-}
-.editor.high-contrast .secondary-action-bar checkbutton:not(:disabled):active check {
-  color: @v_dock; background: @v_dock_ink; border-color: @v_dock;
-}
-.editor.legacy-high-contrast .secondary-action-bar label,
-.editor.legacy-high-contrast .secondary-action-bar button image,
-.editor.legacy-high-contrast .comparison-hud label,
-.editor.legacy-high-contrast .comparison-hud button image { color: inherit; }
-.comparison-pane { border: 1px solid @v_line; }
-.comparison-pane:not(.active):hover { border-color: @v_edge; }
-.comparison-pane.active { border-color: @v_rule; }
-.comparison-facts, .info-detail, #comparison-pane-state { font-size: .92em; }
-.comparison-pane overlay > :focus-visible { outline: 2px solid @v_focus; outline-offset: -4px; box-shadow: inset 0 0 0 2px @v_dock; }
-.info-card { padding: 6px; border: 1px solid #aab6c4; border-radius: 6px; background: rgba(18,21,26,.65); color: #f7f9fc; }
-.info-card.info-compact { padding: 4px; }
-.info-title { font-weight: 600; }
-.info-histogram { background: #12151a; }
-.editor.high-contrast .info-card, .editor.legacy-high-contrast .info-card,
-.editor.high-contrast .info-histogram, .editor.legacy-high-contrast .info-histogram { background: @v_dock; color: @v_dock_ink; border-color: @v_dock_ink; }
-.editor.high-contrast .comparison-pane, .editor.legacy-high-contrast .comparison-pane,
-.editor.high-contrast .comparison-pane:not(.active):hover,
-.editor.legacy-high-contrast .comparison-pane:not(.active):hover { border: 2px solid @v_dock_ink; }
-.editor.high-contrast .comparison-pane.active > .comparison-heading,
-.editor.legacy-high-contrast .comparison-pane.active > .comparison-heading { box-shadow: inset 2px 0 @v_dock_ink, inset -2px 0 @v_dock_ink; }
+#history-footer button { min-width: 28px; min-height: 28px; padding: 0 6px; border-radius: 6px; }
 
-/* Ordered editing controls use native focus, checked and expanded states. */
+/* 8. Overlay Split, Adjustment Stack, Dialogs & Paned Dividers */
+overlay-split-view > dimming { background: rgba(0, 0, 0, 0.36); }
+.high-contrast overlay-split-view > dimming { background: black; }
+overlay-split-view > sidebar { box-shadow: none; }
+.export-form { padding: 8px; }
+.editor paned > separator { min-width: 5px; background: @v_window; box-shadow: inset -1px 0 @v_line; }
+.editor #image-bench > separator {
+  background-color: @v_window;
+  background-image: linear-gradient(@v_line, @v_line);
+  background-position: center;
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+  box-shadow: none;
+}
+.notice-bar { padding: 6px 12px; background: @v_card; border-top: 1px solid @v_line; }
+.action-result { min-height: 34px; padding: 0 8px; }
+.utility-footer { border-top: 1px solid @v_line; padding: 8px 10px; }
+.utility-footer button { min-height: 28px; padding: 0 10px; border-radius: 6px; }
+.utility-footer button:not(.suggested-action) { background: transparent; box-shadow: none; }
+
 .adjustment-list row { border-bottom: 1px solid @v_line; border-left: 2px solid transparent; }
 .inspector .adjustment-list row { padding: 0; border-radius: 0; }
-.adjustment-list row:selected { border-left-color: @v_rule; }
-.adjustment-header { min-height: 36px; padding: 0 4px; }
-.adjustment-header button, .adjustment-header menubutton > button { min-width: 32px; min-height: 32px; padding: 0 2px; background: transparent; box-shadow: none; }
-.adjustment-header button label { font-weight: 600; }
-.adjustment-parameters { padding: 8px 10px 12px; }
-.adjustment-summary { font-size: .92em; padding: 0 12px 8px 30px; }
-.adjustment-parameters spinbutton { min-width: 120px; min-height: 32px; }
-.adjustment-parameters spinbutton text { min-width: 44px; padding: 0 4px; }
-.adjustment-parameters spinbutton button { min-width: 32px; padding: 0 2px; }
-.adjustment-add { min-height: 32px; }
-.adjustment-picker { padding: 8px; }
-.adjustment-picker button { min-height: 32px; padding: 0 8px; }
-.adjustment-picker expander { padding: 4px 0; }
+.adjustment-list row:selected { border-left-color: @v_selected_rule; background: @v_selected; color: @v_selected_ink; }
+.adjustment-header { min-height: 30px; padding: 0 4px; }
+.adjustment-header button, .adjustment-header menubutton > button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
+}
+.adjustment-header button label { font-weight: 600; font-size: 12.5px; }
+.adjustment-parameters { padding: 6px 8px 8px; background: @v_card; color: @v_ink; }
+.adjustment-summary { font-size: 11.5px; padding: 0 10px 6px 26px; color: @v_quiet; }
+.adjustment-add { min-height: 28px; }
+.adjustment-picker { padding: 6px; }
+.adjustment-picker button { min-height: 28px; padding: 0 8px; }
+.adjustment-picker expander { padding: 2px 0; }
 
+/* 9. Compact 26px Status / Footer Bar + Browse Inline Thumb-Size Slider */
+.status-bar {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  box-shadow: inset 0 1px @v_line;
+  font-feature-settings: "tnum";
+}
+.browser-thumb-zoom { margin-left: 8px; }
+.browser-thumb-zoom .thumb-zoom-btn {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: @v_quiet;
+}
+.browser-thumb-zoom .thumb-zoom-btn:hover:not(:disabled) {
+  color: @v_ink;
+  background: alpha(currentColor, 0.10);
+}
+scale.thumb-zoom-scale { min-height: 20px; padding: 0; margin: 0 2px; }
+scale.thumb-zoom-scale trough {
+  min-height: 3px;
+  border-radius: 2px;
+  background: @v_edge;
+}
+scale.thumb-zoom-scale highlight {
+  min-height: 3px;
+  border-radius: 2px;
+  background: @v_rule;
+}
+scale.thumb-zoom-scale slider {
+  min-width: 10px;
+  min-height: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: @v_ink;
+}
+.photo-opening-progress > trough, .photo-opening-progress > trough > progress {
+  min-height: 3px;
+  border-radius: 3px;
+}
 
+/* 10. Welcome Stage & Compact Recent Locations */
 #editor-canvas, .workspace-welcome { background: @v_stage; color: @v_stage_ink; }
-.workspace-welcome .title { font-size: 1.65em; font-weight: 600; }
-.heading { font-size: 1.15em; font-weight: 600; }
+.workspace-welcome .title { font-size: 1.45em; font-weight: 600; }
+.workspace-welcome button.suggested-action { background: @v_primary; color: @v_primary_ink; }
+.workspace-welcome button {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.recents-heading { min-height: 16px; font-size: 11.5px; font-weight: 600; color: @v_quiet; }
+.recents-card {
+  box-shadow: inset 0 0 0 1px @v_line;
+  border-radius: 8px;
+  background: @v_card;
+  color: @v_ink;
+}
+.recent-location { min-height: 36px; padding: 0 8px; }
+.editor .recent-locations button {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+}
+.recent-leaf { font-size: 12.5px; font-weight: 600; }
+.recent-parent { font-size: 11.5px; color: @v_quiet; }
+.recents-card scrollbar.vertical slider { min-width: 4px; }
+.numeric { font-feature-settings: "tnum"; }
+.heading { font-size: 1.05em; font-weight: 600; }
+
+/* 11. Unified Secondary Action Bar (34px) & Bar Toggles */
 .workspace-header, .tool-options, .tool-rail, .status-bar,
-.inspector, .inspector-tabs, .docked-instrument, .browser-location, .browser-tools,
+.inspector, .docked-instrument, .browser-location, .browser-tools,
 .browser-navigation, .browser-preview, .browser-metadata, .selection-bar {
   background: @v_dock;
   color: @v_dock_ink;
 }
-#curve-canvas { background-color: @v_stage; box-shadow: inset 0 0 0 1px @v_edge; }
-#photo-target { min-height: 36px; margin-bottom: 8px; }
-#photo-target .photo-target-title { font-size: 16px; font-weight: 600; }
-#photo-target .photo-target-subtitle { font-size: 12px; color: @v_quiet; }
-.photo-section { background: @v_card; border: 1px solid @v_line; border-radius: 10px; margin-bottom: 8px; padding: 0 9px 8px; }
-.photo-section > title { min-height: 36px; font-weight: 600; }
-#curve-channel button { min-width: 0; min-height: 32px; padding: 0 4px; }
-#curve-channel button:checked { box-shadow: inset 0 -2px @v_rule; }
-.pending-edit text { text-decoration-line: underline; }
-scale.pending-edit slider, .direct-photo .pending-edit scale slider {
-  border-color: @v_rule;
-  box-shadow: 0 0 0 2px @v_rule;
+.secondary-action-bar {
+  min-height: 32px;
+  padding: 3px 8px;
+  background: @v_dock;
+  color: @v_dock_ink;
+  border-bottom: 1px solid @v_line;
 }
-#curve-canvas:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
-.muted, .status-bar { color: @v_quiet; }
-.editor.theme-system .status-bar, .editor.theme-system .tool-options .muted { color: @v_dock_ink; }
-.workspace-header { box-shadow: inset 0 -1px @v_line; }
-.status-bar { box-shadow: inset 0 1px @v_line; }
-.adjustment-parameters, .browser-preview picture { background: @v_card; color: @v_ink; }
-.comparison-heading { min-height: 28px; padding: 0 8px; background: @v_dock; color: @v_dock_ink; box-shadow: inset 0 -1px @v_line; }
-.workspace-welcome button.suggested-action { background: @v_primary; color: @v_primary_ink; }
-.workspace-welcome button, .tool-options button,
-.selection-bar button {
-  min-width: 32px; min-height: 32px; padding-top: 0; padding-bottom: 0; border-radius: 6px;
+.secondary-action-bar separator, .comparison-hud separator {
+  min-width: 1px;
+  margin: 4px;
+  background: @v_line;
 }
-.workspace-header button, .zoom-hud button { border-radius: 6px; }
-.browser-metadata, .browser-file-row, .status-bar { font-feature-settings: "tnum"; }
-#zoom-hud .zoom-hud { border-radius: 21px; font-feature-settings: "tnum"; }
-#zoom-hud .zoom-hud > button { padding: 0; }
-.editor.high-contrast #zoom-hud .zoom-hud {
-  background: #FFFFFF; color: #000000; border-color: currentColor; box-shadow: none;
+.secondary-action-bar button, .secondary-action-bar menubutton > button,
+.secondary-action-bar scale, .comparison-hud button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12.5px;
 }
-.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity { background: #000000; color: #FFFFFF; }
-.editor.high-contrast #zoom-hud .zoom-hud spinbutton,
-.editor.high-contrast #zoom-hud .zoom-hud spinbutton text { color: inherit; background: transparent; }
-.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled) { color: inherit; }
-.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled):hover { box-shadow: inset 0 0 0 1px currentColor; }
-.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled):active,
-.editor.high-contrast #zoom-hud .zoom-hud button.checked-preset {
-  background: #000000; color: #FFFFFF;
+.secondary-action-bar > button { padding: 0; }
+.secondary-action-bar #comparison-return { padding: 0 6px; }
+.secondary-action-bar #comparison-settings > button { padding: 0 4px; }
+.secondary-action-bar .comparison-overlay-directions {
+  border-radius: 6px;
+  background: @v_well;
+  border: 1px solid @v_line;
+  padding: 1px;
 }
-.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity button:not(:disabled):active,
-.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity button.checked-preset {
-  background: #FFFFFF; color: #000000;
+.secondary-action-bar .comparison-overlay-btn {
+  min-height: 28px;
+  min-width: 78px;
+  padding: 0 11px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
 }
-.editor.high-contrast #zoom-hud .zoom-hud button.checked-preset { box-shadow: inset 0 -2px currentColor; }
-.editor.high-contrast #zoom-hud .zoom-hud button:focus-visible,
-.editor.high-contrast #zoom-hud .zoom-hud spinbutton:focus-within { outline: 2px solid currentColor; outline-offset: -2px; }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud {
-  background: rgba(18,22,28,.58); color: #F6F7F9;
-  border-color: rgba(246,247,249,.28); box-shadow: 0 0 0 1px rgba(18,22,28,.80);
-  text-shadow: 0 0 1px rgba(0,0,0,.85); -gtk-icon-shadow: 0 0 1px rgba(0,0,0,.85);
-}
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud:hover,
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud:focus-within { background: rgba(18,22,28,.76); }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled),
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom spinbutton,
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom spinbutton text { color: #F6F7F9; }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:disabled { color: #A0A8B4; }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom spinbutton { background: rgba(0,0,0,.32); }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled):hover { background: rgba(255,255,255,.10); }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled):active { background: rgba(255,255,255,.16); }
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button.checked-preset:not(:hover):not(:active) {
-  background: rgba(18,22,28,.16);
-}
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button.checked-preset {
-  box-shadow: inset 0 0 0 1px rgba(246,247,249,.6), inset 0 -3px #F6F7F9;
-}
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:focus-visible,
-.editor:not(.high-contrast) #zoom-hud.viewer-zoom spinbutton:focus-within { outline: 2px solid #A9CAFF; outline-offset: -2px; }
-#browser-folder-tree > row, .browser-rows > row { border-left: 3px solid transparent; }
-#browser-folder-tree > row:selected, .browser-rows > row:selected { border-left-color: @v_selected_rule; }
-.browser-details-header { border-left: 3px solid transparent; }
-#browser-folder-tree > row:dir(rtl), .browser-rows > row:dir(rtl), .photo-grid > child:dir(rtl), .browser-details-header:dir(rtl) { border-left-width: 0; border-right: 3px solid transparent; }
-#browser-folder-tree > row:selected:dir(rtl), .browser-rows > row:selected:dir(rtl), .photo-grid > child:selected:dir(rtl) { border-right-color: @v_selected_rule; }
-.workspace-modes button.active, .inspector-tabs button:checked,
-.instrument-title button:checked,
-.editor .tool-rail button.selected-action, .adjustment-list row:selected {
+.secondary-action-bar .comparison-overlay-btn:checked {
   background: @v_selected;
   color: @v_selected_ink;
+  box-shadow: inset 0 0 0 1px @v_selected_rule;
 }
-.workspace-modes button.active, .inspector-tabs button:checked { box-shadow: inset 0 -2px @v_selected_rule; }
-.secondary-action-bar .linked button:dir(ltr):first-child, .secondary-action-bar .linked button:dir(rtl):last-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.secondary-action-bar .linked button:dir(ltr):last-child, .secondary-action-bar .linked button:dir(rtl):first-child { border-top-left-radius: 0; border-bottom-left-radius: 0; }
-.adjustment-list row:selected { border-left-color: @v_selected_rule; }
-.adjustment-parameters scale highlight { background: @v_primary; }
-.adjustment-parameters spinbutton text selection { background: @v_selected; color: @v_selected_ink; }
-.editor button:focus-visible, .editor spinbutton:not(.error):focus-within {
+.secondary-action-bar .comparison-opacity-menu > button {
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: @v_well;
+  border: 1px solid @v_line;
+  font-size: 12px;
+  font-feature-settings: "tnum";
+}
+.secondary-action-bar .comparison-opacity-menu:disabled > button {
+  opacity: 0.45;
+}
+.comparison-opacity-popover {
+  padding: 10px 12px;
+  min-width: 196px;
+}
+.comparison-opacity-popover .heading {
+  font-size: 12px;
+  font-weight: 600;
+}
+.comparison-opacity-preset {
+  min-height: 24px;
+  min-width: 38px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-feature-settings: "tnum";
+  border-radius: 4px;
+  border: 1px solid @v_line;
+}
+.secondary-action-bar button:checked,
+.secondary-action-bar .bar-toggle:checked,
+.comparison-hud button.checked-preset {
+  background: @v_selected;
+  color: @v_selected_ink;
+  box-shadow: inset 0 -2px @v_selected_rule;
+}
+.editor #comparison-return.compact-toggle,
+.editor #comparison-filenames.compact-toggle {
+  padding: 0 6px;
+}
+.tool-options button, .tool-options dropdown { min-height: 26px; }
+
+/* 12. Darkroom-Glass Floating Zoom HUD & Comparison HUD */
+.zoom-hud {
+  background: @v_card;
+  color: @v_ink;
+  border: 1px solid @v_edge;
+  border-radius: 999px;
+  padding: 3px 6px;
+  box-shadow: 0 6px 20px @v_lift;
+  font-feature-settings: "tnum";
+}
+.zoom-hud button, .zoom-hud menubutton > button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+}
+.zoom-hud .stepper, .comparison-hud .stepper {
+  min-height: 24px;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.08);
+  border-color: alpha(currentColor, 0.16);
+}
+.zoom-hud .stepper .stepper-btn, .comparison-hud .stepper .stepper-btn {
+  min-width: 22px;
+  min-height: 22px;
+}
+.zoom-hud .stepper .stepper-dec, .comparison-hud .stepper .stepper-dec { border-radius: 999px 0 0 999px; }
+.zoom-hud .stepper .stepper-inc, .comparison-hud .stepper .stepper-inc { border-radius: 0 999px 999px 0; }
+.zoom-hud .stepper .stepper-entry, .comparison-hud .stepper .stepper-entry {
+  min-width: 30px;
+  min-height: 22px;
+  padding: 0 2px;
+  font-size: 12px;
+}
+.zoom-hud .stepper .stepper-suffix, .comparison-hud .stepper .stepper-suffix {
+  padding: 0 4px 0 0;
+  font-size: 11.5px;
+}
+.zoom-hud separator { margin: 4px 2px; }
+#zoom-hud .zoom-hud > button { padding: 0 6px; }
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud {
+  background: rgba(20, 22, 24, 0.78);
+  color: #f3f5f8;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud:hover,
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .zoom-hud:focus-within {
+  background: rgba(20, 22, 24, 0.90);
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled),
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .stepper,
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .stepper .stepper-entry,
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .stepper .stepper-btn { color: #f3f5f8; }
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:disabled { color: #929aa6; }
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled):hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:not(:disabled):active {
+  background: rgba(255, 255, 255, 0.18);
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button.checked-preset {
+  background: rgba(144, 177, 206, 0.24);
+  box-shadow: inset 0 -2px #90b1ce;
+}
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom button:focus-visible,
+.editor:not(.high-contrast) #zoom-hud.viewer-zoom .stepper:focus-within {
+  outline: 2px solid #90b1ce;
+  outline-offset: -2px;
+}
+
+.comparison-hud {
+  margin: 0 8px 4px;
+  padding: 3px 6px;
+  background: @v_card;
+  color: @v_ink;
+  border: 1px solid @v_edge;
+  border-radius: 999px;
+  font-feature-settings: "tnum";
+}
+#comparison-overlay-opacity-value { font-size: 11.5px; font-feature-settings: "tnum"; }
+.comparison-heading {
+  min-height: 26px;
+  padding: 0 8px;
+  background: @v_dock;
+}
+.comparison-letter-badge {
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  background: @v_selected;
+  color: @v_selected_ink;
+  color: @v_dock_ink;
+  box-shadow: inset 0 -1px @v_line;
+  font-size: 12px;
+}
+.comparison-pane { border: 1px solid @v_line; }
+.comparison-pane:not(.active):hover { border-color: @v_edge; }
+.comparison-pane.active { border-color: @v_rule; }
+.comparison-facts, .info-detail, #comparison-pane-state { font-size: 11.5px; }
+.comparison-pane overlay > :focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 2px @v_dock;
+}
+
+/* 13. Info Overlays (Histogram & EXIF HUD) */
+.info-card {
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 7px;
+  background: rgba(20, 22, 24, 0.80);
+  color: #f3f5f8;
+}
+.info-card.info-compact { padding: 4px 6px; }
+.info-title { font-weight: 600; font-size: 11.5px; }
+.info-histogram { background: rgba(14, 16, 18, 0.72); border-radius: 4px; }
+
+/* 14. Browse Workspace (Single-Bar Native Explorer + Independent Favorites & Folders) */
+.browser-navigation { padding: 4px 0; }
+.sidebar-section-header {
+  min-height: 26px;
+  padding: 0 10px 0 14px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: @v_quiet;
+}
+.sidebar-section-header:hover {
+  background: alpha(currentColor, 0.06);
+  color: @v_dock_ink;
+}
+.sidebar-section-header:focus-visible {
   outline: 2px solid @v_focus;
   outline-offset: -2px;
 }
+.sidebar-section-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: inherit;
+}
+.sidebar-section-chevron {
+  opacity: 0.72;
+}
+.sidebar-section-divider {
+  min-height: 1px;
+  margin: 6px 10px;
+  background: @v_line;
+}
+.browser-places-scroll {
+  background: transparent;
+}
+#browser-places {
+  margin: 0;
+  padding: 0;
+}
+#browser-folder-tree {
+  margin: 0 6px;
+  background: transparent;
+}
+#browser-places button.favorite-row {
+  min-height: 28px;
+  margin: 1px 6px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: @v_dock_ink;
+  transition: background-color 120ms ease;
+}
+#browser-places button.favorite-row:hover {
+  background: alpha(currentColor, 0.08);
+}
+#browser-places button.favorite-row:active {
+  background: alpha(currentColor, 0.14);
+}
+#browser-places button.favorite-row:focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: -2px;
+}
+#browser-places button.favorite-row.favorite-missing {
+  opacity: 0.65;
+}
+#browser-places button.current-folder,
+#browser-folder-tree .current-folder {
+  background: @v_selected;
+  color: @v_selected_ink;
+  box-shadow: inset 2px 0 @v_selected_rule;
+}
+.editor #browser-tree-preview > separator {
+  min-height: 12px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  box-shadow: inset 0 1px @v_line;
+  background-image: linear-gradient(@v_edge, @v_edge);
+  background-size: 36px 3px;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.editor #browser-tree-preview > separator:hover {
+  background-image: linear-gradient(@v_selected_rule, @v_selected_rule);
+  background-size: 48px 3px;
+}
+.editor #browser-tree-preview.browser-split-collapsed > separator {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background-image: none;
+}
+#browser-folder-tree > row {
+  min-height: 28px;
+  margin: 1px 0;
+  padding: 0 4px;
+  border-radius: 6px;
+  border-left: 2px solid transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+#browser-folder-tree > row:selected,
+.browser-rows > row:selected,
+.photo-grid > child:selected {
+  background: @v_selected;
+  color: @v_selected_ink;
+  border-left-color: @v_selected_rule;
+}
+#browser-folder-tree > row:focus-visible,
+.browser-rows > row:focus-visible,
+.photo-grid > child:focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: -2px;
+}
+
+.browser-preview { padding: 2px 8px 8px 8px; }
+.browser-preview-header { min-height: 26px; padding: 0 8px 2px 14px; }
+.browser-preview-title { font-size: 10.5px; font-weight: 600; color: @v_quiet; letter-spacing: 0.08em; }
+.browser-preview-toggle {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  color: @v_quiet;
+}
+.browser-preview-toggle:hover {
+  background: alpha(currentColor, 0.10);
+  color: @v_dock_ink;
+}
+.browser-preview-toggle:checked {
+  background: transparent;
+  box-shadow: none;
+  color: @v_quiet;
+}
+.browser-preview-toggle:checked:hover {
+  background: alpha(currentColor, 0.10);
+  color: @v_dock_ink;
+}
+.browser-preview-stage {
+  background: @v_stage;
+  border: 1px solid @v_line;
+  border-radius: 6px;
+  padding: 4px;
+  min-height: 110px;
+}
+.browser-preview-empty {
+  font-size: 11.5px;
+  color: @v_quiet;
+}
+.browser-preview picture { background: transparent; color: @v_ink; }
+.browser-preview .heading { min-height: 20px; font-size: 12px; font-weight: 600; }
+#browser-selected-preview:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
+.browser-metadata { padding: 0; font-size: 11.5px; color: @v_quiet; font-feature-settings: "tnum"; }
+
+/* Single 38px Native-Explorer Browse Header */
+.browser-location {
+  min-height: 38px;
+  padding: 4px 10px;
+  background: @v_dock;
+  box-shadow: inset 0 -1px @v_line;
+}
+.browser-location button.browser-bar-icon {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 6px;
+  color: @v_quiet;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.browser-location button.browser-bar-icon:hover:not(:disabled) {
+  color: @v_dock_ink;
+}
+.browser-location button.browser-bar-icon:disabled {
+  opacity: 0.45;
+}
+.path-pill {
+  min-height: 30px;
+  padding: 0 2px 0 4px;
+  border-radius: 7px;
+  background: @v_stage;
+  box-shadow: inset 0 0 0 1px @v_edge;
+  transition: box-shadow 120ms ease;
+}
+.path-pill:focus-within {
+  box-shadow: inset 0 0 0 2px @v_focus;
+}
+#browser-location {
+  min-height: 28px;
+  padding: 0 6px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  font-size: 12.5px;
+  color: @v_stage_ink;
+}
+#browser-breadcrumbs button.crumb-ancestor,
+#browser-breadcrumbs button.crumb-leaf,
+#browser-breadcrumbs menubutton.crumb-overflow > button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  background: transparent;
+  box-shadow: none;
+}
+#browser-breadcrumbs button.crumb-ancestor {
+  color: @v_quiet;
+  font-weight: 500;
+}
+#browser-breadcrumbs button.crumb-ancestor:hover {
+  color: @v_stage_ink;
+  background: alpha(currentColor, 0.08);
+}
+#browser-breadcrumbs button.crumb-leaf {
+  color: @v_stage_ink;
+  font-weight: 600;
+}
+#browser-breadcrumbs button.crumb-leaf:hover {
+  background: transparent;
+}
+.crumb-sep {
+  padding: 0 1px;
+  font-size: 12px;
+  color: @v_quiet;
+  opacity: 0.55;
+}
+menubutton.path-pill-menu > button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 5px;
+  color: @v_quiet;
+}
+menubutton.path-pill-menu > button:hover {
+  color: @v_stage_ink;
+}
+
+/* Linked Split View / Sort Control (58x30 = 32 + 26) */
+#browser-view-modes {
+  min-height: 30px;
+  border-radius: 6px;
+  background: @v_stage;
+  box-shadow: inset 0 0 0 1px @v_edge;
+}
+#browser-view-modes button.view-sort-primary {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid @v_line;
+  border-radius: 6px 0 0 6px;
+  color: @v_dock_ink;
+  background: transparent;
+}
+#browser-view-modes menubutton.view-sort-chevron > button {
+  min-width: 26px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 6px 6px 0;
+  color: @v_quiet;
+  background: transparent;
+}
+#browser-view-modes button.view-sort-primary:hover,
+#browser-view-modes menubutton.view-sort-chevron > button:hover {
+  background: alpha(currentColor, 0.08);
+  color: @v_dock_ink;
+}
+
+.view-sort-popover,
+.folder-menu-popover {
+  min-width: 196px;
+  padding: 6px;
+}
+.popover-group-heading {
+  padding: 4px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: @v_quiet;
+}
+.popover-divider {
+  min-height: 1px;
+  margin: 4px 6px;
+  background: @v_line;
+}
+button.view-sort-row,
+button.folder-menu-row {
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  background: transparent;
+  box-shadow: none;
+}
+button.view-sort-row:hover:not(:disabled),
+button.folder-menu-row:hover:not(:disabled) {
+  background: alpha(currentColor, 0.08);
+}
+button.view-sort-row .view-sort-check {
+  opacity: 0;
+}
+button.view-sort-row:checked .view-sort-check {
+  opacity: 1;
+}
+button.view-sort-row:checked {
+  background: @v_selected;
+  color: @v_selected_ink;
+}
+
+#browser-search {
+  min-width: 148px;
+  min-height: 30px;
+  border-radius: 7px;
+  font-size: 12px;
+  transition: min-width 180ms ease, box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
+}
+#browser-search.compact { min-width: 108px; }
+#browser-search:focus-within, #browser-search.search-active {
+  min-width: 256px;
+  box-shadow: 0 0 0 2px @v_focus, 0 4px 12px alpha(black, 0.14);
+}
+#browser-search.compact:focus-within, #browser-search.compact.search-active {
+  min-width: 184px;
+}
+.selection-bar {
+  min-height: 24px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+}
+.selection-bar button {
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.browser-photo-inset { background: @v_card; border-radius: 6px; }
+.browser-menu-options { min-width: 128px; background: transparent; }
+.browser-menu-options > row { min-height: 28px; padding: 0 8px; border-radius: 5px; }
+.browser-menu-options > row:selected { box-shadow: inset 2px 0 @v_selected_rule; }
+
+.browser-rows { background: transparent; }
+.browser-rows > row { padding: 0; border-radius: 5px; border-left: 2px solid transparent; }
+.browser-file-row { min-height: 30px; font-feature-settings: "tnum"; font-size: 12.5px; }
+.browser-file-row, .browser-details-header { padding: 0 10px; }
+.browser-details-header { min-height: 28px; box-shadow: inset 0 -1px @v_line; border-left: 2px solid transparent; font-size: 12px; }
+.browser-details-header label { font-weight: 600; color: @v_quiet; }
+.browser-state { padding: 16px; color: @v_quiet; }
+.photo-grid { padding: 10px; background: @v_stage; }
+.photo-grid > child {
+  padding: 4px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  border-left-width: 2px;
+}
+.browser-tile { padding: 0; }
+.browser-tile label { min-height: 18px; font-size: 11.5px; }
+.browser-tile picture, .film-tile picture { border-radius: 5px; }
+
+#browser-folder-tree > row:dir(rtl), .browser-rows > row:dir(rtl),
+.photo-grid > child:dir(rtl), .browser-details-header:dir(rtl) {
+  border-left-width: 0;
+  border-right: 2px solid transparent;
+}
+#browser-folder-tree > row:selected:dir(rtl),
+.browser-rows > row:selected:dir(rtl),
+.photo-grid > child:selected:dir(rtl) {
+  border-right-color: @v_selected_rule;
+}
+
+/* 15. Resizable Border-Tab Filmstrip Dock (70..210px, default 88px) */
+.filmstrip-dock {
+  background: @v_stage;
+  color: @v_stage_ink;
+}
+.filmstrip-tray {
+  background: @v_stage;
+  box-shadow: inset 0 1px @v_line;
+}
+.filmstrip-collapsed-strip {
+  min-height: 34px;
+  background: @v_stage;
+  box-shadow: inset 0 1px @v_line;
+}
+.filmstrip-toggle-tab {
+  min-width: 36px;
+  min-height: 24px;
+  padding: 0;
+  background: @v_dock;
+  color: @v_dock_ink;
+  border: 1px solid @v_edge;
+  box-shadow: 0 1px 4px @v_lift;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.filmstrip-toggle-tab.expanded {
+  border-top: 0;
+  border-radius: 0 0 6px 6px;
+}
+.filmstrip-toggle-tab.collapsed {
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+}
+.filmstrip-toggle-tab:hover {
+  background: @v_card;
+  border-color: @v_rule;
+}
+.filmstrip-toggle-tab:focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: -2px;
+}
+.filmstrip-resize-handle {
+  min-height: 7px;
+  min-width: 112px;
+  background: transparent;
+}
+.filmstrip-resize-grip {
+  min-width: 36px;
+  min-height: 2px;
+  border-radius: 999px;
+  background: @v_edge;
+  transition: background-color 140ms ease, min-width 140ms ease;
+}
+.filmstrip-resize-handle:hover .filmstrip-resize-grip {
+  background: @v_rule;
+  min-width: 52px;
+}
+.filmstrip { background: transparent; color: @v_stage_ink; }
+#browser-filmstrip { padding: 4px 52px 6px 8px; background: transparent; }
+#browser-filmstrip > row,
+#browser-filmstrip > row:selected,
+#browser-filmstrip > row:hover,
+#browser-filmstrip > row:active {
+  padding: 0;
+  margin: 0 3px;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 7px;
+}
+#browser-filmstrip > row:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
+.film-tile {
+  padding: 4px;
+  border-radius: 7px;
+  border: 2px solid transparent;
+  background: transparent;
+  opacity: 0.72;
+  transition: opacity 180ms ease, border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+}
+.film-tile:hover {
+  opacity: 0.94;
+  border-color: @v_edge;
+}
+.film-tile.film-selected,
+.film-tile.film-comparing {
+  opacity: 0.98;
+  border-color: @v_selected_rule;
+  background: alpha(@v_selected, 0.7);
+}
+.film-tile.film-active {
+  opacity: 1.0;
+  border-color: @v_rule;
+  background: @v_selected;
+  box-shadow: 0 2px 8px @v_lift;
+}
+.film-compare-badge {
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  background: @v_rule;
+  color: @v_stage;
+  box-shadow: 0 1px 3px @v_lift;
+}
+.film-tile picture {
+  border-radius: 4px;
+}
+.film-tick {
+  min-width: 14px;
+  min-height: 2px;
+  border-radius: 999px;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 180ms ease, background-color 180ms ease;
+}
+.film-active .film-tick {
+  background: @v_rule;
+  opacity: 1;
+}
+
+.instrument-title { min-height: 32px; padding: 2px 8px; border-bottom: 1px solid @v_line; }
+.instrument-title button, .instrument-title menubutton > button {
+  min-height: 26px;
+  min-width: 26px;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.instrument-body { padding: 10px; }
+.docked-instrument { background: @v_window; border-bottom: 1px solid @v_line; }
+
+/* 16. Semantic States, Focus Rings & Interactive Hovers */
+.muted, .status-bar { color: @v_quiet; }
+.editor .tool-rail button.selected-action,
+.instrument-title button:checked {
+  background: @v_selected;
+  color: @v_selected_ink;
+}
+.secondary-action-bar .linked button:dir(ltr):first-child,
+.secondary-action-bar .linked button:dir(rtl):last-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.secondary-action-bar .linked button:dir(ltr):last-child,
+.secondary-action-bar .linked button:dir(rtl):first-child {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.editor button:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
 .editor .workspace-welcome button.suggested-action:focus-visible { outline-color: @v_primary_ink; }
 .editor .tool-rail button.selected-action:focus-visible,
-.editor .workspace-modes button.active:focus-visible, .editor .inspector-tabs button:checked:focus-visible,
+.editor .workspace-modes button.active:focus-visible,
+.editor .inspector-tabs button:checked:focus-visible,
 .editor .instrument-title button:checked:focus-visible,
-#browser-folder-tree > row:selected:focus-visible, .browser-rows > row:selected:focus-visible,
+#browser-folder-tree > row:selected:focus-visible,
+.browser-rows > row:selected:focus-visible,
 .photo-grid > child:selected:focus-visible { outline-color: @v_selected_focus; }
 
 .editor:not(.high-contrast) .workspace-header button:not(:disabled):hover,
+.editor:not(.high-contrast) .secondary-action-bar button:not(:disabled):hover,
+.editor:not(.high-contrast) .comparison-hud button:not(:disabled):hover,
 .editor:not(.high-contrast) .browser-location button:not(:disabled):hover,
 .editor:not(.high-contrast) .selection-bar button:not(:disabled):hover,
 .editor:not(.high-contrast) .inspector-tabs button:not(:disabled):hover,
 .editor:not(.high-contrast) .zoom-hud button:not(:disabled):hover,
-.editor:not(.high-contrast) .instrument-title button:not(:disabled):hover {
-  background-image: linear-gradient(alpha(currentColor, .07), alpha(currentColor, .07));
+.editor:not(.high-contrast) .instrument-title button:not(:disabled):hover,
+.editor:not(.high-contrast) .tool-rail button:not(:disabled):hover {
+  background-color: alpha(currentColor, 0.08);
 }
 
 .editor:not(.high-contrast) .workspace-header button:not(:disabled):active,
+.editor:not(.high-contrast) .secondary-action-bar button:not(:disabled):active,
+.editor:not(.high-contrast) .comparison-hud button:not(:disabled):active,
 .editor:not(.high-contrast) .browser-location button:not(:disabled):active,
 .editor:not(.high-contrast) .selection-bar button:not(:disabled):active,
 .editor:not(.high-contrast) .inspector-tabs button:not(:disabled):active,
 .editor:not(.high-contrast) .zoom-hud button:not(:disabled):active,
-.editor:not(.high-contrast) .instrument-title button:not(:disabled):active {
-  background-image: linear-gradient(alpha(currentColor, .12), alpha(currentColor, .12));
+.editor:not(.high-contrast) .instrument-title button:not(:disabled):active,
+.editor:not(.high-contrast) .tool-rail button:not(:disabled):active {
+  background-color: alpha(currentColor, 0.14);
 }
 
+.editor .rail button.selected-action:hover,
+.editor .inspector-tabs button:checked:hover {
+  background-image: none;
+  outline: 1px solid @v_selected_rule;
+  outline-offset: -2px;
+}
+
+/* 17. High-Contrast (21:1 WCAG AAA) Strict Monochrome Overrides */
 .editor.high-contrast .workspace-header { background: @v_dock; color: @v_dock_ink; box-shadow: none; }
 .editor.high-contrast .workspace-header button.header-control,
 .editor.high-contrast .workspace-header #main-menu > button,
 .editor.high-contrast .workspace-header windowcontrols > button {
-  color: @v_dock_ink; background: transparent; box-shadow: none;
+  color: @v_dock_ink;
+  background: transparent;
+  box-shadow: none;
 }
 .editor.high-contrast .workspace-header button.header-control:not(:disabled):hover,
 .editor.high-contrast .workspace-header button.header-control:not(:disabled):active,
@@ -406,38 +1274,279 @@ scale.pending-edit slider, .direct-photo .pending-edit scale slider {
 .editor.high-contrast .workspace-header button.header-control.active,
 .editor.high-contrast .workspace-header #main-menu > button:not(:disabled):hover,
 .editor.high-contrast .workspace-header #main-menu > button:checked {
-  color: @v_selected_ink; background: @v_selected;
+  color: @v_selected_ink;
+  background: @v_selected;
 }
 .editor.high-contrast .workspace-header button.header-control:focus-visible,
 .editor.high-contrast .workspace-header #main-menu > button:focus-visible {
-  outline: 2px solid currentColor; outline-offset: -2px;
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
-.editor.high-contrast .workspace-header button.header-control:disabled { opacity: .72; }
+.editor.high-contrast .workspace-header button.header-control:disabled { opacity: 0.72; }
+.editor.high-contrast .secondary-action-bar { border-color: @v_dock_ink; }
+.editor.high-contrast .secondary-action-bar separator { background: @v_dock_ink; }
+.editor.high-contrast .comparison-hud {
+  background: @v_dock;
+  color: @v_dock_ink;
+  border-color: @v_dock_ink;
+  box-shadow: none;
+}
+.editor.high-contrast .secondary-action-bar button:not(:disabled),
+.editor.high-contrast .comparison-hud button:not(:disabled) { color: @v_dock_ink; }
+.editor.high-contrast .secondary-action-bar button:not(:disabled):hover,
+.editor.high-contrast .comparison-hud button:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px @v_dock_ink;
+}
+.editor.high-contrast .secondary-action-bar button:not(:disabled):checked,
+.editor.high-contrast .secondary-action-bar button:not(:disabled):active,
+.editor.high-contrast .comparison-hud button:not(:disabled).checked-preset,
+.editor.high-contrast .comparison-hud button:not(:disabled):active {
+  background: @v_dock_ink;
+  color: @v_dock;
+  box-shadow: inset 0 -3px @v_dock;
+}
+.editor.high-contrast #zoom-hud .zoom-hud {
+  background: #ffffff;
+  color: #000000;
+  border-color: currentColor;
+  box-shadow: none;
+}
+.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity { background: #000000; color: #ffffff; }
+.editor.high-contrast #zoom-hud .zoom-hud .stepper,
+.editor.high-contrast #zoom-hud .zoom-hud .stepper .stepper-entry,
+.editor.high-contrast #zoom-hud .zoom-hud .stepper .stepper-btn {
+  color: inherit;
+  background: transparent;
+  border-color: currentColor;
+}
+.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled) { color: inherit; }
+.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.editor.high-contrast #zoom-hud .zoom-hud button:not(:disabled):active,
+.editor.high-contrast #zoom-hud .zoom-hud button.checked-preset {
+  background: #000000;
+  color: #ffffff;
+}
+.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity button:not(:disabled):active,
+.editor.high-contrast #zoom-hud .zoom-hud.dark-polarity button.checked-preset {
+  background: #ffffff;
+  color: #000000;
+}
+.editor.high-contrast #zoom-hud .zoom-hud button.checked-preset { box-shadow: inset 0 -2px currentColor; }
+.editor.high-contrast #zoom-hud .zoom-hud button:focus-visible,
+.editor.high-contrast #zoom-hud .zoom-hud .stepper:focus-within {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.editor.high-contrast .info-card, .editor.legacy-high-contrast .info-card,
+.editor.high-contrast .info-histogram, .editor.legacy-high-contrast .info-histogram {
+  background: @v_dock;
+  color: @v_dock_ink;
+  border-color: @v_dock_ink;
+}
+.editor.high-contrast .comparison-pane, .editor.legacy-high-contrast .comparison-pane,
+.editor.high-contrast .comparison-pane:not(.active):hover,
+.editor.legacy-high-contrast .comparison-pane:not(.active):hover {
+  border: 2px solid @v_dock_ink;
+}
+.editor.high-contrast .comparison-pane.active > .comparison-heading,
+.editor.legacy-high-contrast .comparison-pane.active > .comparison-heading {
+  box-shadow: inset 2px 0 @v_dock_ink, inset -2px 0 @v_dock_ink;
+}
 .editor.legacy-high-contrast .status-bar { background: @v_dock; color: @v_dock_ink; }
 .editor.legacy-high-contrast .status-bar > label,
-.editor.legacy-high-contrast .workspace-header .workspace-document-title label {
-  color: @v_dock_ink;
-}
+.editor.legacy-high-contrast .workspace-header .workspace-document-title label { color: @v_dock_ink; }
 .editor.legacy-high-contrast .workspace-header button.header-control label,
 .editor.legacy-high-contrast .workspace-header button.header-control image,
 .editor.legacy-high-contrast .workspace-header #main-menu > button image,
-.editor.legacy-high-contrast .workspace-header windowcontrols > button image {
-  color: inherit;
+.editor.legacy-high-contrast .workspace-header windowcontrols > button image,
+.editor.legacy-high-contrast .secondary-action-bar label,
+.editor.legacy-high-contrast .secondary-action-bar button image,
+.editor.legacy-high-contrast .comparison-hud label,
+.editor.legacy-high-contrast .comparison-hud button image { color: inherit; }
+
+#inspector-pane button:disabled, .rail button:disabled {
+  color: @v_quiet;
+  opacity: 1;
+}
+.high-contrast #inspector-pane button:disabled, .high-contrast .rail button:disabled {
+  outline: 1px dashed @v_edge;
+  outline-offset: -2px;
+}
+.high-contrast .filmstrip-toggle-tab,
+.high-contrast .path-pill,
+.high-contrast #browser-view-modes {
+  box-shadow: inset 0 0 0 2px @v_dock_ink;
+}
+.high-contrast .filmstrip-toggle-tab {
+  border-width: 2px;
+  border-color: @v_dock_ink;
+  box-shadow: none;
 }
 
-#inspector-pane button:disabled, .rail button:disabled, #image-filmstrip-toggle:disabled {
-  color: @v_quiet; opacity: 1;
+/* ── Cycle 12: Before / After darkroom controls ─────────────────────────── */
+.comparison-wipe-puck {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 999px;
 }
-.high-contrast #inspector-pane button:disabled, .high-contrast .rail button:disabled,
-.high-contrast #image-filmstrip-toggle:disabled {
-  outline: 1px dashed @v_edge; outline-offset: -2px;
+.comparison-wipe-puck:focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: 2px;
 }
-.high-contrast #image-filmstrip-toggle:checked:disabled {
-  outline: 1px dashed @v_selected_ink; outline-offset: -2px;
+.comparison-before-chip,
+.comparison-after-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(14, 16, 18, 0.78);
+  color: rgba(244, 246, 248, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
-.editor .rail button.selected-action:hover,
-.editor .inspector-tabs button:checked:hover,
-.editor #image-filmstrip-toggle:checked:hover {
-  background-image: none; outline: 1px solid @v_selected_rule; outline-offset: -2px;
+.comparison-control > button,
+.comparison-control > menubutton > button {
+  min-height: 26px;
 }
-.history-list row.current:focus-visible { outline: 2px solid @v_selected_focus; outline-offset: -2px; }
+.comparison-control > menubutton > button {
+  min-width: 24px;
+  padding: 0 4px;
+}
+
+/* ── Cycle 12: Flicker-free Filmstrip vertical resize feedback ──────────── */
+.filmstrip-resize-handle.resizing .filmstrip-resize-grip {
+  background: @v_selected_rule;
+  opacity: 0.95;
+}
+.filmstrip-size-pill {
+  font-size: 11px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(14, 16, 18, 0.86);
+  color: rgba(244, 246, 248, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* ── Cycle 12: Pro Geometry Studio Controls ─────────────────────────────── */
+.orientation-action-grid {
+  margin-top: 2px;
+  margin-bottom: 4px;
+}
+.orientation-button {
+  min-height: 54px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: @v_card;
+  border: 1px solid @v_line;
+  color: @v_dock_ink;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+.orientation-button:hover {
+  background: @v_selected;
+  border-color: @v_selected_rule;
+}
+.orientation-button:active {
+  background: @v_primary;
+  color: @v_primary_ink;
+  border-color: @v_focus;
+}
+.orientation-button-label {
+  font-size: 11px;
+  font-weight: 500;
+}
+.aspect-chip-grid {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+.aspect-chip {
+  min-height: 26px;
+  min-width: 0;
+  padding: 2px 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border-radius: 5px;
+  background: @v_card;
+  border: 1px solid @v_line;
+  color: @v_dock_ink;
+}
+.aspect-chip:hover {
+  background: @v_selected;
+}
+.aspect-chip:checked {
+  background: @v_selected;
+  border-color: @v_selected_rule;
+  color: @v_selected_ink;
+  font-weight: 600;
+}
+.geometry-readout {
+  font-size: 11.5px;
+  font-weight: 500;
+  font-feature-settings: "tnum";
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: @v_card;
+  border: 1px solid @v_line;
+  color: @v_dock_ink;
+}
+.geometry-pending-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: @v_selected;
+  border: 1px solid @v_selected_rule;
+  color: @v_selected_ink;
+}
+.resize-upscale-warning {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: rgba(214, 152, 52, 0.16);
+  border: 1px solid rgba(214, 152, 52, 0.55);
+  color: #e6a844;
+}
+.editor.theme-system:not(.high-contrast) .resize-upscale-warning,
+.editor.theme-light:not(.high-contrast) .resize-upscale-warning {
+  background: alpha(@warning_color, 0.14);
+  border-color: alpha(@warning_color, 0.45);
+  color: @warning_color;
+}
+/* Native OS System theme refinement: let libadwaita surfaces & controls feel genuinely native */
+.editor.theme-system:not(.high-contrast) .workspace-header {
+  background: @headerbar_bg_color;
+  color: @headerbar_fg_color;
+  box-shadow: inset 0 -1px @borders;
+}
+.editor.theme-system:not(.high-contrast) .workspace-modes {
+  background: alpha(@window_fg_color, 0.06);
+  border-color: transparent;
+}
+.editor.theme-system:not(.high-contrast) .workspace-modes button.active {
+  background: @card_bg_color;
+  color: @window_fg_color;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 0 1px alpha(@window_fg_color, 0.10);
+}
+.editor.theme-system:not(.high-contrast) .status-bar {
+  background: @window_bg_color;
+  color: @v_quiet;
+}
+.geometry-hint {
+  font-size: 11px;
+  color: @v_quiet;
+}
+.geometry-footer {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid @v_line;
+}
+
+

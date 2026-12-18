@@ -126,7 +126,9 @@ fn native_replacement_retains_new_edits_and_honors_save_decisions() {
     let undo_enabled = || window.lookup_action("undo").unwrap().is_enabled();
     open(&path);
     until("clean source", || {
-        image_settled() && status.text().ends_with("Saved")
+        image_settled()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     activate(&window, "edit-image");
     assert!(!undo_enabled());
@@ -143,7 +145,8 @@ fn native_replacement_retains_new_edits_and_honors_save_decisions() {
     respond("save");
     until("Save receipt permits replacement", || {
         image_settled()
-            && status.text().ends_with("Unedited")
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Unedited")
             && text(&window).contains("ramp16.tiff")
     });
     let worker::Opened::Editable(saved) = worker::open(&path, &cancel).unwrap() else {
@@ -184,7 +187,9 @@ fn native_replacement_retains_new_edits_and_honors_save_decisions() {
     open(&path);
     respond("discard");
     until("replacement can be retried after Save As cancel", || {
-        image_settled() && status.text().ends_with("Saved")
+        image_settled()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     window.close();
     app.quit();
@@ -232,7 +237,9 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         .downcast::<Canvas>()
         .unwrap();
     until("clean native preview", || {
-        canvas.texture().is_some() && status.text().ends_with("Saved")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     let state = status.tooltip_text().unwrap();
     assert_eq!(state, "Project saved");
@@ -272,7 +279,7 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
             .iter()
             .any(|w| w.is::<gtk::ScrolledWindow>()));
         assert_eq!(status.tooltip_text().as_ref(), Some(&state));
-        assert!(status.text().ends_with("Saved"));
+        assert!(status.text().contains('×'));
         assert!(!window.lookup_action("undo").unwrap().is_enabled());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         emit_key(&d, gdk::Key::Escape, gdk::ModifierType::empty());
@@ -304,7 +311,9 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     category.set_selected(2);
     assert!(button(&prefs, "Inspect recovery…").is_mapped());
     category.set_selected(0);
+    assert_eq!(theme.selected(), 3);
     for (at, scheme, class) in [
+        (0, adw::ColorScheme::ForceDark, "theme-dark"),
         (2, adw::ColorScheme::ForceLight, "theme-light"),
         (1, adw::ColorScheme::ForceDark, "theme-gray"),
         (3, adw::ColorScheme::Default, "theme-system"),
@@ -313,7 +322,6 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         assert_eq!(adw::StyleManager::default().color_scheme(), scheme);
         assert!(window.content().unwrap().has_css_class(class));
     }
-    theme.set_selected(0);
     prefs.close();
     activate(&window, "shortcuts");
     let shortcuts = utility("Shortcuts");
@@ -352,10 +360,11 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     folder.set_text("");
     for spin in descendants(export.upcast_ref())
         .iter()
-        .filter_map(|w| w.downcast_ref::<gtk::SpinButton>())
+        .filter(|w| visualysium_desktop::workspace::is_stepper(*w))
     {
         if spin.is_sensitive() {
-            spin.set_value(spin.value() + 1.);
+            let cur = visualysium_desktop::workspace::stepper_value(spin).unwrap();
+            visualysium_desktop::workspace::set_stepper_value(spin, cur + 1.);
         }
     }
     assert_eq!(status.tooltip_text().as_ref(), Some(&state));
@@ -455,13 +464,13 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     points.set_expanded(true);
     let output = descendants(host.upcast_ref())
         .into_iter()
-        .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
+        .filter(visualysium_desktop::workspace::is_stepper)
         .find(|w| {
             w.tooltip_text().as_deref()
                 == Some("New point output · no interpolation is performed by the UI")
         })
         .unwrap();
-    output.set_value(0.75);
+    visualysium_desktop::workspace::set_stepper_value(&output, 0.75);
     button(&host, "Add Point").emit_clicked();
     let branch = gtk::Window::list_toplevels()
         .into_iter()

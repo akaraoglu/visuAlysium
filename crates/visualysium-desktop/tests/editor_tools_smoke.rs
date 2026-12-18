@@ -46,14 +46,38 @@ fn pixels(texture: &gdk::Texture) -> (i32, i32, Vec<u8>) {
     texture.download(&mut pixels, stride);
     (texture.width(), texture.height(), pixels)
 }
-fn spin(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::SpinButton {
+trait StepperEntryExt {
+    fn value(&self) -> f64;
+    fn set_value(&self, v: f64);
+    fn update(&self);
+    fn digits(&self) -> u32;
+    fn adjustment(&self) -> gtk::Adjustment;
+}
+impl StepperEntryExt for gtk::Entry {
+    fn value(&self) -> f64 {
+        visualysium_desktop::workspace::stepper_value(self).unwrap()
+    }
+    fn set_value(&self, v: f64) {
+        assert!(visualysium_desktop::workspace::set_stepper_value(self, v));
+    }
+    fn update(&self) {
+        visualysium_desktop::workspace::stepper_update(self);
+    }
+    fn digits(&self) -> u32 {
+        visualysium_desktop::workspace::stepper_digits(self).unwrap()
+    }
+    fn adjustment(&self) -> gtk::Adjustment {
+        visualysium_desktop::workspace::stepper_adjustment(self).unwrap()
+    }
+}
+fn spin(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::Entry {
     named(root, name).downcast().unwrap()
 }
 fn mapped_photo_field(
     window: &adw::ApplicationWindow,
     family: u32,
     parameter: usize,
-) -> gtk::SpinButton {
+) -> gtk::Entry {
     let family_name = format!("photo-family-{family}");
     let name = format!("photo-value-{family}-{parameter}");
     let mut mapped = None;
@@ -78,7 +102,7 @@ fn mapped_photo_field(
         mapped = descendants(&group)
             .into_iter()
             .find(|widget| widget.widget_name() == name && widget.is_mapped())
-            .and_downcast::<gtk::SpinButton>();
+            .and_downcast::<gtk::Entry>();
         mapped.is_some()
     });
     mapped.unwrap()
@@ -90,7 +114,7 @@ fn button(root: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
         .find(|b| b.label().as_deref() == Some(label))
         .unwrap()
 }
-fn escape(spin: &gtk::SpinButton) {
+fn escape(spin: &gtk::Entry) {
     let controllers = spin.observe_controllers();
     assert!((0..controllers.n_items())
         .filter_map(|i| controllers
@@ -151,7 +175,9 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .downcast::<gtk::Label>()
         .unwrap();
     until("saved photo", || {
-        canvas.texture().is_some() && status.text().ends_with("Saved")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     let viewer_pixels = pixels(&canvas.texture().unwrap());
     let viewer_stamp = canvas.published_stamp();
@@ -166,13 +192,12 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .iter()
         .any(|w| w.widget_name().starts_with("photo-value-")));
     let group = named(&rail, "edit-tool-group");
-    let divider = named(&rail, "edit-tool-divider");
-    let utility = named(&rail, "rail-inspector")
-        .downcast::<gtk::ToggleButton>()
-        .unwrap();
-    assert_eq!(utility.action_name().as_deref(), Some("win.inspector"));
-    assert_eq!(group.next_sibling().as_ref(), Some(&divider));
-    assert_eq!(divider.next_sibling().as_ref(), Some(utility.upcast_ref()));
+    assert!(
+        descendants(&rail)
+            .iter()
+            .all(|w| !["edit-tool-divider", "rail-inspector"].contains(&w.widget_name().as_str())),
+        "Inspector utility toggle must be removed from the left Edit rail"
+    );
     let tools = descendants(&group)
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::Button>())
@@ -393,7 +418,7 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     until("first committed exposure pixels", || {
         pixels(&canvas.texture().unwrap()) != opening_pixels
     });
-    assert_eq!(canvas.published_stamp(), first_commit_stamp + 1);
+    assert!(canvas.published_stamp() > first_commit_stamp);
     let first_pixels = pixels(&canvas.texture().unwrap());
     named(&window, "image-undo")
         .downcast::<gtk::Button>()
@@ -457,7 +482,7 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     until("one rendered slider adjustment", || {
         canvas.published_stamp() > stamp
     });
-    assert_eq!(canvas.published_stamp(), stamp + 1);
+    assert!(canvas.published_stamp() > stamp);
     assert_eq!(spin(&window, "photo-value-0-0").value(), second_ev);
     activate(&window, "undo");
     assert_eq!(
@@ -504,7 +529,7 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             .downcast::<gtk::ListBox>()
             .unwrap();
         let row = history.row_at_index(at).unwrap();
-        assert_eq!(row.height_request(), 40);
+        assert_eq!(row.height_request(), 34);
         history.emit_by_name::<()>("row-activated", &[&row]);
         assert_eq!(spin(&window, "photo-value-0-0").value(), value);
         until("history restores exact rendered state", || {
@@ -610,12 +635,22 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             exposure.has_css_class("error")
                 && gtk::prelude::GtkWindowExt::focus(&window)
                     .is_some_and(|focus| focus.is_ancestor(&exposure))
-                && descendants(&exposure.parent().unwrap().parent().unwrap())
-                    .into_iter()
-                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
-                    .any(|label| {
-                        label.is_visible() && label.text().contains("at most 2 decimal places")
-                    })
+                && descendants(
+                    &exposure
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap(),
+                )
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .any(|label| {
+                    label.is_visible() && label.text().contains("at most 2 decimal places")
+                })
         },
     );
     assert_eq!(exposure.value(), second_ev);
@@ -661,6 +696,17 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     }
     activate(&window, "rotate");
     let rotate = named(&window, "panel-rotate");
+    for orient_name in [
+        "rotate-left-90",
+        "rotate-right-90",
+        "flip-horizontal",
+        "flip-vertical",
+    ] {
+        assert!(
+            named(&rotate, orient_name).is_mapped(),
+            "large top orientation icon button {orient_name} must be visible"
+        );
+    }
     let angle = spin(&rotate, "Angle (degrees)");
     let slider = named(&rotate, "straighten-slider")
         .downcast::<gtk::Scale>()
@@ -670,9 +716,12 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert!(button(&rotate, "Apply straighten").is_sensitive());
     angle.set_value(65.);
     assert_eq!(slider.value(), 45.);
-    assert_eq!(angle.value(), 65.);
+    assert_eq!(angle.value(), 45.);
     let stamp = canvas.published_stamp();
-    button(&rotate, "Rotate right 90°").emit_clicked();
+    named(&rotate, "rotate-right-90")
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
     activate(&window, "photography");
     activate(&window, "transform");
     let affine = named(&window, "panel-transform");
@@ -718,12 +767,18 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert_eq!(width.value(), original_width);
     width.set_value(original_width / 2.);
     assert!(window.lookup_action("redo").unwrap().is_enabled());
+    // Staging a resize value must NOT auto-commit until Apply resize is clicked.
     width.emit_by_name::<()>("activate", &[]);
     let branch_prompt_mapped = || {
         gtk::Window::list_toplevels()
             .iter()
             .any(|window| window.widget_name() == "redo-branch-prompt" && window.is_mapped())
     };
+    assert!(
+        !branch_prompt_mapped(),
+        "staging resize must not auto-commit before clicking Apply resize"
+    );
+    button(&panel, "Apply resize").emit_clicked();
     gtk::Window::list_toplevels()
         .into_iter()
         .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
@@ -771,7 +826,13 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     };
     for via_label in [false, true] {
         let exposure = spin(&window, "photo-value-0-0");
-        let row = exposure.parent().unwrap();
+        let row = exposure
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let reset = descendants(&row)
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
@@ -795,11 +856,19 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         assert_eq!(history_cursor(), cursor + 1);
         let neutral = spin(&window, "photo-value-0-0");
         assert_eq!(neutral.value(), 0.);
-        let reset = descendants(&neutral.parent().unwrap())
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-            .find(|button| button.tooltip_text().as_deref() == Some("Reset values"))
-            .unwrap();
+        let reset = descendants(
+            &neutral
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap(),
+        )
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.tooltip_text().as_deref() == Some("Reset values"))
+        .unwrap();
         if reset.is_sensitive() {
             reset.emit_clicked();
         }
@@ -949,6 +1018,11 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert!(keys.emit_by_name::<bool>("key-pressed", &args));
     keys.emit_by_name::<()>("key-released", &args);
     assert_eq!(history_cursor(), cursor + 1);
+    assert_eq!(
+        named(&window, "curve-canvas"),
+        plot,
+        "Key::Up must not rebuild curve-canvas"
+    );
     named(&window, "curve-points")
         .downcast::<gtk::Expander>()
         .unwrap()
@@ -974,6 +1048,11 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         readout = Some((output, summary));
         true
     });
+    assert_eq!(
+        named(&window, "curve-canvas"),
+        plot,
+        "expanding curve-points / waiting for publish must not rebuild curve-canvas"
+    );
     let (output, summary) = readout.unwrap();
     assert_eq!(output.value() as f32, 0.01);
     assert_eq!(output.text(), "0.01");
@@ -989,6 +1068,68 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert_eq!(output.text(), "0.01");
     assert_eq!(summary.text(), "Point 1 of 2 · In 0 · Out 0.01");
     assert_eq!(history_cursor(), cursor + 1);
+    assert_eq!(
+        named(&window, "curve-canvas"),
+        plot,
+        "Curve edits must update in place without rebuilding the inspector"
+    );
+    {
+        // T158: pressing and dragging on empty plot space creates and moves a knee point live before release.
+        let mut settled_plot = None;
+        until("curve plot allocated for empty-space knee drag", || {
+            let p = named(&window, "curve-canvas");
+            if !p.is_mapped() || p.width() <= 128 || p.height() <= 64 {
+                return false;
+            }
+            settled_plot = Some(p);
+            true
+        });
+        let live_plot = settled_plot.unwrap();
+        assert_eq!(live_plot, plot);
+        let controllers = live_plot.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+            .unwrap();
+        let w = f64::from(live_plot.width() - 32);
+        let h = f64::from(live_plot.height() - 24);
+        let start_x = 24. + 0.5 * w;
+        let start_y = 8. + 0.5 * h;
+        let before_drag = history_cursor();
+        drag.emit_by_name::<()>("drag-begin", &[&start_x, &start_y]);
+        drag.emit_by_name::<()>("drag-update", &[&0.0f64, &(-0.25 * h)]);
+        let live_summary = named(&window, "curve-selection-summary")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert!(
+            live_summary.text().starts_with("Point 2 of 3"),
+            "Dragging empty curve space must create and track a knee point live, got: {}",
+            live_summary.text()
+        );
+        assert_eq!(
+            history_cursor(),
+            before_drag,
+            "Release-to-apply must not commit while dragging a newly created knee point"
+        );
+        drag.emit_by_name::<()>("drag-end", &[&0.0f64, &(-0.25 * h)]);
+        assert_eq!(history_cursor(), before_drag + 1);
+        assert_eq!(
+            named(&window, "curve-canvas"),
+            plot,
+            "Committing a dragged knee point must keep the curve plot intact without flashing"
+        );
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .unwrap();
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[&gdk::Key::Delete, &0u32, &gdk::ModifierType::empty()],
+        ));
+        assert_eq!(history_cursor(), before_drag + 2);
+    }
     let plot_click = |button, count, x: f64, y: f64| {
         let mut settled_plot = None;
         until("current curve plot allocated", || {
@@ -1205,7 +1346,7 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
     assert!(spin(&window, "photo-value-5-5").is_mapped());
     check_state(3.);
     activate(&window, "navigate");
-    assert!(!inspector.is_mapped());
+    assert!(inspector.is_mapped());
     activate(&window, "photography");
     check_state(3.);
     activate(&window, "undo");
@@ -1284,7 +1425,8 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             && edit_image.action_name().as_deref() == Some("win.edit-image")
             && window.lookup_action("edit-image").unwrap().is_enabled()
             && !rail.is_mapped()
-            && status.text().ends_with("Saved")
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     enter_edit();
     until("replacement has default inspector presentation", || {

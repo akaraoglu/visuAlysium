@@ -15,6 +15,7 @@ mod preferences;
 mod progressive_canvas;
 mod selection;
 mod shortcuts;
+mod stepper;
 mod tools;
 mod workflows;
 
@@ -34,6 +35,43 @@ use std::{
     time::{Duration, Instant},
 };
 use visualysium_core::*;
+
+/// Returns true when `widget` is the editable center entry of a `CenteredStepper`.
+pub fn is_stepper(widget: &impl IsA<gtk::Widget>) -> bool {
+    let w = widget.upcast_ref::<gtk::Widget>();
+    w.has_css_class("stepper-entry") && stepper::from_widget(w).is_some()
+}
+
+/// Read the underlying numeric value of a `CenteredStepper` from its entry or root widget.
+pub fn stepper_value(widget: &impl IsA<gtk::Widget>) -> Option<f64> {
+    stepper::from_widget(widget.upcast_ref::<gtk::Widget>()).map(|s| s.value())
+}
+
+/// Set the underlying numeric value of a `CenteredStepper` (matching `SpinButton::set_value`).
+pub fn set_stepper_value(widget: &impl IsA<gtk::Widget>, value: f64) -> bool {
+    let Some(s) = stepper::from_widget(widget.upcast_ref::<gtk::Widget>()) else {
+        return false;
+    };
+    s.set_value(value);
+    true
+}
+
+/// Commit pending typed text on a `CenteredStepper` (matching `SpinButton::update`).
+pub fn stepper_update(widget: &impl IsA<gtk::Widget>) {
+    if let Some(s) = stepper::from_widget(widget.upcast_ref::<gtk::Widget>()) {
+        s.update();
+    }
+}
+
+/// Read the decimal digits configured on a `CenteredStepper`.
+pub fn stepper_digits(widget: &impl IsA<gtk::Widget>) -> Option<u32> {
+    stepper::from_widget(widget.upcast_ref::<gtk::Widget>()).map(|s| s.digits())
+}
+
+/// Read the underlying `gtk::Adjustment` of a `CenteredStepper`.
+pub fn stepper_adjustment(widget: &impl IsA<gtk::Widget>) -> Option<gtk::Adjustment> {
+    stepper::from_widget(widget.upcast_ref::<gtk::Widget>()).map(|s| s.adjustment())
+}
 
 fn constrain_dropdown(dropdown: &gtk::DropDown) {
     // The selected item must not impose the longest choice's minimum width.
@@ -140,8 +178,8 @@ struct Workspace {
     after_chip: gtk::Label,
     image_info: info_overlay::InfoOverlay,
     instruments: [floating::InstrumentState; 3],
-    image_histogram: gtk::CheckButton,
-    image_exif: gtk::CheckButton,
+    image_histogram: gtk::ToggleButton,
+    image_exif: gtk::ToggleButton,
     viewer: Cell<bool>,
     hud: gtk::Revealer,
     hud_activity: Cell<Instant>,
@@ -160,21 +198,18 @@ struct Workspace {
     wipe_horizontal: Cell<bool>,
     stack: gtk::Stack,
     pages: gtk::Stack,
+    stage_pages: gtk::Stack,
+    back_forward_mode: Cell<Option<&'static str>>,
     browser: browser::Browser,
     comparison: comparison::Comparison,
     welcome: adw::StatusPage,
     inspector: gtk::Box,
     rebuilding_inspector: Cell<bool>,
     histogram: RefCell<instruments::HistogramState>,
-    image_inspector: gtk::CheckButton,
-    filmstrip_toggle: gtk::ToggleButton,
-    filmstrip_label: gtk::Label,
+    image_smoothing: gtk::ToggleButton,
+    preview_smoothing: Cell<bool>,
     welcome_open: gtk::Button,
     recents_group: adw::Clamp,
-    image_guides: gtk::MenuButton,
-    show_guides: Cell<bool>,
-    show_grid: Cell<bool>,
-    snap_guides: Cell<bool>,
     history_revision: Cell<Option<(TabId, Revision)>>,
     layers: gtk::Box,
     inspector_pages: gtk::Stack,
@@ -217,7 +252,10 @@ struct Workspace {
     header: adw::HeaderBar,
     header_slot: gtk::Box,
     options: gtk::Box,
-    options_slot: gtk::Box,
+    action_bar: gtk::CenterBox,
+    action_bar_start: gtk::Stack,
+    comparison_tools_revealer: gtk::Revealer,
+    comparison_filenames_revealer: gtk::Revealer,
     image_actions: gtk::Box,
     edit_actions: gtk::Box,
     options_panel: gtk::Box,
@@ -231,8 +269,9 @@ struct Workspace {
     comparison_notice: Cell<Option<(usize, u64)>>,
     replacement_notice_generation: Cell<u64>,
     pending_numeric: Cell<Option<inspector::PendingNumeric>>,
+    live_preview_dirty: Cell<bool>,
     numeric_error: Cell<Option<inspector::NumericTarget>>,
-    zoom: gtk::SpinButton,
+    zoom: stepper::CenteredStepper,
     wipe: gtk::Scale,
     reference: gtk::Label,
     adjust_kind: Cell<u32>,
@@ -291,7 +330,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     header.set_title_widget(Some(&window_title));
     let header_overlay = gtk::Overlay::new();
     let header_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    header_slot.set_height_request(48);
+    header_slot.set_height_request(40);
     header_overlay.set_child(Some(&header_slot));
     header.set_halign(gtk::Align::Fill);
     header.set_valign(gtk::Align::Fill);
@@ -299,7 +338,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     header_overlay.set_measure_overlay(&header, false);
     root.append(&header_overlay);
     let comparison = comparison::Comparison::new();
-    root.append(&comparison.topbar);
     let options = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let tool = gtk::Label::new(Some("Choose a tool"));
     tool.set_widget_name("active-tool");
@@ -320,27 +358,60 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         .visible(false)
         .build();
     let image_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let options_slot = comparison::scrollable_row(&image_actions, "image-action-bar");
-    options_slot.add_css_class("secondary-action-bar");
-    options_slot.add_css_class("tool-options");
-    options_slot.set_visible(false);
     let edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    edit_actions.set_visible(false);
     let options_panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     options_panel.append(&options);
     edit_actions.append(&options_panel);
     edit_actions.append(&options_overflow);
-    let image_inspector = gtk::CheckButton::with_label("Inspector");
-    let image_guides = gtk::MenuButton::builder()
-        .name("image-guides")
-        .label("Guides")
+    let action_bar_start = gtk::Stack::new();
+    action_bar_start.set_transition_type(gtk::StackTransitionType::Crossfade);
+    action_bar_start.set_transition_duration(180);
+    action_bar_start.set_hhomogeneous(false);
+    action_bar_start.set_vhomogeneous(false);
+    let empty_start = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    action_bar_start.add_named(&empty_start, Some("empty"));
+    action_bar_start.add_named(&edit_actions, Some("edit"));
+    action_bar_start.add_named(&comparison.back, Some("compare"));
+    action_bar_start.set_visible_child_name("empty");
+    let comparison_tools_revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::Crossfade)
+        .transition_duration(180)
+        .reveal_child(false)
+        .visible(false)
+        .child(&comparison.topbar)
         .build();
-    root.append(&options_slot);
+    comparison_tools_revealer.connect_child_revealed_notify(|r| {
+        if !r.reveals_child() && !r.is_child_revealed() {
+            r.set_visible(false);
+        }
+    });
+    let comparison_filenames_revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::Crossfade)
+        .transition_duration(180)
+        .reveal_child(false)
+        .visible(false)
+        .child(&comparison.names)
+        .build();
+    comparison_filenames_revealer.connect_child_revealed_notify(|r| {
+        if !r.reveals_child() && !r.is_child_revealed() {
+            r.set_visible(false);
+        }
+    });
+    let action_bar = gtk::CenterBox::new();
+    action_bar.set_widget_name("image-action-bar");
+    action_bar.add_css_class("secondary-action-bar");
+    action_bar.add_css_class("tool-options");
+    action_bar.set_start_widget(Some(&action_bar_start));
+    action_bar.set_center_widget(Some(&comparison_tools_revealer));
+    action_bar.set_end_widget(Some(&image_actions));
+    action_bar.set_visible(false);
+    let image_smoothing = gtk::ToggleButton::with_label("Smoothing");
+    root.append(&action_bar);
     let bench = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bench.set_vexpand(true);
-    let rail = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 4);
     rail.set_hexpand(false);
-    rail.set_width_request(56);
+    rail.set_width_request(44);
     rail.add_css_class("tool-rail");
     rail.add_css_class("rail");
     bench.append(&rail);
@@ -373,12 +444,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     welcome_actions.append(&open_folder);
     welcome_actions.append(&create);
     let browser = browser::Browser::new();
-    let welcome_content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let welcome_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let mat = gtk::DrawingArea::new();
     mat.set_widget_name("welcome-registration-mat");
     mat.set_halign(gtk::Align::Center);
-    mat.set_content_width(192);
-    mat.set_content_height(96);
+    mat.set_content_width(128);
+    mat.set_content_height(68);
     mat.set_draw_func(|area, context, width, height| {
         let ink = area.color();
         let (width, height) = (f64::from(width), f64::from(height));
@@ -386,19 +457,30 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
             ink.red().into(),
             ink.green().into(),
             ink.blue().into(),
-            0.55,
+            0.38,
         );
         context.set_line_width(1.);
-        for inset in [4.5, 8.5] {
-            context.rectangle(inset, inset, width - 2. * inset, height - 2. * inset);
-        }
-        for (x, direction_x) in [(14., 1.), (width - 14., -1.)] {
-            for (y, direction_y) in [(14., 1.), (height - 14., -1.)] {
-                context.move_to(x + 10. * direction_x, y);
+        context.rectangle(4.5, 4.5, width - 9., height - 9.);
+        let _ = context.stroke();
+        context.set_source_rgba(
+            ink.red().into(),
+            ink.green().into(),
+            ink.blue().into(),
+            0.68,
+        );
+        for (x, direction_x) in [(11.5, 1.), (width - 11.5, -1.)] {
+            for (y, direction_y) in [(11.5, 1.), (height - 11.5, -1.)] {
+                context.move_to(x + 8. * direction_x, y);
                 context.line_to(x, y);
-                context.line_to(x, y + 10. * direction_y);
+                context.line_to(x, y + 8. * direction_y);
             }
         }
+        let cx = (width * 0.5).floor() + 0.5;
+        let cy = (height * 0.5).floor() + 0.5;
+        context.move_to(cx - 5., cy);
+        context.line_to(cx + 5., cy);
+        context.move_to(cx, cy - 5.);
+        context.line_to(cx, cy + 5.);
         let _ = context.stroke();
     });
     welcome_content.append(&mat);
@@ -490,7 +572,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     selected_action_pages.add_named(&tool_host, Some("tool"));
     let page_scroll = |name: &str, child: &gtk::Widget| {
         child.set_margin_start(10);
-        child.set_margin_end(26);
+        child.set_margin_end(14);
         let viewport = gtk::Viewport::builder()
             .child(child)
             .scroll_to_focus(true)
@@ -595,11 +677,22 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     split.set_sidebar_width_fraction(1.);
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_widget_name("image-bench");
-    let stage = gtk::Overlay::new();
+    let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
     stage.set_widget_name("image-stage");
-    stage.set_child(Some(&canvas_overlay));
-    stage.add_overlay(&browser.filmstrip);
-    stage.set_measure_overlay(&browser.filmstrip, false);
+    canvas_overlay.set_vexpand(true);
+    let stage_pages = gtk::Stack::new();
+    stage_pages.set_widget_name("stage-pages");
+    stage_pages.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stage_pages.set_transition_duration(170);
+    stage_pages.set_hhomogeneous(false);
+    stage_pages.set_vhomogeneous(false);
+    stage_pages.set_hexpand(true);
+    stage_pages.set_vexpand(true);
+    stage_pages.add_named(&canvas_overlay, Some("single"));
+    stage_pages.add_named(&comparison.root, Some("compare"));
+    stage_pages.set_visible_child_name("single");
+    stage.append(&stage_pages);
+    stage.append(&browser.filmstrip_dock);
     paned.set_start_child(Some(&stage));
     paned.set_end_child(Some(&inspector_pane));
     paned.set_resize_start_child(true);
@@ -620,7 +713,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     pages.set_hexpand(true);
     pages.add_named(&editor_page, Some("editor"));
     pages.add_named(&browser.root, Some("browser"));
-    pages.add_named(&comparison.root, Some("compare"));
     let route_overlay = gtk::Overlay::new();
     route_overlay.set_child(Some(&pages));
     route_overlay.set_vexpand(true);
@@ -665,14 +757,16 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     coordinates.add_css_class("numeric");
     coordinates.set_visible(false);
     status_row.append(&coordinates);
+    status_row.append(&browser.selection_revealer);
+    status_row.append(&browser.thumb_zoom_box);
     status.add_css_class("numeric");
-    let zoom = gtk::SpinButton::with_range(1., 6400., 1.);
+    let zoom = stepper::CenteredStepper::with_suffix(1., 6400., 10., "%");
     zoom.set_digits(0);
     zoom.set_width_chars(4);
     zoom.set_tooltip_text(Some(
         "Zoom percentage · 100% maps source pixels to physical display pixels",
     ));
-    zoom.update_property(&[gtk::accessible::Property::Label("Zoom percent")]);
+    zoom.set_accessible_label("Zoom percent");
 
     root.append(&status_row);
     let wipe = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
@@ -718,8 +812,8 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         after_chip,
         image_info,
         instruments: Default::default(),
-        image_histogram: gtk::CheckButton::with_label("Histogram"),
-        image_exif: gtk::CheckButton::with_label("EXIF"),
+        image_histogram: gtk::ToggleButton::with_label("Histogram"),
+        image_exif: gtk::ToggleButton::with_label("EXIF"),
         viewer: Cell::new(false),
         replacement_pending: Cell::new(false),
         replacement_save: RefCell::new(None),
@@ -742,19 +836,16 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         wipe_horizontal: Cell::new(false),
         stack,
         pages,
+        stage_pages,
+        back_forward_mode: Cell::new(None),
         browser,
         comparison,
         welcome,
         histogram: RefCell::new(instruments::HistogramState::default()),
-        image_inspector,
-        filmstrip_toggle: gtk::ToggleButton::new(),
-        filmstrip_label: gtk::Label::new(Some("Filmstrip")),
+        image_smoothing,
+        preview_smoothing: Cell::new(true),
         welcome_open: open,
         recents_group,
-        image_guides,
-        show_guides: Cell::new(true),
-        show_grid: Cell::new(false),
-        snap_guides: Cell::new(false),
         inspector,
         layers,
         inspector_pages,
@@ -791,13 +882,16 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         drawer_opener: RefCell::new(None),
         manual_dock_width: Cell::new(None),
         dock_allocation: Cell::new(None),
-        dock_width: Cell::new(320),
+        dock_width: Cell::new(300),
         setting_pane: Cell::new(false),
         rail,
         header,
         header_slot,
         options,
-        options_slot,
+        action_bar,
+        action_bar_start,
+        comparison_tools_revealer,
+        comparison_filenames_revealer,
         image_actions,
         edit_actions,
         options_panel,
@@ -811,6 +905,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         comparison_notice: Cell::new(None),
         replacement_notice_generation: Cell::new(0),
         pending_numeric: Cell::new(None),
+        live_preview_dirty: Cell::new(false),
         numeric_error: Cell::new(None),
         zoom,
         wipe,
@@ -838,7 +933,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         drag_wipe_origin: Cell::new(0.5),
         holding_before: Cell::new(false),
         pointer: Cell::new(None),
-        theme: Cell::new(0),
+        theme: Cell::new(crate::app::DEFAULT_THEME as u32),
         shortcut_overrides: RefCell::new(Default::default()),
         batch_inputs: RefCell::new(vec![]),
         batch_destination: RefCell::new(String::new()),
@@ -872,16 +967,29 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     ui.build_floating_controls();
     ui.connect_browser();
     let weak = Rc::downgrade(&ui);
-    ui.pages.connect_visible_child_name_notify(move |pages| {
+    ui.pages.connect_visible_child_name_notify(move |_| {
         if let Some(ui) = weak.upgrade() {
             ui.coordinates.set_visible(false);
-            if pages.visible_child_name().as_deref() != Some("editor") {
+            if !ui.is_single_view() {
                 ui.clear_viewer_arrow_hold();
             }
-            if pages.visible_child_name().as_deref() == Some("browser") {
+            if ui.is_browser() {
                 ui.reset_notice();
             }
-            if pages.visible_child_name().as_deref() == Some("editor") {
+            if ui.is_single_view() {
+                ui.update_instrument_actions();
+                ui.refresh_image_info();
+                ui.update_pointer_coordinates();
+            }
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    ui.stage_pages.connect_visible_child_name_notify(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.coordinates.set_visible(false);
+            if !ui.is_single_view() {
+                ui.clear_viewer_arrow_hold();
+            } else {
                 ui.update_instrument_actions();
                 ui.refresh_image_info();
                 ui.update_pointer_coordinates();
@@ -989,8 +1097,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let weak = Rc::downgrade(&ui);
     window.connect_close_request(move |_| {
         if let Some(ui) = weak.upgrade() {
-            if ui.pages.visible_child_name().as_deref() == Some("compare") && !ui.quit_pending.get()
-            {
+            if ui.is_compare() && !ui.quit_pending.get() {
                 ui.comparison_fullscreen(false);
                 ui.set_mode("browser");
                 return glib::Propagation::Stop;
@@ -1204,7 +1311,7 @@ impl Workspace {
                     ),
                     (
                         "Display",
-                        "guides histogram properties fullscreen",
+                        "histogram properties smoothing fullscreen",
                     ),
                 ],
             ),
@@ -1230,7 +1337,7 @@ impl Workspace {
                 &[
                     (
                         "Navigation",
-                        "search inspector panels focus-next focus-prev",
+                        "search panels focus-next focus-prev",
                     ),
                     (
                         "Workflow",
@@ -1265,20 +1372,8 @@ impl Workspace {
         let search = self.button("search", Some("system-search-symbolic"));
         search.add_css_class("header-control");
         self.header.pack_end(&search);
-        let close_inspector = gtk::Button::from_icon_name("sidebar-hide-symbolic");
-        close_inspector.set_widget_name("close-inspector-overlay");
-        close_inspector.add_css_class("header-control");
-        close_inspector.set_tooltip_text(Some("Close inspector"));
-        close_inspector.update_property(&[gtk::accessible::Property::Label("Close inspector")]);
-        close_inspector.set_action_name(Some("win.inspector"));
-        close_inspector.set_visible(false);
-        self.header.pack_end(&close_inspector);
-        let close = close_inspector.downgrade();
         let weak = Rc::downgrade(self);
         self.split.connect_show_sidebar_notify(move |split| {
-            if let Some(close) = close.upgrade() {
-                close.set_visible(split.is_collapsed() && split.shows_sidebar());
-            }
             if let Some(ui) = weak.upgrade() {
                 if split.is_collapsed() && !split.shows_sidebar() && !ui.setting_pane.get() {
                     ui.dock_visible.set(false);
@@ -1287,14 +1382,13 @@ impl Workspace {
                     ui.restore_drawer_focus();
                     ui.inspector_transition.set(previous);
                 }
-                ui.sync_inspector_action();
             }
         });
         self.comparison_controls();
         if let Some(button) = self
             .options
             .last_child()
-            .filter(|widget| widget.widget_name() == "comparison-toggle")
+            .filter(|widget| widget.widget_name() == "comparison-control")
         {
             self.options.remove(&button);
             self.edit_actions.prepend(&button);
@@ -1314,7 +1408,7 @@ impl Workspace {
             button.add_css_class("flat");
             button.set_halign(gtk::Align::Center);
             let image = gtk::Image::from_icon_name(icon);
-            image.set_pixel_size(20);
+            image.set_pixel_size(18);
             let accent = gtk::Box::new(gtk::Orientation::Vertical, 0);
             accent.add_css_class("rail-accent");
             accent.set_halign(gtk::Align::Start);
@@ -1328,24 +1422,6 @@ impl Workspace {
             button.set_child(Some(&face));
             group.append(&button);
         }
-        let divider = gtk::Separator::new(gtk::Orientation::Horizontal);
-        divider.set_widget_name("edit-tool-divider");
-        divider.set_halign(gtk::Align::Center);
-        divider.set_size_request(32, 1);
-        divider.set_margin_top(12);
-        divider.set_margin_bottom(8);
-        tool_list.append(&divider);
-        let utility = gtk::ToggleButton::new();
-        utility.set_widget_name("rail-inspector");
-        utility.set_halign(gtk::Align::Center);
-        utility.add_css_class("flat");
-        utility.set_action_name(Some("win.inspector"));
-        utility.set_tooltip_text(Some(&self.action_hint(actions::get("inspector"))));
-        utility.update_property(&[gtk::accessible::Property::Label("Inspector")]);
-        let icon = gtk::Image::from_icon_name("sidebar-show-symbolic");
-        icon.set_pixel_size(20);
-        utility.set_child(Some(&icon));
-        tool_list.append(&utility);
         let history_steps = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         history_steps.set_homogeneous(true);
         history_steps.set_hexpand(true);
@@ -1443,13 +1519,17 @@ impl Workspace {
                 "viewer",
                 "histogram",
                 "properties",
+                "smoothing",
                 "curve-visibility",
-                "inspector",
                 "filmstrip",
             ]
             .contains(&a.id)
             {
-                gio::SimpleAction::new_stateful(a.id, None, &(a.id == "filmstrip").to_variant())
+                gio::SimpleAction::new_stateful(
+                    a.id,
+                    None,
+                    &matches!(a.id, "filmstrip" | "smoothing").to_variant(),
+                )
             } else {
                 gio::SimpleAction::new(a.id, None)
             };
@@ -1479,7 +1559,7 @@ impl Workspace {
         open.connect_activate(move |_, p| {
             if let (Some(ui), Some(uri)) = (weak.upgrade(), p.and_then(|v| v.get::<String>())) {
                 if let Some(path) = gio::File::for_uri(&uri).path() {
-                    if ui.pages.visible_child_name().as_deref() == Some("compare") {
+                    if ui.is_compare() {
                         ui.comparison_add_paths(vec![path]);
                     } else {
                         ui.open_path(path);
@@ -1515,7 +1595,7 @@ impl Workspace {
     fn finish_input(self: &Rc<Self>) -> bool {
         let mut focused = gtk::prelude::GtkWindowExt::focus(&self.window);
         while let Some(widget) = focused {
-            if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
+            if let Some(spin) = stepper::from_widget(&widget) {
                 spin.update();
                 break;
             }
@@ -1564,20 +1644,9 @@ impl Workspace {
                 .is_some_and(|s| s.has_draft())
     }
     fn has_invalid_photo_input(&self) -> bool {
-        fn invalid(widget: &gtk::Widget) -> bool {
-            if widget.is::<gtk::SpinButton>() && widget.has_css_class("error") {
-                return true;
-            }
-            let mut child = widget.first_child();
-            while let Some(w) = child {
-                if invalid(&w) {
-                    return true;
-                }
-                child = w.next_sibling();
-            }
-            false
-        }
-        invalid(self.inspector.upcast_ref())
+        stepper::steppers_in(self.inspector.upcast_ref())
+            .into_iter()
+            .any(|spin| spin.has_css_class("error"))
     }
     fn refresh(self: &Rc<Self>, rebuild: bool) {
         self.hydrate_text();
@@ -1646,7 +1715,14 @@ impl Workspace {
                 self.stack.set_visible_child_name("canvas");
                 let fit = tab.viewing.as_ref().map(|v| &v.fit);
                 let show_fit = fit.is_some() && tab.session.is_none() && tab.view().fit;
-                self.canvas.set_fit_fallback(fit.cloned());
+                let fallback = fit.cloned().or_else(|| {
+                    self.fit_frame
+                        .borrow()
+                        .as_ref()
+                        .filter(|frame| frame.identity.tab == tab.id)
+                        .map(|frame| frame.current.clone())
+                });
+                self.canvas.set_fit_fallback(fallback);
                 self.canvas.install_editor(
                     tab.current_stamp,
                     if show_fit {
@@ -1672,15 +1748,19 @@ impl Workspace {
                 );
                 self.wipe_sync.set(true);
                 self.wipe.set_value(tab.wipe * 100.);
+                if let Some(toggle) =
+                    find_named_widget(self.edit_actions.upcast_ref(), "comparison-toggle")
+                        .and_then(|w| w.downcast::<gtk::ToggleButton>().ok())
+                {
+                    toggle.set_active(tab.comparison != 0);
+                    toggle.set_label(if tab.comparison == 1 {
+                        "Full Before"
+                    } else {
+                        "Before / after"
+                    });
+                }
                 self.wipe_sync.set(false);
                 self.wipe.set_visible(false);
-                if let Some(button) = self
-                    .edit_actions
-                    .first_child()
-                    .and_downcast::<gtk::ToggleButton>()
-                {
-                    button.set_active(tab.comparison == 2);
-                }
                 self.reference
                     .set_text(if self.holding_before.get() || tab.comparison == 1 {
                         "Opening reference"
@@ -1746,11 +1826,37 @@ impl Workspace {
         };
         self.opening_photo.set(None);
         if let Some(path) = path {
-            if self.pages.visible_child_name().as_deref() != Some("editor") {
+            if !self.is_single_view() {
                 self.set_mode("editor");
                 self.index_image_folder_after_paint(path);
             }
         }
+    }
+
+    pub(super) fn active_page(&self) -> &'static str {
+        if self.pages.visible_child_name().as_deref() == Some("browser") {
+            "browser"
+        } else if self.stage_pages.visible_child_name().as_deref() == Some("compare") {
+            "compare"
+        } else {
+            "editor"
+        }
+    }
+
+    pub(super) fn is_browser(&self) -> bool {
+        self.active_page() == "browser"
+    }
+
+    pub(super) fn is_compare(&self) -> bool {
+        self.active_page() == "compare"
+    }
+
+    pub(super) fn is_single_view(&self) -> bool {
+        self.active_page() == "editor"
+    }
+
+    pub(super) fn is_viewing_stage(&self) -> bool {
+        !self.is_browser()
     }
 
     fn update_open_progress(&self, opening: bool) {
@@ -1793,13 +1899,10 @@ impl Workspace {
         self.update_pointer_coordinates();
         self.status.set_tooltip_text(None);
         let tabs = self.tabs.borrow();
-        let page = self.pages.visible_child_name();
-        let on_photo = page.as_deref() == Some("editor");
+        let page = self.active_page();
+        let on_photo = page == "editor";
         let editing = on_photo && !self.viewer.get();
-        let comparing = page.as_deref() == Some("compare");
-        self.comparison
-            .topbar
-            .set_visible(comparing && !self.comparison.fullscreen.get());
+        let comparing = page == "compare";
         if let Some(align) = self
             .window
             .lookup_action("compare-align-centers")
@@ -1807,16 +1910,38 @@ impl Workspace {
         {
             align.set_enabled(comparing);
         }
-        let show_image_actions = on_photo
+        let show_photo_bar = on_photo
             && !self.window.is_fullscreen()
             && self.stack.visible_child_name().as_deref() == Some("canvas");
-        if !editing || !show_image_actions {
+        let show_compare_bar = comparing && !self.comparison.fullscreen.get();
+        let show_action_bar = show_photo_bar || show_compare_bar;
+        if !editing || !show_photo_bar {
             self.options_overflow.popdown();
-            self.image_guides.popdown();
         }
-        self.options_slot.set_visible(show_image_actions);
-        self.image_guides.set_visible(editing);
-        self.image_inspector.set_visible(editing);
+        self.action_bar.set_visible(show_action_bar);
+        self.action_bar_start.set_visible_child_name(if comparing {
+            "compare"
+        } else if editing {
+            "edit"
+        } else {
+            "empty"
+        });
+        if comparing {
+            self.comparison_tools_revealer.set_visible(true);
+            self.comparison_filenames_revealer.set_visible(true);
+        }
+        self.comparison_tools_revealer.set_reveal_child(comparing);
+        self.comparison_filenames_revealer
+            .set_reveal_child(comparing);
+        if !comparing {
+            if !self.comparison_tools_revealer.is_child_revealed() {
+                self.comparison_tools_revealer.set_visible(false);
+            }
+            if !self.comparison_filenames_revealer.is_child_revealed() {
+                self.comparison_filenames_revealer.set_visible(false);
+            }
+        }
+        self.comparison.topbar.set_visible(true);
         self.edit_actions.set_visible(editing);
         self.update_options_placement();
         self.edit_image.set_visible(
@@ -1832,11 +1957,13 @@ impl Workspace {
         let opening = self.opening_photo.get().is_some() && self.replacement_load.get().is_some()
             || tabs.active().is_some_and(|tab| self.photo_is_opening(tab));
         self.update_open_progress(opening);
-        if page.as_deref() == Some("browser") {
+        let on_browser = page == "browser";
+        self.browser.sync_thumb_zoom(on_browser);
+        if on_browser {
             self.status.set_text(&self.browser.status());
             return;
         }
-        if page.as_deref() == Some("compare") {
+        if comparing {
             self.status.set_text(&self.comparison_status());
             return;
         }
@@ -1885,19 +2012,82 @@ impl Workspace {
                     "Read only" => "Read only",
                     _ => "Unedited",
                 }));
-                let mut text = format!("{} × {}", d[0], d[1]);
-                if t.session.is_none()
-                    && t.viewing
+                if self.viewer.get() {
+                    let exif_state = self.histogram.borrow();
+                    let ready_exif = exif_state
+                        .exif
                         .as_ref()
-                        .is_some_and(|view| view.source.camera_preview)
-                {
-                    text.push_str(" · Camera JPEG preview");
+                        .filter(|(id, path, _)| *id == t.id && t.source.as_ref() == Some(path))
+                        .and_then(|(_, _, data)| match data {
+                            info_overlay::Data::Ready(facts) => Some(facts),
+                            _ => None,
+                        });
+                    let fallback_format = t
+                        .source
+                        .as_deref()
+                        .and_then(info_overlay::short_format_from_path);
+                    let format = ready_exif
+                        .and_then(|facts| facts.short_format())
+                        .or(fallback_format.as_deref());
+                    let size_bytes =
+                        ready_exif.and_then(|facts| facts.size_bytes()).or_else(|| {
+                            t.source
+                                .as_deref()
+                                .and_then(|path| self.browser.entry_size(path))
+                        });
+                    let filename = t
+                        .source
+                        .as_deref()
+                        .and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .or(Some(t.title.as_str()));
+                    let folder_position = t
+                        .source
+                        .as_deref()
+                        .and_then(|path| self.browser.viewer_position(path));
+                    let camera_preview = t.session.is_none()
+                        && t.viewing
+                            .as_ref()
+                            .is_some_and(|view| view.source.camera_preview);
+                    let mut footer =
+                        info_overlay::format_viewer_footer(&info_overlay::ViewerFooterInput {
+                            dimensions: d,
+                            bits_per_pixel: ready_exif.and_then(|facts| facts.bits_per_pixel()),
+                            format,
+                            size_bytes,
+                            date: ready_exif.and_then(|facts| facts.footer_date()),
+                            filename,
+                            folder_position,
+                            zoom_percent: percent,
+                            camera_preview,
+                            state,
+                            window_width: self.window.width(),
+                        });
+                    drop(exif_state);
+                    if matches!(saved_state, "Unsaved" | "Read only") {
+                        footer.push_str(" · ");
+                        footer.push_str(saved_state);
+                    }
+                    footer
+                } else {
+                    let mut text = format!("{} × {}", d[0], d[1]);
+                    if t.session.is_none()
+                        && t.viewing
+                            .as_ref()
+                            .is_some_and(|view| view.source.camera_preview)
+                    {
+                        text.push_str(" · Camera JPEG preview");
+                    }
+                    if let Some(draft) = self.geometry_draft_status() {
+                        text.push_str(" · ");
+                        text.push_str(draft);
+                    }
+                    if !state.is_empty() {
+                        text.push_str(" · ");
+                        text.push_str(state);
+                    }
+                    format!("{text} · {saved_state}")
                 }
-                if !state.is_empty() {
-                    text.push_str(" · ");
-                    text.push_str(state);
-                }
-                format!("{text} · {saved_state}")
             } else {
                 if state.is_empty() {
                     "Opening photograph…".into()
@@ -1945,8 +2135,6 @@ impl Workspace {
         for (id, a) in self.actions.borrow().iter() {
             a.set_enabled(self.reason(id).is_none());
         }
-        self.image_guides
-            .set_sensitive(self.reason("guides").is_none());
         for (id, button) in self.buttons.borrow().iter() {
             self.update_action_hint(id, button);
         }
@@ -2009,7 +2197,7 @@ impl Workspace {
         });
     }
     fn dispatch_with_zoom_policy(self: &Rc<Self>, id: &str) {
-        let actual = self.pages.visible_child_name().as_deref() == Some("editor")
+        let actual = self.is_single_view()
             && (id == "actual"
                 || (id == "toggle-actual"
                     && self
@@ -2028,8 +2216,8 @@ impl Workspace {
 
     fn zoom_has_draft(&self) -> bool {
         editable_focus(&self.window)
-            .is_some_and(|focus| focus == self.zoom || focus.is_ancestor(&self.zoom))
-            && self.zoom.text() != format!("{:.0}", self.zoom.value())
+            .is_some_and(|focus| focus == *self.zoom.root() || focus.is_ancestor(self.zoom.root()))
+            && self.zoom.text().trim().trim_end_matches('%') != format!("{:.0}", self.zoom.value())
     }
     fn update_image_toggle(&self) {
         let (action, icon, label) = if self.viewer.get() {
@@ -2054,19 +2242,20 @@ impl Workspace {
     }
 
     fn update_options_placement(&self) {
-        if !self.edit_actions.is_visible() || !self.options_slot.is_visible() {
+        if !self.edit_actions.is_visible() || !self.action_bar.is_visible() {
             return;
         }
         let natural = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).1;
         let in_popover = self.options_popover.child().is_some();
-        let inline_width = natural(self.image_actions.upcast_ref())
+        let inline_width = natural(self.edit_actions.upcast_ref())
+            + natural(self.image_actions.upcast_ref())
             + if in_popover {
                 natural(self.options_panel.upcast_ref())
                     - natural(self.options_overflow.upcast_ref())
             } else {
                 0
             };
-        let compact = self.window.width() < 1100 || inline_width + 16 > self.options_slot.width();
+        let compact = self.window.width() < 1100 || inline_width + 24 > self.action_bar.width();
         if compact == in_popover {
             return;
         }
@@ -2102,8 +2291,10 @@ impl Workspace {
         }
     }
     fn hold_before(&self, held: bool) {
-        self.holding_before.set(held);
-        self.sync_canvas();
+        let next = held && !self.viewer.get();
+        if self.holding_before.replace(next) != next {
+            self.sync_canvas();
+        }
     }
     fn responsive(self: &Rc<Self>) {
         self.pulse_hud();
@@ -2129,12 +2320,12 @@ impl Workspace {
             self.update_image_toggle();
             self.update_options_placement();
             self.browser_responsive();
-            self.compact_filmstrip_toggle(size.0 < 1100);
+            self.compact_action_bar(size.0);
         }
         self.layout_inspector();
         self.sync_canvas();
         self.reissue_pending_fit();
-        if canvas_changed {
+        if canvas_changed && !self.browser.filmstrip_resizing.get() {
             let editable = self
                 .tabs
                 .borrow()
@@ -2202,15 +2393,15 @@ impl Workspace {
                 self.split.set_collapsed(false);
                 self.inspector_pane.set_width_request(312);
                 self.paned.set_end_child(Some(&self.inspector_pane));
-                self.inspector_pane
-                    .set_visible(!self.viewer.get() && self.dock_visible.get());
+                let visible = !self.viewer.get() && !self.is_compare();
+                self.dock_visible.set(visible);
+                self.inspector_pane.set_visible(visible);
                 if let Some(focus) = focus {
                     focus.grab_focus();
                 }
             }
             self.setting_pane.set(false);
             self.inspector_transition.set(previous);
-            self.sync_inspector_action();
         }
         if collapsed {
             let drawer_width = f64::from((self.split.width() - 16).clamp(0, 320));
@@ -2283,48 +2474,41 @@ impl Workspace {
             }
         }
         self.inspector_transition.set(previous);
-        self.sync_inspector_action();
-    }
-    fn sync_inspector_action(&self) {
-        if let Some(action) = self
-            .window
-            .lookup_action("inspector")
-            .and_downcast::<gio::SimpleAction>()
-        {
-            action.set_state(&self.inspector_shown().to_variant());
-        }
     }
     fn focus_region(&self, reverse: bool) {
-        if self.pages.visible_child_name().as_deref() == Some("browser") {
+        if self.is_browser() {
             self.browser
                 .focus_region(gtk::prelude::GtkWindowExt::focus(&self.window), reverse);
             return;
         }
         self.reveal_hud();
-        let regions: Vec<gtk::Widget> =
-            if self.pages.visible_child_name().as_deref() == Some("compare") {
-                let mut regions = vec![self.header.clone().upcast()];
-                regions.extend(
-                    self.comparison
-                        .panes
-                        .iter()
-                        .filter(|p| p.canvas.is_mapped())
-                        .map(|p| p.canvas.clone().upcast::<gtk::Widget>()),
-                );
-                regions.push(self.comparison.percent.clone().upcast());
-                regions
-            } else {
-                let mut regions = vec![self.header.clone().upcast()];
-                regions.extend([
-                    self.image_actions.clone().upcast(),
-                    self.rail.clone().upcast(),
-                    self.canvas.clone().upcast(),
-                    self.inspector_pane.clone().upcast(),
-                    self.zoom.clone().upcast(),
-                    self.browser.filmstrip.clone().upcast(),
-                ]);
-                regions
-            };
+        let regions: Vec<gtk::Widget> = if self.is_compare() {
+            let mut regions = vec![
+                self.header.clone().upcast(),
+                self.action_bar.clone().upcast(),
+            ];
+            regions.extend(
+                self.comparison
+                    .panes
+                    .iter()
+                    .filter(|p| p.canvas.is_mapped())
+                    .map(|p| p.canvas.clone().upcast::<gtk::Widget>()),
+            );
+            regions.push(self.comparison.percent.root().clone().upcast());
+            regions.push(self.browser.filmstrip.clone().upcast());
+            regions
+        } else {
+            let mut regions = vec![self.header.clone().upcast()];
+            regions.extend([
+                self.action_bar.clone().upcast(),
+                self.rail.clone().upcast(),
+                self.canvas.clone().upcast(),
+                self.inspector_pane.clone().upcast(),
+                self.zoom.root().clone().upcast(),
+                self.browser.filmstrip.clone().upcast(),
+            ]);
+            regions
+        };
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
         if self.split.is_collapsed() && self.split.shows_sidebar() {
             self.inspector_pane.child_focus(if reverse {
@@ -2358,10 +2542,24 @@ fn clear_box(c: &gtk::Box) {
         c.remove(&child);
     }
 }
+pub(super) fn find_named_widget(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    if root.widget_name() == name {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_named_widget(&widget, name) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
 fn editable_focus(window: &adw::ApplicationWindow) -> Option<gtk::Widget> {
     let mut current = gtk::prelude::GtkWindowExt::focus(window);
     while let Some(w) = current {
-        if w.is::<gtk::Editable>() || w.is::<gtk::TextView>() || w.is::<gtk::SpinButton>() {
+        if w.is::<gtk::Editable>() || w.is::<gtk::TextView>() || stepper::from_widget(&w).is_some()
+        {
             return Some(w);
         }
         current = w.parent();

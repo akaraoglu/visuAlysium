@@ -11,7 +11,7 @@ use std::{
 };
 use visualysium_core::CancelToken;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct View {
     pub query: String,
     pub kind: String,
@@ -25,9 +25,34 @@ pub(crate) struct Snapshot {
     pub entries: Arc<Vec<Arc<Entry>>>,
     pub visible: Arc<Vec<Arc<Entry>>>,
     pub positions: HashMap<PathBuf, u32>,
-    pub image_positions: HashMap<PathBuf, u32>,
+    pub image_indices: Arc<Vec<u32>>,
+    pub total_bytes: u64,
+    pub full_listing: bool,
+    pub enriched: bool,
     #[cfg(test)]
     pub kinds: Vec<String>,
+}
+
+impl Snapshot {
+    pub fn image_count(&self) -> usize {
+        self.image_indices.len()
+    }
+
+    pub fn image_position(&self, path: &std::path::Path) -> Option<u32> {
+        let visible_pos = *self.positions.get(path)?;
+        self.image_indices
+            .binary_search(&visible_pos)
+            .ok()
+            .map(|index| index as u32)
+    }
+
+    pub fn has_image(&self, path: &std::path::Path) -> bool {
+        self.image_position(path).is_some()
+    }
+}
+
+fn needs_facts(sort: Sort) -> bool {
+    matches!(sort, Sort::Size | Sort::Modified)
 }
 #[derive(Clone)]
 pub(crate) enum Task {
@@ -261,7 +286,7 @@ fn execute_with_enrichment(
                 directories.extend(chunk.iter().filter(|e| e.directory).cloned().map(Arc::new));
             }
             browser::sort_entries(&mut directories, Sort::Name, false, &request.cancel)?;
-            let mut positions = HashMap::new();
+            let mut positions = HashMap::with_capacity(directories.len());
             for (at, entry) in directories.iter().enumerate() {
                 if at % 128 == 0 {
                     request.cancel.check().map_err(|e| e.to_string())?;
@@ -274,7 +299,10 @@ fn execute_with_enrichment(
                 entries: Arc::new(directories),
                 visible: Arc::new(Vec::new()),
                 positions,
-                image_positions: HashMap::new(),
+                image_indices: Arc::new(Vec::new()),
+                total_bytes: 0,
+                full_listing: true,
+                enriched: false,
                 #[cfg(test)]
                 kinds: Vec::new(),
             })))
@@ -290,54 +318,106 @@ fn execute_with_enrichment(
                     path != &request.path || *epoch != request.folder
                 });
                 let publish_names = new_folder && view.kind.is_empty();
-                let mut published = false;
-                let mut partial = |entries: &[Entry]| {
-                    if publish_names {
-                        let entries = Arc::new(entries.iter().cloned().map(Arc::new).collect());
-                        let snapshot =
-                            project(entries, Failures::default(), view, &request.cancel)?;
-                        if !snapshot.visible.is_empty() {
-                            publish(snapshot)?;
-                            published = true;
+                let mut entries = if needs_facts(view.sort) {
+                    let mut published = false;
+                    let mut partial = |batch: &[Entry]| {
+                        if publish_names {
+                            let entries = Arc::new(batch.iter().cloned().map(Arc::new).collect());
+                            let snapshot = project(
+                                entries,
+                                Failures::default(),
+                                view,
+                                false,
+                                false,
+                                &request.cancel,
+                            )?;
+                            if !snapshot.visible.is_empty() {
+                                publish(snapshot)?;
+                                published = true;
+                            }
+                        }
+                        Ok(())
+                    };
+                    let entries =
+                        browser::list_names(&request.path, &request.cancel, &mut partial)?;
+                    if publish_names
+                        && !published
+                        && entries.len() > FIRST_NAMES_BATCH
+                        && !view.query.is_empty()
+                    {
+                        let query = view.query.to_lowercase();
+                        let mut matches = Vec::new();
+                        for chunk in entries[FIRST_NAMES_BATCH..].chunks(FIRST_NAMES_BATCH) {
+                            request.cancel.check().map_err(|error| error.to_string())?;
+                            matches.extend(
+                                chunk
+                                    .iter()
+                                    .filter(|entry| entry.name.to_lowercase().contains(&query))
+                                    .take(FIRST_NAMES_BATCH - matches.len())
+                                    .cloned()
+                                    .map(Arc::new),
+                            );
+                            if matches.len() == FIRST_NAMES_BATCH {
+                                break;
+                            }
+                        }
+                        if !matches.is_empty() {
+                            publish(project(
+                                Arc::new(matches),
+                                Failures::default(),
+                                view,
+                                false,
+                                false,
+                                &request.cancel,
+                            )?)?;
                         }
                     }
-                    Ok(())
+                    entries
+                } else {
+                    // For Name/Type sorts, `readdir` already supplies every sort key.
+                    // Publish the complete sorted folder immediately so GTK shows all
+                    // rows and schedules visible thumbnails before parallel `stat` runs.
+                    let entries = browser::list_names(&request.path, &request.cancel, |_| Ok(()))?;
+                    if publish_names && !entries.is_empty() {
+                        let provisional: Vec<Arc<Entry>> = if view.query.is_empty() {
+                            entries.iter().cloned().map(Arc::new).collect()
+                        } else {
+                            let query = view.query.to_lowercase();
+                            let mut matches = Vec::new();
+                            for chunk in entries.chunks(128) {
+                                request.cancel.check().map_err(|error| error.to_string())?;
+                                matches.extend(
+                                    chunk
+                                        .iter()
+                                        .filter(|entry| entry.name.to_lowercase().contains(&query))
+                                        .cloned()
+                                        .map(Arc::new),
+                                );
+                            }
+                            matches
+                        };
+                        if !provisional.is_empty() {
+                            let mut provisional = provisional;
+                            provisional.sort_unstable_by(|left, right| {
+                                left.path.as_os_str().cmp(right.path.as_os_str())
+                            });
+                            publish(project(
+                                Arc::new(provisional),
+                                Failures::default(),
+                                view,
+                                true,
+                                false,
+                                &request.cancel,
+                            )?)?;
+                        }
+                    }
+                    entries
                 };
-                let mut entries =
-                    browser::list_names(&request.path, &request.cancel, &mut partial)?;
-                if publish_names
-                    && !published
-                    && entries.len() > FIRST_NAMES_BATCH
-                    && !view.query.is_empty()
-                {
-                    let query = view.query.to_lowercase();
-                    let mut matches = Vec::new();
-                    for chunk in entries[FIRST_NAMES_BATCH..].chunks(FIRST_NAMES_BATCH) {
-                        request.cancel.check().map_err(|error| error.to_string())?;
-                        matches.extend(
-                            chunk
-                                .iter()
-                                .filter(|entry| entry.name.to_lowercase().contains(&query))
-                                .take(FIRST_NAMES_BATCH - matches.len())
-                                .cloned()
-                                .map(Arc::new),
-                        );
-                        if matches.len() == FIRST_NAMES_BATCH {
-                            break;
-                        }
-                    }
-                    if !matches.is_empty() {
-                        publish(project(
-                            Arc::new(matches),
-                            Failures::default(),
-                            view,
-                            &request.cancel,
-                        )?)?;
-                    }
-                }
                 enrich(&mut entries, &request.cancel)?;
                 let mut entries: Vec<_> = entries.into_iter().map(Arc::new).collect();
-                entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+                entries.sort_unstable_by(|left, right| {
+                    left.path.as_os_str().cmp(right.path.as_os_str())
+                });
                 *listing = Some((
                     request.path.clone(),
                     request.folder,
@@ -350,6 +430,8 @@ fn execute_with_enrichment(
                 entries.clone(),
                 failures.clone(),
                 view,
+                true,
+                true,
                 &request.cancel,
             )?))
         }
@@ -360,47 +442,67 @@ fn project(
     entries: Arc<Vec<Arc<Entry>>>,
     failures: Failures,
     view: &View,
+    full_listing: bool,
+    enriched: bool,
     cancel: &CancelToken,
 ) -> Result<Arc<Snapshot>, String> {
-    let mut kinds = std::collections::BTreeSet::new();
-    for chunk in entries.chunks(128) {
-        cancel.check().map_err(|e| e.to_string())?;
-        for e in chunk {
-            if !e.directory {
-                kinds.insert(e.kind.clone());
-            }
-        }
-    }
-    // Normalize against the refreshed listing before applying the filter,
-    // so the echoed view, type choices and visible files agree.
     let mut view = view.clone();
-    if !kinds.contains(&view.kind) {
-        view.kind.clear();
-    }
-    let mut visible = Vec::new();
-    let query = view.query.to_lowercase();
-    for chunk in entries.chunks(128) {
-        cancel.check().map_err(|e| e.to_string())?;
-        for e in chunk {
-            if e.name.to_lowercase().contains(&query)
-                && (e.directory || view.kind.is_empty() || e.kind == view.kind)
-            {
-                visible.push(e.clone());
+    #[cfg(test)]
+    let collect_kinds = true;
+    #[cfg(not(test))]
+    let collect_kinds = !view.kind.is_empty();
+    let mut kinds = std::collections::BTreeSet::new();
+    if collect_kinds {
+        for chunk in entries.chunks(256) {
+            cancel.check().map_err(|e| e.to_string())?;
+            for e in chunk {
+                if !e.directory && !kinds.contains(e.kind.as_str()) {
+                    kinds.insert(e.kind.clone());
+                }
             }
         }
+        // Normalize against the refreshed listing before applying the filter,
+        // so the echoed view, type choices and visible files agree.
+        if !kinds.contains(&view.kind) {
+            view.kind.clear();
+        }
     }
-    // An interruptible bottom-up merge keeps cancellation bounded even
-    // for a very large folder; comparisons use the established order.
+    let query = view.query.to_lowercase();
+    let no_filter = query.is_empty() && view.kind.is_empty();
+    let mut visible = if no_filter {
+        cancel.check().map_err(|e| e.to_string())?;
+        (*entries).clone()
+    } else {
+        let mut filtered = Vec::new();
+        for chunk in entries.chunks(256) {
+            cancel.check().map_err(|e| e.to_string())?;
+            for e in chunk {
+                let name_matches = query.is_empty() || e.name.to_lowercase().contains(&query);
+                let kind_matches = e.directory || view.kind.is_empty() || e.kind == view.kind;
+                if name_matches && kind_matches {
+                    filtered.push(e.clone());
+                }
+            }
+        }
+        filtered
+    };
+    // An interruptible index merge keeps cancellation bounded even for a very
+    // large folder without cloning `Arc<Entry>` `N log N` times.
     browser::sort_entries(&mut visible, view.sort, view.descending, cancel)?;
-    let mut positions = HashMap::new();
-    let mut image_positions = HashMap::new();
+    let mut positions = HashMap::with_capacity(visible.len());
+    let mut image_indices = Vec::with_capacity(visible.len());
+    let mut total_bytes = 0u64;
     for (at, e) in visible.iter().enumerate() {
-        if at % 128 == 0 {
+        if at % 256 == 0 {
             cancel.check().map_err(|e| e.to_string())?;
         }
-        positions.insert(e.path.clone(), at as u32);
+        let pos = at as u32;
+        positions.insert(e.path.clone(), pos);
+        if !e.directory && e.size != browser::UNKNOWN_SIZE {
+            total_bytes = total_bytes.saturating_add(e.size);
+        }
         if browser::image_candidate(e) {
-            image_positions.insert(e.path.clone(), image_positions.len() as u32);
+            image_indices.push(pos);
         }
     }
     Ok(Arc::new(Snapshot {
@@ -409,7 +511,10 @@ fn project(
         entries,
         visible: Arc::new(visible),
         positions,
-        image_positions,
+        image_indices: Arc::new(image_indices),
+        total_bytes,
+        full_listing,
+        enriched,
         #[cfg(test)]
         kinds: std::iter::once("All types".into()).chain(kinds).collect(),
     }))
@@ -615,8 +720,8 @@ mod tests {
                 ["photo-folder", "photo.png"]
             );
             assert!(snapshot.visible[0].directory);
-            assert_eq!(snapshot.image_positions.len(), 1);
-            assert_eq!(snapshot.image_positions[&root.join("photo.png")], 0);
+            assert_eq!(snapshot.image_count(), 1);
+            assert_eq!(snapshot.image_position(&root.join("photo.png")), Some(0));
             assert_eq!(snapshot.positions[&root.join("photo.png")], 1);
             assert_eq!(snapshot.kinds, ["All types", "JPG", "PNG", "TXT"]);
         }
@@ -865,5 +970,73 @@ mod tests {
         );
         cancelled.cancel.cancel();
         assert!(execute(&cancelled, &mut listing).is_err());
+    }
+
+    #[test]
+    fn name_sort_publishes_full_listing_before_parallel_enrich_and_computes_totals() {
+        let root =
+            std::env::temp_dir().join(format!("vlys-cycle13-readdir-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..600usize {
+            let ext = if i % 5 == 0 { "txt" } else { "jpg" };
+            std::fs::write(
+                root.join(format!("item_{i:04}.{ext}")),
+                vec![b'x'; 10 + (i % 7)],
+            )
+            .unwrap();
+        }
+        let req = request(
+            1,
+            root.clone(),
+            Task::View {
+                refresh: true,
+                view: View {
+                    sort: Sort::Name,
+                    ..View::default()
+                },
+            },
+        );
+        let mut partial = None;
+        let mut listing = None;
+        let Output::View(final_snap) = execute_with_partial(&req, &mut listing, |snap| {
+            assert!(partial.is_none(), "expected single full-listing partial");
+            partial = Some(snap);
+            Ok(())
+        })
+        .unwrap() else {
+            panic!("expected View output");
+        };
+        let partial = partial.expect("Sort::Name emits immediate full_listing partial");
+        assert!(partial.full_listing);
+        assert!(!partial.enriched);
+        assert_eq!(partial.visible.len(), 600);
+        assert_eq!(partial.image_count(), 480);
+        assert!(partial
+            .visible
+            .iter()
+            .all(|e| e.size == crate::browser::UNKNOWN_SIZE));
+
+        assert!(final_snap.full_listing);
+        assert!(final_snap.enriched);
+        assert_eq!(final_snap.visible.len(), 600);
+        assert_eq!(final_snap.image_count(), 480);
+        let expected_bytes: u64 = (0..600u64).map(|i| 10 + (i % 7)).sum();
+        assert_eq!(final_snap.total_bytes, expected_bytes);
+        assert!(partial
+            .visible
+            .iter()
+            .zip(final_snap.visible.iter())
+            .all(|(a, b)| a.path == b.path));
+        assert_eq!(final_snap.image_position(&root.join("item_0000.txt")), None);
+        assert_eq!(
+            final_snap.image_position(&root.join("item_0001.jpg")),
+            Some(0)
+        );
+        assert_eq!(
+            final_snap.image_position(&root.join("item_0599.jpg")),
+            Some(479)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

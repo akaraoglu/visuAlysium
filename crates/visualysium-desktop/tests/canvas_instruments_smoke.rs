@@ -4,6 +4,19 @@ use gtk::{gdk, gio, glib};
 use std::time::{Duration, Instant};
 use visualysium_desktop::{canvas::Canvas, worker};
 
+trait StepperEntryExt {
+    fn value(&self) -> f64;
+    fn set_value(&self, v: f64);
+}
+impl StepperEntryExt for gtk::Entry {
+    fn value(&self) -> f64 {
+        visualysium_desktop::workspace::stepper_value(self).unwrap()
+    }
+    fn set_value(&self, v: f64) {
+        assert!(visualysium_desktop::workspace::set_stepper_value(self, v));
+    }
+}
+
 fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
     let mut all = vec![root.clone()];
     let mut child = root.first_child();
@@ -214,23 +227,25 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .downcast::<gtk::Label>()
         .unwrap();
     until("native clean preview", || {
-        canvas.texture().is_some() && status.text().ends_with("Saved")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     let histogram = named(&window, "image-histogram")
-        .downcast::<gtk::CheckButton>()
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
     assert!(histogram.grab_focus());
-    histogram.activate();
+    histogram.emit_clicked();
     let histogram_card = named(&window, "info-histogram-card");
     until("direct Histogram toggle shows the readout", || {
         histogram_card.is_mapped() && histogram.is_active() && histogram.has_focus()
     });
-    histogram.activate();
+    histogram.emit_clicked();
     until("Histogram hides without moving focus", || {
         !histogram_card.is_mapped() && !histogram.is_active() && histogram.has_focus()
     });
     let properties = named(&window, "image-properties-toggle")
-        .downcast::<gtk::CheckButton>()
+        .downcast::<gtk::ToggleButton>()
         .unwrap();
     assert_eq!(properties.label().as_deref(), Some("EXIF"));
     let action = window.lookup_action("properties").unwrap();
@@ -285,11 +300,11 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     let stamp = canvas.published_stamp();
     let settled_pixels = pixels(&canvas.texture().unwrap());
     named(&crop, "X (px)")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap()
         .set_value(4.);
     named(&crop, "geometry-width")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap()
         .set_value(20.);
     assert!(button(&crop, "Apply crop").is_sensitive());
@@ -312,7 +327,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         activate(&window, tool);
         let panel = named(&window, &format!("panel-{tool}"));
         named(&panel, field)
-            .downcast::<gtk::SpinButton>()
+            .downcast::<gtk::Entry>()
             .unwrap()
             .set_value(value);
         let state = status.tooltip_text().unwrap();
@@ -386,7 +401,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     .unwrap()
             });
             let original_value = named(&panel, field)
-                .downcast::<gtk::SpinButton>()
+                .downcast::<gtk::Entry>()
                 .unwrap()
                 .value();
             for completion in 0..3 {
@@ -407,7 +422,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                 );
                 assert_ne!(
                     named(&panel, field)
-                        .downcast::<gtk::SpinButton>()
+                        .downcast::<gtk::Entry>()
                         .unwrap()
                         .value(),
                     original_value,
@@ -430,7 +445,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     assert!(!button(&panel, apply).is_sensitive());
                     assert_eq!(
                         named(&panel, field)
-                            .downcast::<gtk::SpinButton>()
+                            .downcast::<gtk::Entry>()
                             .unwrap()
                             .value(),
                         original_value
@@ -439,6 +454,17 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     assert_eq!(std::fs::read(&path).unwrap(), untouched_file);
                 } else {
                     drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+                    // Cycle 12 staging contract: pointer release MUST NOT auto-commit geometry!
+                    // Frame/handles/angle remain visibly staged until Apply is clicked.
+                    assert!(
+                        !window.lookup_action("undo").unwrap().is_enabled(),
+                        "{tool} must NOT auto-commit on pointer release"
+                    );
+                    assert!(
+                        button(&panel, apply).is_sensitive(),
+                        "{tool} stays staged after pointer release until explicit Apply"
+                    );
+                    button(&panel, apply).emit_clicked();
                     for dialog in gtk::Window::list_toplevels()
                         .into_iter()
                         .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
@@ -463,6 +489,16 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                         assert_eq!(
                             changed.selected_layer().unwrap().id,
                             source.selected_layer().unwrap().id
+                        );
+                    } else if tool == "rotate" {
+                        // Straighten defaults to Auto-fill (keep size): MUST NOT shrink the image!
+                        assert_eq!(
+                            [
+                                changed.snapshot().state.canvas().width,
+                                changed.snapshot().state.canvas().height,
+                            ],
+                            dimensions,
+                            "Straighten Auto-fill must preserve exact dimensions without shrinking"
                         );
                     } else {
                         assert_ne!(
@@ -512,11 +548,11 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     activate(&window, "sampler");
     let sampler = named(&window, "panel-sampler");
     named(&sampler, "Sample x (document px)")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap()
         .set_value(7.);
     named(&sampler, "Sample y (document px)")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap()
         .set_value(9.);
     assert!(named(&window, "pointer-coordinates")
@@ -525,73 +561,34 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .text()
         .contains("x 7 y 9 ·"));
     assert!(!button(&sampler, "Sample / Pin / Remove").is_sensitive());
-    let guide_menu = named(&window, "image-guides")
-        .downcast::<gtk::MenuButton>()
-        .unwrap();
+    assert!(
+        window.lookup_action("guides").is_none()
+            && descendants(window.upcast_ref()).iter().all(|w| ![
+                "image-guides",
+                "panel-guides",
+                "session-guides"
+            ]
+            .contains(&w.widget_name().as_str())),
+        "Session Guides feature must be completely removed"
+    );
     activate(&window, "photography");
     let exposure = named(&window, "photo-value-0-0");
-    until("Photo Edit mapped before Guides", || exposure.is_mapped());
-    activate(&window, "guides");
-    until("Guides mapped over Photo Edit", || {
-        named(&window, "panel-guides").is_mapped()
-    });
-    assert!(exposure.is_mapped());
-    assert_eq!(exposure, named(&window, "photo-value-0-0"));
-    guide_menu.popdown();
+    until("Photo Edit mapped", || exposure.is_mapped());
+    // Crop retains its local composition guide selector even though Session Guides is dropped.
     activate(&window, "crop");
     let crop = named(&window, "panel-crop");
-    until("Crop mapped before Guides", || crop.is_mapped());
-    let crop_parent = crop.parent().unwrap();
-    guide_menu.popup();
-    until("Guides mapped over Crop", || {
-        named(&window, "panel-guides").is_mapped()
+    until("Crop mapped with local Crop guides", || {
+        crop.is_mapped()
+            && descendants(&crop).iter().any(|w| {
+                w.downcast_ref::<gtk::Label>()
+                    .is_some_and(|l| l.text() == "Crop guides")
+            })
     });
-    assert!(crop.is_mapped());
-    assert_eq!(crop.parent().as_ref(), Some(&crop_parent));
-    guide_menu.popdown();
     let crop_width = named(&crop, "geometry-width")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
     let original_width = crop_width.value();
     let width = original_width - 1.;
-    crop_width.set_value(width);
-    assert!(button(&crop, "Apply crop").is_sensitive());
-    guide_menu.popup();
-    until("direct Guides preserves the in-flight Crop", || {
-        guide_menu.popover().unwrap().is_mapped()
-    });
-    assert_eq!(crop_width.value(), width);
-    assert!(button(&crop, "Apply crop").is_sensitive());
-    guide_menu.popdown();
-
-    let search_guides = || {
-        activate(&window, "search");
-        let search = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-            .find(|window| window.title().as_deref() == Some("Search editor actions"))
-            .unwrap();
-        until("modal Search deactivates the editor", || {
-            search.is_active() && !window.is_active()
-        });
-        let entry = descendants(search.upcast_ref())
-            .into_iter()
-            .find_map(|widget| widget.downcast::<gtk::SearchEntry>().ok())
-            .unwrap();
-        entry.set_text("Guides");
-        entry.emit_by_name::<()>("activate", &[]);
-        until("Search Actions maps Guides over Crop", || {
-            guide_menu.popover().unwrap().is_mapped()
-        });
-        assert!(crop.is_mapped());
-        assert_eq!(crop.parent().as_ref(), Some(&crop_parent));
-    };
-    search_guides();
-    assert_eq!(crop_width.value(), original_width);
-    assert!(!button(&crop, "Apply crop").is_sensitive());
-    assert!(!window.lookup_action("undo").unwrap().is_enabled());
-    guide_menu.popdown();
-
     crop_width.set_value(width);
     button(&crop, "Apply crop").emit_clicked();
     until("Crop renders its committed width and settles", || {
@@ -600,11 +597,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                 .texture()
                 .is_some_and(|texture| texture.width() == width as i32)
     });
-    search_guides();
-    assert_eq!(crop_width.value(), width);
-    assert!(!button(&crop, "Apply crop").is_sensitive());
     assert!(window.lookup_action("undo").unwrap().is_enabled());
-    guide_menu.popdown();
     activate(&window, "undo");
     until("Undo restores original canvas", || {
         canvas
@@ -612,77 +605,6 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
             .is_some_and(|texture| texture.width() == original_width as i32)
     });
     activate(&window, "navigate");
-    guide_menu.popup();
-    let navigate = named(&window, "panel-guides");
-    let guide_details = named(&navigate, "session-guides-details")
-        .downcast::<gtk::Expander>()
-        .unwrap();
-    guide_details.set_expanded(true);
-    until("guide fields mapped", || {
-        named(&navigate, "Guide position (document px)").is_mapped()
-    });
-    named(&navigate, "Guide position (document px)")
-        .downcast::<gtk::SpinButton>()
-        .unwrap()
-        .set_value(8.);
-    button(&navigate, "Add guide").emit_clicked();
-    let guides = named(&navigate, "session-guides")
-        .downcast::<gtk::DropDown>()
-        .unwrap();
-    assert_eq!(guides.model().unwrap().n_items(), 1);
-    let position = named(&navigate, "Guide position (document px)")
-        .downcast::<gtk::SpinButton>()
-        .unwrap();
-    position.set_value(10.);
-    button(&navigate, "Update selected guide").emit_clicked();
-    let guide_text = || {
-        guides
-            .model()
-            .unwrap()
-            .item(0)
-            .unwrap()
-            .downcast::<gtk::StringObject>()
-            .unwrap()
-            .string()
-    };
-    assert!(guide_text().contains("10 px"));
-    guide_menu.popdown();
-    until("Guides popover closed", || !navigate.is_mapped());
-    canvas.grab_focus();
-    key(canvas.upcast_ref(), gdk::Key::Right);
-    assert!(guide_text().contains("11 px"));
-    let rulers = descendants(&navigate)
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
-        .find(|w| w.label().as_deref() == Some("Session rulers / guides"))
-        .unwrap();
-    rulers.set_active(true);
-    let dimensions = [
-        source.snapshot().state.canvas().width,
-        source.snapshot().state.canvas().height,
-    ];
-    let rect = canvas.inspection_view().rect(
-        dimensions,
-        [canvas.width() as f64, canvas.height() as f64],
-        canvas.scale_factor(),
-    );
-    let x = rect[0] + 11. / dimensions[0] as f64 * rect[2];
-    let y = rect[1] + rect[3] / 2.;
-    let offset = 3. / dimensions[0] as f64 * rect[2];
-    let controllers = canvas.observe_controllers();
-    let drag = (0..controllers.n_items())
-        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
-        .unwrap();
-    drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
-    // Synthetic gestures do not supply GTK's private start_point.
-    drag.emit_by_name::<()>("drag-update", &[&(x + offset), &y]);
-    drag.emit_by_name::<()>("drag-end", &[&offset, &0f64]);
-    assert!(guide_text().contains("14 px"));
-    key(canvas.upcast_ref(), gdk::Key::Delete);
-    assert_eq!(guides.model().unwrap().n_items(), 0);
-    button(&navigate, "Add guide").emit_clicked();
-    button(&navigate, "Remove selected guide").emit_clicked();
-    assert_eq!(guides.model().unwrap().n_items(), 0);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "photography");
@@ -783,7 +705,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     });
     let original_pixels = pixels(&canvas.texture().unwrap());
     let exposure = named(&window, "photo-value-0-0")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
     exposure.set_value(1.25);
     exposure.emit_by_name::<()>("activate", &[]);
@@ -813,14 +735,28 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .unwrap();
     let observed = || {
         let controllers = grip.observe_controllers();
+        let toplevels: Vec<_> = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .map(|w| {
+                format!(
+                    "{}(mapped={},active={})",
+                    w.widget_name(),
+                    w.is_mapped(),
+                    w.is_active()
+                )
+            })
+            .collect();
         format!(
-            "grip mapped={} realized={} size={}x{} focus={}; window focus={:?} surface={:?}; \
+            "grip mapped={} realized={} size={}x{} focus={}; win_active={} toplevels={:?} window focus={:?} surface={:?}; \
              key controllers={:?}; popover mapped={} realized={} size={}x{}",
             grip.is_mapped(),
             grip.is_realized(),
             grip.width(),
             grip.height(),
             grip.has_focus(),
+            window.is_active(),
+            toplevels,
             gtk::prelude::GtkWindowExt::focus(&window).map(|w| w.widget_name()),
             window.surface().map(|s| s.is_mapped()),
             (0..controllers.n_items())
@@ -969,7 +905,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     let committed_cursor = history_cursor();
     let live_exposure = || {
         named(&window, "photo-value-0-0")
-            .downcast::<gtk::SpinButton>()
+            .downcast::<gtk::Entry>()
             .unwrap()
     };
     let exposure = live_exposure();
@@ -989,7 +925,12 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     until("Undo restores the pre-Exposure preview", || {
         canvas.published_stamp() > edited_stamp
     });
+    let source_dims = [
+        source.snapshot().state.canvas().width,
+        source.snapshot().state.canvas().height,
+    ];
     geometry_smoke();
+    cycle12_usability_and_visual_qa(&window, &canvas, source_dims);
     // Restore a dirty cursor for the close check without saving over the fixture.
     activate(&window, "redo");
     assert!(status.text().ends_with("Unsaved"));
@@ -1005,6 +946,238 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     transparent_wipe_stress(&app, &path);
     app.quit();
     std::fs::remove_file(path).unwrap();
+}
+
+fn capture_window(window: &adw::ApplicationWindow, filename: &str) {
+    let Ok(dir) = std::env::var("VISUALYSIUM_CYCLE12_CAPTURE_DIR") else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let c = glib::MainContext::default();
+    for _ in 0..24 {
+        while c.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let w = window.width().max(1);
+    let h = window.height().max(1);
+    let paintable = gtk::WidgetPaintable::new(Some(window));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    if let Some(node) = snapshot.to_node() {
+        let texture = window.renderer().unwrap().render_texture(
+            &node,
+            Some(&gtk::graphene::Rect::new(0., 0., w as f32, h as f32)),
+        );
+        let out = std::path::Path::new(&dir).join(filename);
+        texture.save_to_png(&out).unwrap();
+    }
+}
+
+fn cycle12_usability_and_visual_qa(
+    window: &adw::ApplicationWindow,
+    canvas: &Canvas,
+    dims: [u32; 2],
+) {
+    window.set_default_size(1280, 800);
+    let c = glib::MainContext::default();
+    for _ in 0..16 {
+        while c.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let controllers = canvas.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+
+    // 1. Crop: guides work + cycle with 'O', interior drag moves sub-rect (never collapses to 0x0),
+    //    aspect chips work, stays staged until Apply.
+    activate(window, "crop");
+    let crop = named(window, "panel-crop");
+    until("Cycle 12 crop mapped", || crop.is_mapped());
+    let guides = named(&crop, "crop-guides")
+        .downcast::<gtk::DropDown>()
+        .unwrap();
+    assert_eq!(
+        guides.model().unwrap().n_items(),
+        5,
+        "all 5 Crop guides exist"
+    );
+    assert_eq!(guides.selected(), 0, "Rule of thirds default");
+    let cx = (f64::from(dims[0]) * 0.125).round().max(1.);
+    let cy = (f64::from(dims[1]) * 0.125).round().max(1.);
+    let cw = (f64::from(dims[0]) * 0.5625).round().max(4.);
+    let ch = (f64::from(dims[1]) * 0.5625).round().max(4.);
+    named(&crop, "X (px)")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_value(cx);
+    named(&crop, "Y (px)")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_value(cy);
+    named(&crop, "geometry-width")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_value(cw);
+    named(&crop, "geometry-height")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .set_value(ch);
+    assert!(button(&crop, "Apply crop").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    capture_window(window, "01-crop-staged-guides.png");
+
+    // Cycle guides with 'O' through all 5 modes: 0->1->2->3->4->0
+    for expected in [1u32, 2, 3, 4, 0] {
+        assert!(key(canvas.upcast_ref(), gdk::Key::o));
+        assert_eq!(guides.selected(), expected, "'O' cycles Crop guides");
+    }
+    guides.set_selected(2); // Diagonal
+                            // Dragging inside the active sub-rect crop moves it cleanly while preserving W & H!
+    let view = canvas.inspection_view();
+    let vp = [f64::from(canvas.width()), f64::from(canvas.height())];
+    let rect = view.rect(dims, vp, canvas.scale_factor());
+    let center = [
+        rect[0] + rect[2] * ((cx + cw * 0.5) / f64::from(dims[0])),
+        rect[1] + rect[3] * ((cy + ch * 0.5) / f64::from(dims[1])),
+    ];
+    let shifted = [center[0] + rect[2] * 0.125, center[1] + rect[3] * 0.125];
+    drag.emit_by_name::<()>("drag-begin", &[&center[0], &center[1]]);
+    let origin = drag.start_point().unwrap_or((0., 0.));
+    let offset = [shifted[0] - origin.0, shifted[1] - origin.1];
+    drag.emit_by_name::<()>("drag-update", &[&offset[0], &offset[1]]);
+    drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+    let moved_x = named(&crop, "X (px)")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .value();
+    let moved_w = named(&crop, "geometry-width")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .value();
+    assert!(
+        moved_x > cx + 0.5,
+        "interior crop drag must shift X (was {cx}, got {moved_x})"
+    );
+    assert!(
+        (moved_w - cw).abs() <= 1.1,
+        "interior crop drag must preserve width (expected {cw}, got {moved_w})"
+    );
+    assert!(
+        !window.lookup_action("undo").unwrap().is_enabled(),
+        "interior crop move must stay staged without auto-cropping"
+    );
+    capture_window(window, "02-crop-diagonal-moved.png");
+    key(canvas.upcast_ref(), gdk::Key::Escape);
+    assert!(!button(&crop, "Apply crop").is_sensitive());
+
+    // 2. Rotate / Flip / Straighten: 4 large icon buttons at TOP + live Straighten preview
+    activate(window, "rotate");
+    let rotate = named(window, "panel-rotate");
+    until("Cycle 12 rotate mapped", || rotate.is_mapped());
+    let rot_left = named(&rotate, "rotate-left-90");
+    let slider = named(&rotate, "straighten-slider")
+        .downcast::<gtk::Scale>()
+        .unwrap();
+    let rot_pos = rot_left
+        .compute_point(&rotate, &gtk::graphene::Point::zero())
+        .unwrap();
+    let slider_pos = slider
+        .compute_point(&rotate, &gtk::graphene::Point::zero())
+        .unwrap();
+    assert!(
+        rot_pos.y() < slider_pos.y(),
+        "Rotate/Flip buttons must sit at the TOP above Straighten"
+    );
+    assert!(
+        rot_left.height() >= 48,
+        "Rotate/Flip icon buttons must be large (>=48px, got {})",
+        rot_left.height()
+    );
+    slider.set_value(12.5);
+    assert!(button(&rotate, "Apply straighten").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    capture_window(window, "03-rotate-flip-straighten.png");
+    key(canvas.upcast_ref(), gdk::Key::Escape);
+    assert!(!button(&rotate, "Apply straighten").is_sensitive());
+
+    // 3. Resize: Current->Target summary card, quick presets, Upscaling warning, staged
+    activate(window, "resize");
+    let resize = named(window, "panel-resize");
+    until("Cycle 12 resize mapped", || resize.is_mapped());
+    let warning = named(&resize, "resize-upscale-warning");
+    assert!(!warning.is_visible(), "upscale warning hidden at 100%");
+    button(&resize, "200%").emit_clicked();
+    assert!(warning.is_visible(), "upscale warning visible at 200%");
+    assert!(button(&resize, "Apply resize").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    capture_window(window, "04-resize-pro.png");
+    key(canvas.upcast_ref(), gdk::Key::Escape);
+    assert!(!button(&resize, "Apply resize").is_sensitive());
+
+    // 4. Transform: interactive on-canvas anchors for BOTH Affine AND Perspective!
+    activate(window, "transform");
+    let transform = named(window, "panel-transform");
+    until("Cycle 12 transform mapped", || transform.is_mapped());
+    let mode = descendants(&transform)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
+        .find(|d| d.tooltip_text().as_deref() == Some("Transform"))
+        .unwrap();
+    // 4a. Affine mode (0) on-canvas top-left corner anchor drag
+    mode.set_selected(0);
+    let view = canvas.inspection_view();
+    let rect = view.rect(dims, vp, canvas.scale_factor());
+    let tl = [rect[0], rect[1]];
+    let tl_in = [rect[0] + rect[2] * 0.14, rect[1] + rect[3] * 0.12];
+    drag.emit_by_name::<()>("drag-begin", &[&tl[0], &tl[1]]);
+    let origin = drag.start_point().unwrap_or((0., 0.));
+    let offset = [tl_in[0] - origin.0, tl_in[1] - origin.1];
+    drag.emit_by_name::<()>("drag-update", &[&offset[0], &offset[1]]);
+    drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+    let sx = named(&transform, "Scale x (%)")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .value();
+    assert!(
+        (sx - 100.).abs() > 1.,
+        "Affine on-canvas corner anchor drag must adjust Scale x (got {sx})"
+    );
+    assert!(button(&transform, "Apply transform").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    capture_window(window, "05-transform-affine-anchors.png");
+    button(&transform, "Reset").emit_clicked();
+
+    // 4b. Perspective mode (1) on-canvas 4-corner pin drag
+    mode.set_selected(1);
+    drag.emit_by_name::<()>("drag-begin", &[&tl[0], &tl[1]]);
+    let origin = drag.start_point().unwrap_or((0., 0.));
+    let offset = [tl_in[0] - origin.0, tl_in[1] - origin.1];
+    drag.emit_by_name::<()>("drag-update", &[&offset[0], &offset[1]]);
+    drag.emit_by_name::<()>("drag-end", &[&offset[0], &offset[1]]);
+    let tl_x = named(&transform, "Top left x")
+        .downcast::<gtk::Entry>()
+        .unwrap()
+        .value();
+    assert!(
+        tl_x.abs() > 0.5,
+        "Perspective on-canvas corner pin drag must adjust Top left x (got {tl_x})"
+    );
+    assert!(button(&transform, "Apply transform").is_sensitive());
+    assert!(!window.lookup_action("undo").unwrap().is_enabled());
+    capture_window(window, "06-transform-perspective-anchors.png");
+    key(canvas.upcast_ref(), gdk::Key::Escape);
+    assert!(!button(&transform, "Apply transform").is_sensitive());
+
+    // 5. Before / After split vertical + clean release/Escape (never stuck)
+    activate(window, "photography");
+    activate(window, "redo");
+    activate(window, "wipe");
+    assert!(named(window, "comparison-control").is_mapped());
+    assert!(named(window, "comparison-mode-menu").is_mapped());
+    capture_window(window, "07-before-after-split.png");
+    activate(window, "wipe");
+    activate(window, "undo");
 }
 
 fn transparent_wipe_stress(app: &adw::Application, other: &std::path::Path) {
@@ -1068,11 +1241,13 @@ fn transparent_wipe_stress(app: &adw::Application, other: &std::path::Path) {
         .downcast::<gtk::Label>()
         .unwrap();
     until("transparent project ready", || {
-        canvas.texture().is_some() && status.text().ends_with("Saved")
+        canvas.texture().is_some()
+            && status.text().contains('×')
+            && status.tooltip_text().as_deref() == Some("Project saved")
     });
     activate(&window, "photography");
     let exposure = named(&window, "photo-value-0-0")
-        .downcast::<gtk::SpinButton>()
+        .downcast::<gtk::Entry>()
         .unwrap();
     let stamp = canvas.published_stamp();
     exposure.set_value(1.25);

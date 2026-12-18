@@ -368,11 +368,11 @@ pub(super) fn number(
     high: f64,
     value: f64,
     step: f64,
-) -> gtk::SpinButton {
+) -> stepper::CenteredStepper {
     let geometry = matches!(
         panel.widget_name().as_str(),
         "panel-crop" | "panel-rotate" | "panel-resize" | "panel-transform"
-    );
+    ) || panel.has_css_class("geometry-pair");
     let row = gtk::Box::new(
         if geometry {
             gtk::Orientation::Vertical
@@ -381,12 +381,21 @@ pub(super) fn number(
         },
         if geometry { 2 } else { 6 },
     );
+    if geometry {
+        row.set_hexpand(true);
+    }
     let text = gtk::Label::new(Some(label));
     text.set_xalign(0.);
     text.set_hexpand(true);
-    text.set_wrap(true);
-    text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    use super::inspector::{numeric_readout, spin_output};
+    text.set_wrap(!geometry);
+    if geometry {
+        text.add_css_class("geometry-field-label");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.set_tooltip_text(Some(label));
+    } else {
+        text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    }
+    use super::inspector::numeric_readout;
     let digits = if step >= 1. {
         0
     } else if matches!(label, "Angle (degrees)" | "Flow (%)") {
@@ -394,24 +403,22 @@ pub(super) fn number(
     } else {
         2
     };
-    let spin = gtk::SpinButton::with_range(low, high, step.max(10_f64.powi(-(digits as i32))));
+    let eff_step = step.max(10_f64.powi(-(digits as i32)));
+    let spin = stepper::CenteredStepper::with_range(low, high, eff_step);
     spin.set_widget_name(label);
     spin.set_digits(digits);
-    spin.set_width_chars(if geometry { 5 } else { 7 });
+    spin.set_width_chars(if geometry { 4 } else { 6 });
     if geometry {
-        spin.set_max_width_chars(7);
+        spin.set_max_width_chars(6);
     }
-    spin.connect_output(spin_output);
-    spin.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
     let note = super::inspector::configure_spin_input(&spin, label, low, high);
     spin.set_value(value);
-    spin.emit_by_name::<bool>("output", &[]);
     let lower = numeric_readout(low, digits);
     let upper = numeric_readout(high, digits);
     spin.set_tooltip_text(Some(&format!("{label} · {lower} to {upper}")));
-    spin.update_property(&[gtk::accessible::Property::Label(label)]);
+    spin.set_accessible_label(label);
     row.append(&text);
-    row.append(&spin);
+    row.append(spin.root());
     row.append(&note);
     panel.append(&row);
     spin
@@ -502,70 +509,7 @@ impl Workspace {
                 }
                 "crop" | "rotate" | "resize" => self.geometry_panel(&panel, id),
                 "transform" => {
-                    let mode = choice(&panel, "Transform", &["Affine", "Perspective"]);
-                    let affine = gtk::Box::new(gtk::Orientation::Vertical, 8);
-                    let perspective = gtk::Box::new(gtk::Orientation::Vertical, 8);
-                    panel.append(&affine);
-                    panel.append(&perspective);
-                    for label in &AFFINE_FIELDS[..5] {
-                        number(&affine, label, -131072., 131072., 0., 0.1);
-                    }
-                    number(&affine, "Scale x (%)", -10000., 10000., 100., 0.1);
-                    number(&affine, "Scale y (%)", -10000., 10000., 100., 0.1);
-                    for label in CORNER_FIELDS
-                        .into_iter()
-                        .flatten()
-                        .chain(["Center x", "Center y"])
-                    {
-                        number(&perspective, label, -131072., 131072., 0., 0.1);
-                    }
-                    perspective.set_visible(false);
-                    let weak = Rc::downgrade(self);
-                    mode.connect_selected_notify(move |mode| {
-                        affine.set_visible(mode.selected() == 0);
-                        perspective.set_visible(mode.selected() == 1);
-                        if let Some(ui) = weak.upgrade() {
-                            if ui.active_tool.get() == "transform"
-                                && !ui.geometry_initializing.get()
-                            {
-                                ui.read_local_numbers("transform");
-                            }
-                        }
-                    });
-                    let apply = gtk::Button::with_label("Apply transform");
-                    panel.append(&apply);
-                    self.geometry_buttons.borrow_mut().push(apply.clone());
-                    let weak = Rc::downgrade(self);
-                    apply.connect_clicked(move |_| {
-                        if let Some(ui) = weak.upgrade() {
-                            if !ui.finish_geometry_numbers("transform")
-                                || !matches!(ui.geometry_changed("transform"), Ok(true))
-                            {
-                                return;
-                            }
-                            let Some(delta) = ui
-                                .tabs
-                                .borrow()
-                                .active()
-                                .and_then(|t| t.dimensions())
-                                .and_then(|size| ui.transform_delta(size).ok())
-                                .filter(|&delta| transform_changed(delta))
-                            else {
-                                return;
-                            };
-                            ui.geometry_edit("transform", move |s| {
-                                let target = s
-                                    .selected
-                                    .ok_or(CoreError::InvalidParameter("transform target"))?;
-                                s.apply_transform(transformed_layer(
-                                    &s.snapshot().state,
-                                    target,
-                                    delta,
-                                )?)
-                            });
-                        }
-                    });
-                    self.geometry_cancel(&panel, "transform");
+                    self.transform_panel(&panel);
                 }
                 "masks" => {
                     let legacy = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -804,71 +748,68 @@ impl Workspace {
                         panel.remove(&child);
                     }
                 }
-                for widget in text_widgets(panel.upcast_ref()) {
+                // Cycle 12 Universal Geometry Staging Contract:
+                // NEVER auto-commit on pointer release, stepper blur, or arrow-key
+                // release. Every change stages locally with live canvas feedback
+                // until the user explicitly clicks Apply (Enter) or Cancel (Esc).
+                for spin in spins(panel.upcast_ref()) {
                     let weak = Rc::downgrade(self);
-                    if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
-                        let field_ui = weak.clone();
-                        let complete = weak.clone();
-                        super::inspector::connect_local_spin_text(
-                            spin,
-                            move |_| {
-                                field_ui.upgrade().is_some_and(|ui| {
-                                    !ui.geometry_initializing.get()
-                                        && !ui.inspector_transition.get()
-                                        && !ui.redo_prompt.get()
-                                        && ui.active_tool.get() == id
-                                })
-                            },
-                            move |spin, from_blur| {
-                                if let Some(ui) = complete.upgrade() {
-                                    if !from_blur
-                                        || ui.geometry_field.upgrade().as_ref()
-                                            == Some(spin.upcast_ref())
-                                    {
-                                        ui.finish_geometry_gesture(id, true);
-                                    }
-                                }
-                            },
-                        );
-                        let field_ui = weak.clone();
-                        spin.connect_value_changed(move |spin| {
-                            if let Some(ui) = field_ui.upgrade() {
+                    let field_ui = weak.clone();
+                    let complete = weak.clone();
+                    super::inspector::connect_local_spin_text(
+                        &spin,
+                        move |_| {
+                            field_ui.upgrade().is_some_and(|ui| {
+                                !ui.geometry_initializing.get()
+                                    && !ui.inspector_transition.get()
+                                    && !ui.redo_prompt.get()
+                                    && ui.active_tool.get() == id
+                            })
+                        },
+                        move |spin, _from_blur| {
+                            if let Some(ui) = complete.upgrade() {
                                 if !ui.geometry_initializing.get() && ui.active_tool.get() == id {
+                                    spin.update();
                                     ui.stage_geometry();
-                                    ui.geometry_field.set(Some(spin.upcast_ref()));
-                                    spin.add_css_class("pending-edit");
+                                    ui.update_geometry_preview();
                                     ui.update_geometry_actions();
                                 }
                             }
-                        });
-                    }
-                    if widget.is::<gtk::SpinButton>() || widget.widget_name() == "straighten-slider"
-                    {
-                        let weak = Rc::downgrade(self);
-                        let field = widget.downgrade();
-                        super::inspector::connect_edit_boundaries(
-                            &widget,
-                            &self.boundary_release,
-                            move |commit| {
-                                if let Some(ui) = weak.upgrade() {
-                                    if field.upgrade().is_some_and(|field| {
-                                        ui.geometry_field.upgrade().as_ref() == Some(&field)
-                                    }) {
-                                        ui.finish_geometry_gesture(id, commit);
-                                    }
-                                }
-                            },
-                        );
-                    } else if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
+                        },
+                    );
+                    let field_ui = weak.clone();
+                    spin.connect_value_changed(move |spin| {
+                        if let Some(ui) = field_ui.upgrade() {
+                            if !ui.geometry_initializing.get() && ui.active_tool.get() == id {
+                                ui.stage_geometry();
+                                ui.geometry_field.set(Some(spin.root().upcast_ref()));
+                                spin.add_css_class("pending-edit");
+                                ui.update_geometry_preview();
+                                ui.update_geometry_actions();
+                            }
+                        }
+                    });
+                }
+                for widget in text_widgets(panel.upcast_ref()) {
+                    let weak = Rc::downgrade(self);
+                    if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
                         choice.connect_selected_notify(move |_| {
                             if let Some(ui) = weak.upgrade() {
-                                ui.update_geometry_actions();
+                                if !ui.geometry_initializing.get() && ui.active_tool.get() == id {
+                                    ui.update_geometry_preview();
+                                    ui.update_geometry_actions();
+                                    ui.update_local_overlay();
+                                }
                             }
                         });
                     } else if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
                         check.connect_toggled(move |_| {
                             if let Some(ui) = weak.upgrade() {
-                                ui.update_geometry_actions();
+                                if !ui.geometry_initializing.get() && ui.active_tool.get() == id {
+                                    ui.update_geometry_preview();
+                                    ui.update_geometry_actions();
+                                    ui.update_local_overlay();
+                                }
                             }
                         });
                     }
@@ -900,6 +841,17 @@ impl Workspace {
             self.tool_pages.add_named(&panel, Some(id));
         }
         if let Some(panel) = self.tool_pages.child_by_name("text") {
+            for spin in spins(&panel) {
+                let weak = Rc::downgrade(self);
+                spin.connect_value_changed(move |_| {
+                    if let Some(ui) = weak.upgrade() {
+                        if !ui.text_hydrating.get() {
+                            ui.text_dirty.set(true);
+                            ui.store_text_draft();
+                        }
+                    }
+                });
+            }
             for widget in text_widgets(&panel) {
                 let weak = Rc::downgrade(self);
                 let changed = move || {
@@ -910,11 +862,12 @@ impl Workspace {
                         }
                     }
                 };
-                if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
-                    spin.connect_value_changed(move |_| changed());
-                } else if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
+                if let Some(choice) = widget.downcast_ref::<gtk::DropDown>() {
                     choice.connect_selected_notify(move |_| changed());
-                } else if let Some(entry) = widget.downcast_ref::<gtk::Entry>() {
+                } else if let Some(entry) = widget
+                    .downcast_ref::<gtk::Entry>()
+                    .filter(|e| !e.has_css_class("stepper-entry"))
+                {
                     entry.connect_changed(move |_| changed());
                 } else if let Some(font) = widget.downcast_ref::<gtk::FontDialogButton>() {
                     font.connect_font_desc_notify(move |_| changed());
@@ -998,13 +951,14 @@ impl Workspace {
             }
         }
         self.geometry_initializing.set(false);
-        if id == "transform" {
-            self.reset_geometry(id);
+        if ["crop", "rotate", "resize", "transform"].contains(&id) {
+            self.rebase_geometry(id);
         } else {
+            self.canvas.set_preview_transform(None);
             self.start_local_tool(id);
         }
         self.update_tool_presentation();
-        self.show_inspector(id != "navigate");
+        self.show_inspector(true);
         if open_curves {
             self.set_photo_curves_open(true);
             self.reveal_curve_canvas();
@@ -1032,249 +986,844 @@ impl Workspace {
         }
     }
     fn geometry_panel(self: &Rc<Self>, panel: &gtk::Box, id: &'static str) {
-        let x = number(panel, "X (px)", 0., 131072., 0., 1.);
-        let y = number(panel, "Y (px)", 0., 131072., 0., 1.);
-        let w = number(panel, "Width (px)", 1., 131072., 1., 1.);
-        w.set_widget_name("geometry-width");
-        let h = number(panel, "Height (px)", 1., 131072., 1., 1.);
-        h.set_widget_name("geometry-height");
-        let aspect = choice(
-            panel,
-            "Aspect",
-            &["Free", "Original", "1:1", "3:2", "4:3", "16:9", "Custom"],
-        );
-        let ratio = number(panel, "Custom aspect", 0.000001, 131072., 1., 0.01);
-        let swap = check(panel, "Swap orientation", false);
-        let guides = choice(panel, "Crop guides", &["Rule of thirds", "Golden", "None"]);
-        guides.set_tooltip_text(Some("Local crop guide overlay"));
-        let angle = number(panel, "Angle (degrees)", -180., 180., 0., 0.1);
-        let inscribed = check(panel, "Inscribed crop", false);
-        for spin in [&x, &y] {
-            if let Some(row) = spin.parent() {
-                row.set_visible(id == "crop");
-            }
-        }
-        for spin in [&w, &h] {
-            if let Some(row) = spin.parent() {
-                row.set_visible(id != "rotate");
-            }
-        }
-        for widget in [
-            aspect.clone().upcast::<gtk::Widget>(),
-            ratio.parent().unwrap(),
-            swap.clone().upcast(),
-            guides.clone().upcast(),
-        ] {
-            widget.set_visible(id == "crop");
-        }
-        for dropdown in [&aspect, &guides] {
-            if let Some(label) = dropdown.prev_sibling() {
-                label.set_visible(id == "crop");
-            }
-        }
-        if let Some(row) = angle.parent() {
-            row.set_visible(id == "rotate");
-        }
-        inscribed.set_visible(id == "rotate");
-        if id == "rotate" {
-            let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -45., 45., 0.1);
-            slider.set_widget_name("straighten-slider");
-            slider.set_digits(1);
-            slider.set_round_digits(-1);
-            slider.update_property(&[gtk::accessible::Property::Label("Straighten angle")]);
-            panel.append(&slider);
-            let angle_weak = angle.downgrade();
-            let weak = Rc::downgrade(self);
-            let slider_handler = slider.connect_value_changed(move |slider| {
-                if let Some(angle) = angle_weak.upgrade() {
-                    angle.set_value(slider.value());
-                    if let Some(ui) = weak
-                        .upgrade()
-                        .filter(|ui| !ui.geometry_initializing.get() && ui.active_tool.get() == id)
-                    {
-                        ui.stage_geometry();
-                        ui.geometry_field.set(Some(slider.upcast_ref()));
-                        ui.update_geometry_actions();
-                        slider.add_css_class("pending-edit");
-                    }
-                }
-            });
-            let slider_weak = slider.downgrade();
-            angle.connect_value_changed(move |angle| {
-                if let Some(slider) = slider_weak.upgrade() {
-                    slider.block_signal(&slider_handler);
-                    slider.set_value(angle.value());
-                    slider.unblock_signal(&slider_handler);
-                }
-            });
-            for (label, kind) in [
-                ("Rotate left 90°", 0),
-                ("Rotate right 90°", 1),
-                ("Flip horizontal", 2),
-                ("Flip vertical", 3),
-            ] {
-                let button = gtk::Button::with_label(label);
-                panel.append(&button);
-                self.geometry_buttons.borrow_mut().push(button.clone());
-                let weak = Rc::downgrade(self);
-                button.connect_clicked(move |_| {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.geometry_edit(id, move |s| {
-                            s.cancel()?;
-                            let current = s.document.snapshot().state.canvas().clone();
-                            let geometry = match kind {
-                                0 => CanvasEdit::Rotate { quarter_turns: 3 },
-                                1 => CanvasEdit::Rotate { quarter_turns: 1 },
-                                _ => CanvasEdit::flip(&current, kind == 2)?,
-                            };
-                            s.apply_canvas(geometry)
-                        });
-                    }
-                });
-            }
-            self.path_rows(
-                panel,
-                id,
-                "Straighten horizon points · canvas line shares angle",
-            );
-        }
-        if id == "resize" {
-            x.set_sensitive(false);
-            y.set_sensitive(false);
-            angle.set_sensitive(false);
-            let link = check(panel, "Link aspect", true);
-            for (source, target, axis) in [(&w, &h, 0), (&h, &w, 1)] {
-                let target = target.downgrade();
-                let link = link.clone();
-                let weak_ui = Rc::downgrade(self);
-                source.connect_value_changed(move |source| {
-                    let Some(ui) = weak_ui
-                        .upgrade()
-                        .filter(|ui| !ui.geometry_initializing.get() && link.is_active())
-                    else {
-                        return;
-                    };
-                    let Some([width, height]) =
-                        ui.tabs.borrow().active().and_then(|tab| tab.dimensions())
-                    else {
-                        return;
-                    };
-                    let dimensions = [f64::from(width), f64::from(height)];
-                    if let Some(target) = target.upgrade() {
-                        ui.geometry_initializing.set(true);
-                        target.set_value(
-                            (source.value() * dimensions[1 - axis] / dimensions[axis]).round(),
-                        );
-                        ui.geometry_initializing.set(false);
-                    }
-                });
-            }
-            let apply = gtk::Button::with_label("Apply resize");
-            apply.set_tooltip_text(Some("Core canvas placement sampling"));
-            panel.append(&apply);
-            self.geometry_buttons.borrow_mut().push(apply.clone());
-            let weak = Rc::downgrade(self);
-            apply.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    if !ui.finish_geometry_numbers("resize")
-                        || !matches!(ui.geometry_changed("resize"), Ok(true))
-                    {
-                        return;
-                    }
-                    let dimensions = [w.value() as u32, h.value() as u32];
-                    ui.geometry_edit("resize", move |s| {
-                        let mut canvas = s.document.snapshot().state.canvas().clone();
-                        canvas.width = dimensions[0];
-                        canvas.height = dimensions[1];
-                        canvas.validate()?;
-                        s.apply_canvas(CanvasEdit::Resize { canvas })
-                    });
-                }
-            });
+        if id == "crop" {
+            self.crop_panel(panel);
+        } else if id == "rotate" {
+            self.rotate_panel(panel);
         } else {
-            let apply = gtk::Button::with_label(if id == "crop" {
-                "Apply crop"
-            } else {
-                "Apply straighten"
-            });
-            panel.append(&apply);
-            self.geometry_buttons.borrow_mut().push(apply.clone());
+            self.resize_panel(panel);
+        }
+    }
+
+    fn crop_panel(self: &Rc<Self>, panel: &gtk::Box) {
+        let readout = gtk::Label::new(Some("Full frame"));
+        readout.set_widget_name("crop-readout");
+        readout.add_css_class("geometry-readout");
+        readout.set_xalign(0.);
+        panel.append(&readout);
+
+        let aspect_labels = [
+            "Free", "Original", "1:1", "4:3", "3:2", "16:9", "5:4", "Custom",
+        ];
+        let aspect = choice(panel, "Aspect", &aspect_labels);
+        aspect.set_widget_name("crop-aspect");
+        // Keep the dropdown accessible & queryable via tool_choice_index, while
+        // presenting a clean 4x2 quick-pick chip grid as the primary studio UI.
+        if let Some(lbl) = aspect.prev_sibling() {
+            lbl.set_visible(false);
+        }
+        aspect.set_visible(false);
+
+        let chip_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let chip_title = gtk::Label::new(Some("Aspect ratio"));
+        chip_title.add_css_class("inspector-section-title");
+        chip_title.set_xalign(0.);
+        chip_title.set_hexpand(true);
+        let swap = gtk::CheckButton::with_label("Swap orientation");
+        swap.set_widget_name("Swap orientation");
+        swap.set_visible(false);
+        let swap_btn = gtk::ToggleButton::with_label("⇄ Swap");
+        swap_btn.set_widget_name("crop-swap-button");
+        swap_btn.add_css_class("compact-action");
+        swap_btn.set_tooltip_text(Some("Swap portrait / landscape orientation (X)"));
+        chip_header.append(&chip_title);
+        chip_header.append(&swap_btn);
+        panel.append(&chip_header);
+        panel.append(&swap);
+
+        let chip_grid = gtk::Grid::new();
+        chip_grid.add_css_class("aspect-chip-grid");
+        chip_grid.set_row_spacing(4);
+        chip_grid.set_column_spacing(4);
+        chip_grid.set_column_homogeneous(true);
+        let mut chip_buttons = Vec::with_capacity(aspect_labels.len());
+        let chip_sync = Rc::new(Cell::new(false));
+        for (idx, text) in aspect_labels.iter().enumerate() {
+            let btn = gtk::ToggleButton::with_label(text);
+            btn.add_css_class("aspect-chip");
+            btn.set_active(idx == 0);
+            chip_grid.attach(&btn, (idx % 4) as i32, (idx / 4) as i32, 1, 1);
+            chip_buttons.push(btn);
+        }
+        panel.append(&chip_grid);
+
+        let ratio = number(panel, "Custom aspect", 0.000001, 131072., 1., 0.01);
+        let custom_row = ratio.root().parent().unwrap();
+        custom_row.set_visible(false);
+
+        let guides = choice(
+            panel,
+            "Crop guides",
+            &[
+                "Rule of thirds",
+                "Golden ratio",
+                "Diagonal",
+                "Center cross",
+                "Off",
+            ],
+        );
+        guides.set_widget_name("crop-guides");
+        {
             let weak = Rc::downgrade(self);
-            apply.connect_clicked(move |_| {
+            guides.connect_selected_notify(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    if !ui.finish_geometry_numbers(id)
-                        || !matches!(ui.geometry_changed(id), Ok(true))
-                    {
-                        return;
+                    if ui.active_tool.get() == "crop" {
+                        ui.update_local_overlay();
                     }
-                    let values = [
-                        x.value(),
-                        y.value(),
-                        w.value(),
-                        h.value(),
-                        ratio.value(),
-                        angle.value(),
-                    ];
-                    let selected = aspect.selected();
-                    let swapped = swap.is_active();
-                    let inscribed = inscribed.is_active();
-                    ui.geometry_edit(id, move |s| {
-                        let current = s.snapshot().state.canvas().clone();
-                        let geometry = if id == "rotate" {
-                            CanvasEdit::straighten(&current, values[5], inscribed)?
+                }
+            });
+        }
+
+        let wh_pair = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        wh_pair.add_css_class("geometry-pair");
+        wh_pair.set_homogeneous(true);
+        let w = number(&wh_pair, "Width (px)", 1., 131072., 1., 1.);
+        w.set_widget_name("geometry-width");
+        let h = number(&wh_pair, "Height (px)", 1., 131072., 1., 1.);
+        h.set_widget_name("geometry-height");
+        panel.append(&wh_pair);
+
+        let xy_pair = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        xy_pair.add_css_class("geometry-pair");
+        xy_pair.set_homogeneous(true);
+        let x = number(&xy_pair, "X (px)", 0., 131072., 0., 1.);
+        let y = number(&xy_pair, "Y (px)", 0., 131072., 0., 1.);
+        panel.append(&xy_pair);
+
+        let chips_rc = Rc::new(chip_buttons);
+        for (idx, btn) in chips_rc.iter().enumerate() {
+            let chips = Rc::clone(&chips_rc);
+            let sync = Rc::clone(&chip_sync);
+            let aspect_dd = aspect.clone();
+            let custom = custom_row.clone();
+            let weak = Rc::downgrade(self);
+            btn.connect_toggled(move |b| {
+                if sync.get() {
+                    return;
+                }
+                if !b.is_active() {
+                    // Prevent untoggling the active chip (radio behavior).
+                    if aspect_dd.selected() == idx as u32 {
+                        sync.set(true);
+                        b.set_active(true);
+                        sync.set(false);
+                    }
+                    return;
+                }
+                sync.set(true);
+                for (j, other) in chips.iter().enumerate() {
+                    if j != idx {
+                        other.set_active(false);
+                    }
+                }
+                sync.set(false);
+                custom.set_visible(idx == 7);
+                aspect_dd.set_selected(idx as u32);
+                if let Some(ui) = weak.upgrade() {
+                    ui.apply_crop_aspect_to_rect();
+                }
+            });
+        }
+        {
+            let chips = Rc::clone(&chips_rc);
+            let sync = Rc::clone(&chip_sync);
+            let custom = custom_row.clone();
+            aspect.connect_selected_notify(move |dd| {
+                let sel = dd.selected() as usize;
+                custom.set_visible(sel == 7);
+                if !sync.get() {
+                    sync.set(true);
+                    for (j, btn) in chips.iter().enumerate() {
+                        btn.set_active(j == sel);
+                    }
+                    sync.set(false);
+                }
+            });
+        }
+        {
+            let swap_cb = swap.clone();
+            let weak = Rc::downgrade(self);
+            swap_btn.connect_toggled(move |btn| {
+                swap_cb.set_active(btn.is_active());
+                if let Some(ui) = weak.upgrade() {
+                    if !ui.geometry_initializing.get() && ui.active_tool.get() == "crop" {
+                        ui.swap_crop_rect_orientation();
+                    }
+                }
+            });
+        }
+
+        let apply = gtk::Button::with_label("Apply crop");
+        panel.append(&apply);
+        self.geometry_buttons.borrow_mut().push(apply.clone());
+        let weak = Rc::downgrade(self);
+        apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.finish_geometry_numbers("crop")
+                    || !matches!(ui.geometry_changed("crop"), Ok(true))
+                {
+                    return;
+                }
+                let values = [x.value(), y.value(), w.value(), h.value(), ratio.value()];
+                let selected = aspect.selected();
+                let swapped = swap.is_active();
+                ui.geometry_edit("crop", move |s| {
+                    let current = s.snapshot().state.canvas().clone();
+                    let ratio = crop_aspect_ratio(selected, &current, values[4]).map(|r| {
+                        if swapped {
+                            1. / r
                         } else {
-                            if values[5] != 0. {
-                                return Err(CoreError::InvalidParameter(
-                                    "angled crop requires straighten first",
-                                ));
-                            }
-                            let ratio = match selected {
-                                0 => None,
-                                1 => Some(f64::from(current.width) / f64::from(current.height)),
-                                2 => Some(1.),
-                                3 => Some(1.5),
-                                4 => Some(4. / 3.),
-                                5 => Some(16. / 9.),
-                                _ => Some(values[4]),
-                            }
-                            .map(|r| if swapped { 1. / r } else { r });
-                            CanvasEdit::crop_rect(
-                                &current,
-                                [
-                                    values[0],
-                                    values[1],
-                                    values[0] + values[2],
-                                    values[1] + values[3],
-                                ],
-                                ratio,
-                            )?
+                            r
+                        }
+                    });
+                    let geometry = CanvasEdit::crop_rect(
+                        &current,
+                        [
+                            values[0],
+                            values[1],
+                            values[0] + values[2],
+                            values[1] + values[3],
+                        ],
+                        ratio,
+                    )?;
+                    s.apply_canvas(geometry)
+                });
+            }
+        });
+        self.geometry_cancel(panel, "crop");
+    }
+
+    fn rotate_panel(self: &Rc<Self>, panel: &gtk::Box) {
+        // Large, prominent 2x2 Orientation buttons at the VERY TOP with custom
+        // crisp studio vector icons.
+        let orient_title = gtk::Label::new(Some("Orientation"));
+        orient_title.add_css_class("inspector-section-title");
+        orient_title.set_xalign(0.);
+        panel.append(&orient_title);
+
+        let orient_grid = gtk::Grid::new();
+        orient_grid.add_css_class("orientation-action-grid");
+        orient_grid.set_row_spacing(6);
+        orient_grid.set_column_spacing(6);
+        orient_grid.set_column_homogeneous(true);
+        for (idx, (name, label, tooltip, kind)) in [
+            (
+                "rotate-left-90",
+                "Rotate Left",
+                "Rotate 90° counter-clockwise ([)",
+                0u8,
+            ),
+            (
+                "rotate-right-90",
+                "Rotate Right",
+                "Rotate 90° clockwise (])",
+                1u8,
+            ),
+            (
+                "flip-horizontal",
+                "Flip Horizontal",
+                "Mirror left-to-right",
+                2u8,
+            ),
+            (
+                "flip-vertical",
+                "Flip Vertical",
+                "Mirror top-to-bottom",
+                3u8,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = gtk::Button::new();
+            button.set_widget_name(name);
+            button.add_css_class("orientation-button");
+            button.set_tooltip_text(Some(tooltip));
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            content.set_halign(gtk::Align::Center);
+            content.set_valign(gtk::Align::Center);
+            let icon = orientation_icon(kind);
+            let text = gtk::Label::new(Some(label));
+            text.add_css_class("orientation-button-label");
+            content.append(&icon);
+            content.append(&text);
+            button.set_child(Some(&content));
+            orient_grid.attach(&button, (idx % 2) as i32, (idx / 2) as i32, 1, 1);
+            self.geometry_buttons.borrow_mut().push(button.clone());
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.geometry_edit("rotate", move |s| {
+                        s.cancel()?;
+                        let current = s.document.snapshot().state.canvas().clone();
+                        let geometry = match kind {
+                            0 => CanvasEdit::Rotate { quarter_turns: 3 },
+                            1 => CanvasEdit::Rotate { quarter_turns: 1 },
+                            _ => CanvasEdit::flip(&current, kind == 2)?,
                         };
                         s.apply_canvas(geometry)
                     });
                 }
             });
         }
-        self.geometry_cancel(panel, id);
-    }
-    fn geometry_cancel(self: &Rc<Self>, panel: &gtk::Box, id: &'static str) {
-        panel.add_css_class("geometry-card");
-        let apply = panel.last_child().and_downcast::<gtk::Button>().unwrap();
-        apply.add_css_class("suggested-action");
-        panel.remove(&apply);
-        // Share the card's width so each action can wrap its label independently.
-        let footer = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        footer.add_css_class("geometry-footer");
-        if id == "transform" {
-            let reset = gtk::Button::with_label("Reset");
+        panel.append(&orient_grid);
+        panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let str_title = gtk::Label::new(Some("Straighten"));
+        str_title.add_css_class("inspector-section-title");
+        str_title.set_xalign(0.);
+        panel.append(&str_title);
+
+        let horizon_hint =
+            body("Drag directly along a tilted horizon or vertical edge on the photo.");
+        horizon_hint.add_css_class("geometry-hint");
+        panel.append(&horizon_hint);
+
+        let angle = number(panel, "Angle (degrees)", -45., 45., 0., 0.1);
+        let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -45., 45., 0.1);
+        slider.set_widget_name("straighten-slider");
+        slider.set_digits(1);
+        slider.set_round_digits(-1);
+        slider.set_draw_value(false);
+        slider.update_property(&[gtk::accessible::Property::Label("Straighten angle")]);
+        let double_click = gtk::GestureClick::new();
+        double_click.set_button(1);
+        let angle_reset = angle.downgrade();
+        double_click.connect_pressed(move |_, n, _, _| {
+            if n == 2 {
+                if let Some(angle) = angle_reset.upgrade() {
+                    angle.set_value(0.);
+                }
+            }
+        });
+        slider.add_controller(double_click);
+        panel.append(&stepper::wrap_studio_scale(&slider, 0.));
+
+        let angle_weak = angle.downgrade();
+        let weak = Rc::downgrade(self);
+        let slider_handler = slider.connect_value_changed(move |slider| {
+            if let Some(angle) = angle_weak.upgrade() {
+                angle.set_value(slider.value());
+                if let Some(ui) = weak.upgrade().filter(|ui| {
+                    !ui.geometry_initializing.get() && ui.active_tool.get() == "rotate"
+                }) {
+                    ui.stage_geometry();
+                    ui.geometry_field.set(Some(slider.upcast_ref()));
+                    slider.add_css_class("pending-edit");
+                    ui.update_geometry_preview();
+                    ui.update_geometry_actions();
+                    ui.update_local_overlay();
+                }
+            }
+        });
+        let slider_weak = slider.downgrade();
+        angle.connect_value_changed(move |angle| {
+            if let Some(slider) = slider_weak.upgrade() {
+                slider.block_signal(&slider_handler);
+                slider.set_value(angle.value());
+                slider.unblock_signal(&slider_handler);
+            }
+        });
+
+        // Default ON: preserves original width × height with ZERO shrinking and ZERO black corners!
+        let auto_fill = check(panel, "Auto-fill (keep size)", true);
+        auto_fill.set_widget_name("straighten-auto-fill");
+        auto_fill.set_tooltip_text(Some(
+            "Keeps original photo dimensions and removes corner wedges without shrinking the image",
+        ));
+        {
             let weak = Rc::downgrade(self);
-            reset.connect_clicked(move |_| {
+            auto_fill.connect_toggled(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.reset_geometry(id);
+                    if !ui.geometry_initializing.get() && ui.active_tool.get() == "rotate" {
+                        ui.update_geometry_preview();
+                        ui.update_geometry_actions();
+                    }
                 }
             });
-            footer.append(&reset);
         }
+
+        let apply = gtk::Button::with_label("Apply straighten");
+        panel.append(&apply);
+        self.geometry_buttons.borrow_mut().push(apply.clone());
+        let weak = Rc::downgrade(self);
+        apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.finish_geometry_numbers("rotate")
+                    || !matches!(ui.geometry_changed("rotate"), Ok(true))
+                {
+                    return;
+                }
+                let deg = angle.value();
+                let keep_size = auto_fill.is_active();
+                ui.geometry_edit("rotate", move |s| {
+                    let current = s.snapshot().state.canvas().clone();
+                    let geometry = if keep_size {
+                        CanvasEdit::straighten_fill(&current, deg)?
+                    } else {
+                        CanvasEdit::straighten(&current, deg, false)?
+                    };
+                    s.apply_canvas(geometry)
+                });
+            }
+        });
+        self.geometry_cancel(panel, "rotate");
+    }
+
+    fn resize_panel(self: &Rc<Self>, panel: &gtk::Box) {
+        let summary = gtk::Label::new(Some("No changes yet"));
+        summary.set_widget_name("resize-summary");
+        summary.add_css_class("geometry-readout");
+        summary.set_xalign(0.);
+        summary.set_wrap(true);
+        panel.append(&summary);
+
+        let upscale_warn = gtk::Label::new(Some("Upscaling · detail may soften"));
+        upscale_warn.set_widget_name("resize-upscale-warning");
+        upscale_warn.add_css_class("resize-upscale-warning");
+        upscale_warn.set_xalign(0.);
+        upscale_warn.set_visible(false);
+        panel.append(&upscale_warn);
+
+        let presets_title = gtk::Label::new(Some("Quick presets"));
+        presets_title.add_css_class("inspector-section-title");
+        presets_title.set_xalign(0.);
+        panel.append(&presets_title);
+
+        let presets_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        presets_row.set_homogeneous(true);
+        presets_row.add_css_class("aspect-chip-grid");
+        panel.append(&presets_row);
+
+        let wh_pair = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        wh_pair.add_css_class("geometry-pair");
+        wh_pair.set_homogeneous(true);
+        let w = number(&wh_pair, "Width (px)", 1., 131072., 1., 1.);
+        w.set_widget_name("geometry-width");
+        let h = number(&wh_pair, "Height (px)", 1., 131072., 1., 1.);
+        h.set_widget_name("geometry-height");
+        panel.append(&wh_pair);
+
+        let link = check(panel, "Link aspect", true);
+        for (source, target, axis) in [(&w, &h, 0), (&h, &w, 1)] {
+            let target = target.downgrade();
+            let link = link.clone();
+            let weak_ui = Rc::downgrade(self);
+            source.connect_value_changed(move |source| {
+                let Some(ui) = weak_ui
+                    .upgrade()
+                    .filter(|ui| !ui.geometry_initializing.get() && link.is_active())
+                else {
+                    return;
+                };
+                let Some([width, height]) =
+                    ui.tabs.borrow().active().and_then(|tab| tab.dimensions())
+                else {
+                    return;
+                };
+                let dimensions = [f64::from(width), f64::from(height)];
+                if let Some(target) = target.upgrade() {
+                    ui.geometry_initializing.set(true);
+                    target.set_value(
+                        (source.value() * dimensions[1 - axis] / dimensions[axis])
+                            .round()
+                            .max(1.),
+                    );
+                    ui.geometry_initializing.set(false);
+                }
+            });
+        }
+
+        for (label, preset) in [
+            ("50%", ResizePreset::Percent(50)),
+            ("75%", ResizePreset::Percent(75)),
+            ("1080p", ResizePreset::LongEdge(1920)),
+            ("4K", ResizePreset::LongEdge(3840)),
+            ("200%", ResizePreset::Percent(200)),
+        ] {
+            let btn = gtk::Button::with_label(label);
+            btn.add_css_class("aspect-chip");
+            let w_weak = w.downgrade();
+            let h_weak = h.downgrade();
+            let weak_ui = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                let Some(ui) = weak_ui.upgrade() else {
+                    return;
+                };
+                let Some([cw, ch]) = ui.tabs.borrow().active().and_then(|t| t.dimensions()) else {
+                    return;
+                };
+                let (nw, nh) = match preset {
+                    ResizePreset::Percent(pct) => (
+                        ((f64::from(cw) * f64::from(pct) / 100.).round() as u32).max(1),
+                        ((f64::from(ch) * f64::from(pct) / 100.).round() as u32).max(1),
+                    ),
+                    ResizePreset::LongEdge(edge) => {
+                        let scale = f64::from(edge) / f64::from(cw.max(ch).max(1));
+                        (
+                            ((f64::from(cw) * scale).round() as u32).max(1),
+                            ((f64::from(ch) * scale).round() as u32).max(1),
+                        )
+                    }
+                };
+                ui.geometry_initializing.set(true);
+                if let Some(ws) = w_weak.upgrade() {
+                    ws.set_value(f64::from(nw));
+                    ws.sync_text_from_value();
+                }
+                if let Some(hs) = h_weak.upgrade() {
+                    hs.set_value(f64::from(nh));
+                    hs.sync_text_from_value();
+                }
+                ui.geometry_initializing.set(false);
+                ui.stage_geometry();
+                ui.update_geometry_actions();
+            });
+            presets_row.append(&btn);
+        }
+
+        let note = body("Image resampling · Lanczos3");
+        note.add_css_class("geometry-hint");
+        panel.append(&note);
+
+        let apply = gtk::Button::with_label("Apply resize");
+        apply.set_tooltip_text(Some("Apply Lanczos3 canvas resize"));
+        panel.append(&apply);
+        self.geometry_buttons.borrow_mut().push(apply.clone());
+        let weak = Rc::downgrade(self);
+        apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.finish_geometry_numbers("resize")
+                    || !matches!(ui.geometry_changed("resize"), Ok(true))
+                {
+                    return;
+                }
+                let dimensions = [w.value() as u32, h.value() as u32];
+                ui.geometry_edit("resize", move |s| {
+                    let mut canvas = s.document.snapshot().state.canvas().clone();
+                    canvas.width = dimensions[0];
+                    canvas.height = dimensions[1];
+                    canvas.validate()?;
+                    s.apply_canvas(CanvasEdit::Resize { canvas })
+                });
+            }
+        });
+        self.geometry_cancel(panel, "resize");
+    }
+
+    fn transform_panel(self: &Rc<Self>, panel: &gtk::Box) {
+        let mode = choice(panel, "Transform", &["Affine", "Perspective"]);
+        let hint = body(
+            "Drag corner anchors directly on the photo · corners scale, top handle rotates, center moves.",
+        );
+        hint.set_widget_name("transform-hint");
+        hint.add_css_class("geometry-hint");
+        panel.append(&hint);
+
+        // Quick interactive Keystone sliders for Perspective mode
+        let keystone_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        keystone_box.set_visible(false);
+        let kv_slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -100., 100., 0.5);
+        kv_slider.set_widget_name("keystone-vertical");
+        kv_slider.set_draw_value(false);
+        let kh_slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -100., 100., 0.5);
+        kh_slider.set_widget_name("keystone-horizontal");
+        kh_slider.set_draw_value(false);
+        let kr_slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -45., 45., 0.1);
+        kr_slider.set_widget_name("keystone-rotate");
+        kr_slider.set_draw_value(false);
+        let ks_slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 50., 200., 0.5);
+        ks_slider.set_widget_name("keystone-scale");
+        ks_slider.set_value(100.);
+        ks_slider.set_draw_value(false);
+        for (title, slider, neutral, suffix) in [
+            ("Vertical keystone", &kv_slider, 0., ""),
+            ("Horizontal keystone", &kh_slider, 0., ""),
+            ("Rotate", &kr_slider, 0., "°"),
+            ("Scale", &ks_slider, 100., "%"),
+        ] {
+            let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let lbl = gtk::Label::new(Some(title));
+            lbl.set_xalign(0.);
+            lbl.set_hexpand(true);
+            lbl.add_css_class("dim-label");
+            let val_lbl = gtk::Label::new(Some(&format!("{neutral:.0}{suffix}")));
+            val_lbl.set_xalign(1.);
+            val_lbl.add_css_class("numeric");
+            val_lbl.add_css_class("dim-label");
+            hdr.append(&lbl);
+            hdr.append(&val_lbl);
+            keystone_box.append(&hdr);
+            let val_weak = val_lbl.downgrade();
+            let sfx = suffix.to_string();
+            slider.connect_value_changed(move |s| {
+                if let Some(l) = val_weak.upgrade() {
+                    let v = s.value();
+                    if sfx == "°" {
+                        l.set_text(&format!("{v:+.1}°"));
+                    } else if sfx == "%" {
+                        l.set_text(&format!("{v:.0}%"));
+                    } else {
+                        l.set_text(&format!("{v:+.0}"));
+                    }
+                }
+            });
+            let dbl = gtk::GestureClick::new();
+            dbl.set_button(1);
+            let s_weak = slider.downgrade();
+            dbl.connect_pressed(move |_, n, _, _| {
+                if n == 2 {
+                    if let Some(s) = s_weak.upgrade() {
+                        s.set_value(neutral);
+                    }
+                }
+            });
+            slider.add_controller(dbl);
+            keystone_box.append(&stepper::wrap_studio_scale(slider, neutral));
+        }
+        panel.append(&keystone_box);
+
+        // Quick Affine Rotation & Scale sliders (synchronized with anchors + manual fields)
+        let affine_quick = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let af_rot = gtk::Scale::with_range(gtk::Orientation::Horizontal, -180., 180., 0.1);
+        af_rot.set_widget_name("affine-quick-rotation");
+        af_rot.set_draw_value(false);
+        let af_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 10., 300., 0.5);
+        af_scale.set_widget_name("affine-quick-scale");
+        af_scale.set_value(100.);
+        af_scale.set_draw_value(false);
+        for (title, slider, neutral, suffix) in [
+            ("Rotation", &af_rot, 0., "°"),
+            ("Scale", &af_scale, 100., "%"),
+        ] {
+            let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let lbl = gtk::Label::new(Some(title));
+            lbl.set_xalign(0.);
+            lbl.set_hexpand(true);
+            lbl.add_css_class("dim-label");
+            let val_lbl = gtk::Label::new(Some(&if suffix == "°" {
+                "0.0°".to_string()
+            } else {
+                "100%".to_string()
+            }));
+            val_lbl.set_xalign(1.);
+            val_lbl.add_css_class("numeric");
+            val_lbl.add_css_class("dim-label");
+            hdr.append(&lbl);
+            hdr.append(&val_lbl);
+            affine_quick.append(&hdr);
+            let val_weak = val_lbl.downgrade();
+            let sfx = suffix.to_string();
+            slider.connect_value_changed(move |s| {
+                if let Some(l) = val_weak.upgrade() {
+                    let v = s.value();
+                    if sfx == "°" {
+                        l.set_text(&format!("{v:+.1}°"));
+                    } else {
+                        l.set_text(&format!("{v:.0}%"));
+                    }
+                }
+            });
+            let dbl = gtk::GestureClick::new();
+            dbl.set_button(1);
+            let s_weak = slider.downgrade();
+            dbl.connect_pressed(move |_, n, _, _| {
+                if n == 2 {
+                    if let Some(s) = s_weak.upgrade() {
+                        s.set_value(neutral);
+                    }
+                }
+            });
+            slider.add_controller(dbl);
+            affine_quick.append(&stepper::wrap_studio_scale(slider, neutral));
+        }
+        panel.append(&affine_quick);
+
+        // Collapsed Manual Coordinates disclosure using a flat toggle + direct box child
+        // so steppers remain attached and synced in the GTK widget tree even when collapsed.
+        let manual_toggle = gtk::ToggleButton::with_label("▸ Manual coordinates");
+        manual_toggle.set_widget_name("transform-manual-toggle");
+        manual_toggle.add_css_class("flat");
+        manual_toggle.add_css_class("compact-action");
+        manual_toggle.set_halign(gtk::Align::Start);
+        panel.append(&manual_toggle);
+
+        let manual_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        manual_body.set_visible(false);
+        let affine = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let perspective = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        manual_body.append(&affine);
+        manual_body.append(&perspective);
+        for label in &AFFINE_FIELDS[..5] {
+            number(&affine, label, -131072., 131072., 0., 0.1);
+        }
+        number(&affine, "Scale x (%)", -10000., 10000., 100., 0.1);
+        number(&affine, "Scale y (%)", -10000., 10000., 100., 0.1);
+        for label in CORNER_FIELDS
+            .into_iter()
+            .flatten()
+            .chain(["Center x", "Center y"])
+        {
+            number(&perspective, label, -131072., 131072., 0., 0.1);
+        }
+        perspective.set_visible(false);
+        panel.append(&manual_body);
+        {
+            let body_box = manual_body.clone();
+            manual_toggle.connect_toggled(move |btn| {
+                let open = btn.is_active();
+                body_box.set_visible(open);
+                btn.set_label(if open {
+                    "▾ Manual coordinates"
+                } else {
+                    "▸ Manual coordinates"
+                });
+            });
+        }
+
+        // Wire Keystone sliders -> 4 perspective corners + live preview
+        for slider in [&kv_slider, &kh_slider, &kr_slider, &ks_slider] {
+            let kv = kv_slider.downgrade();
+            let kh = kh_slider.downgrade();
+            let kr = kr_slider.downgrade();
+            let ks = ks_slider.downgrade();
+            let weak = Rc::downgrade(self);
+            slider.connect_value_changed(move |_| {
+                let Some(ui) = weak.upgrade().filter(|ui| {
+                    !ui.geometry_initializing.get() && ui.active_tool.get() == "transform"
+                }) else {
+                    return;
+                };
+                if ui.tool_choice_index("transform", "Transform") != 1 {
+                    return;
+                }
+                let (Some(kv), Some(kh), Some(kr), Some(ks)) =
+                    (kv.upgrade(), kh.upgrade(), kr.upgrade(), ks.upgrade())
+                else {
+                    return;
+                };
+                ui.apply_keystone_sliders(kv.value(), kh.value(), kr.value(), ks.value());
+            });
+        }
+        // Wire Affine quick sliders -> Affine fields + on-canvas anchors + live preview
+        {
+            let weak = Rc::downgrade(self);
+            af_rot.connect_value_changed(move |s| {
+                let Some(ui) = weak.upgrade().filter(|ui| {
+                    !ui.geometry_initializing.get() && ui.active_tool.get() == "transform"
+                }) else {
+                    return;
+                };
+                if let Some(spin) = ui.tool_spin("transform", "Rotation (degrees)") {
+                    spin.set_value(s.value());
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            af_scale.connect_value_changed(move |s| {
+                let Some(ui) = weak.upgrade().filter(|ui| {
+                    !ui.geometry_initializing.get() && ui.active_tool.get() == "transform"
+                }) else {
+                    return;
+                };
+                ui.geometry_initializing.set(true);
+                if let Some(sx) = ui.tool_spin("transform", "Scale x (%)") {
+                    sx.set_value(s.value());
+                }
+                if let Some(sy) = ui.tool_spin("transform", "Scale y (%)") {
+                    sy.set_value(s.value());
+                }
+                ui.geometry_initializing.set(false);
+                ui.stage_geometry();
+                ui.read_local_numbers("transform");
+                ui.update_geometry_preview();
+                ui.update_geometry_actions();
+            });
+        }
+
+        let weak = Rc::downgrade(self);
+        let hint_lbl = hint.clone();
+        mode.connect_selected_notify(move |mode| {
+            let is_affine = mode.selected() == 0;
+            affine.set_visible(is_affine);
+            affine_quick.set_visible(is_affine);
+            perspective.set_visible(!is_affine);
+            keystone_box.set_visible(!is_affine);
+            hint_lbl.set_text(if is_affine {
+                "Drag corner anchors directly on the photo · corners scale, top handle rotates, center moves."
+            } else {
+                "Drag the 4 corner anchors or center handle directly on the photo, or adjust Keystone sliders."
+            });
+            if let Some(ui) = weak.upgrade() {
+                if ui.active_tool.get() == "transform" && !ui.geometry_initializing.get() {
+                    ui.read_local_numbers("transform");
+                    ui.update_geometry_preview();
+                    ui.update_geometry_actions();
+                }
+            }
+        });
+
+        let apply = gtk::Button::with_label("Apply transform");
+        panel.append(&apply);
+        self.geometry_buttons.borrow_mut().push(apply.clone());
+        let weak = Rc::downgrade(self);
+        apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.finish_geometry_numbers("transform")
+                    || !matches!(ui.geometry_changed("transform"), Ok(true))
+                {
+                    return;
+                }
+                let Some(delta) = ui
+                    .tabs
+                    .borrow()
+                    .active()
+                    .and_then(|t| t.dimensions())
+                    .and_then(|size| ui.transform_delta(size).ok())
+                    .filter(|&delta| transform_changed(delta))
+                else {
+                    return;
+                };
+                ui.geometry_edit("transform", move |s| {
+                    let target = s
+                        .selected
+                        .ok_or(CoreError::InvalidParameter("transform target"))?;
+                    s.apply_transform(transformed_layer(&s.snapshot().state, target, delta)?)
+                });
+            }
+        });
+        self.geometry_cancel(panel, "transform");
+    }
+
+    fn geometry_cancel(self: &Rc<Self>, panel: &gtk::Box, id: &'static str) {
+        panel.add_css_class("geometry-card");
+        // Insert a clean Pending status pill right under the panel heading
+        let pending = gtk::Label::new(Some("● Pending · Enter to apply · Esc to cancel"));
+        pending.set_widget_name("geometry-pending-badge");
+        pending.add_css_class("geometry-pending-badge");
+        pending.set_xalign(0.);
+        pending.set_visible(false);
+        if let Some(first) = panel.first_child() {
+            panel.insert_child_after(&pending, Some(&first));
+        }
+        let apply = panel.last_child().and_downcast::<gtk::Button>().unwrap();
+        apply.add_css_class("suggested-action");
+        apply.set_hexpand(true);
+        panel.remove(&apply);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        footer.add_css_class("geometry-footer");
+        let reset = gtk::Button::with_label("Reset");
+        reset.set_tooltip_text(Some("Reset staged adjustments"));
+        let weak = Rc::downgrade(self);
+        reset.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.reset_geometry(id);
+            }
+        });
+        footer.append(&reset);
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.set_tooltip_text(Some("Discard staged changes (Esc)"));
         footer.append(&cancel);
         footer.append(&apply);
         panel.append(&footer);
@@ -1286,7 +1835,11 @@ impl Workspace {
             }
         });
     }
-    pub(super) fn geometry_fields(&self, id: &str, panel: &gtk::Widget) -> Vec<gtk::SpinButton> {
+    pub(super) fn geometry_fields(
+        &self,
+        id: &str,
+        panel: &gtk::Widget,
+    ) -> Vec<stepper::CenteredStepper> {
         let mut fields = spins(panel);
         if id == "transform" {
             let affine = self.tool_choice_index(id, "Transform") == 0;
@@ -1315,38 +1868,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn finish_geometry_gesture(self: &Rc<Self>, id: &'static str, commit: bool) {
-        if self.active_tool.get() != id
-            || self.geometry_initializing.get()
-            || self
-                .geometry_rebase_pending
-                .get()
-                .is_some_and(|(tool, _, _)| tool == id)
-        {
-            return;
-        }
-        if !commit {
-            self.cancel_geometry_values(id);
-            return;
-        }
-        if !self.finish_geometry_numbers(id) {
-            return;
-        }
-        self.update_geometry_actions();
-        match self.geometry_changed(id) {
-            Ok(true) => {
-                self.apply_geometry_for_replacement();
-            }
-            Ok(false) => {
-                self.cancel_geometry_values(id);
-            }
-            Err(error) if self.geometry_gesture.get().is_some() => {
-                self.message(&format!("Geometry was not applied. {error}"));
-            }
-            Err(_) => {}
-        }
-    }
-
     pub(super) fn cancel_geometry_values(&self, id: &'static str) -> bool {
         let cancelled = self.cancel_local();
         let numbers = self.local.borrow().numbers.clone();
@@ -1367,20 +1888,324 @@ impl Workspace {
         }
         self.geometry_initializing.set(true);
         for (spin, value) in fields {
-            super::inspector::cancel_native_edit(&spin);
+            spin.cancel_step();
+            super::inspector::cancel_native_edit(spin.root());
             spin.remove_css_class("error");
             spin.remove_css_class("pending-edit");
             spin.set_value(value);
-            spin.emit_by_name::<bool>("output", &[]);
+            spin.sync_text_from_value();
         }
         if let Some(slider) = self.straighten_slider() {
             super::inspector::cancel_native_edit(&slider);
             slider.remove_css_class("pending-edit");
+            slider.set_value(0.);
         }
+        self.reset_transform_quick_sliders();
         self.geometry_initializing.set(false);
-        self.clear_geometry_overlay();
+        self.canvas.set_preview_transform(None);
+        if id == "crop" || id == "transform" {
+            self.start_local_tool(id);
+        } else {
+            self.clear_geometry_overlay();
+        }
         self.update_geometry_actions();
         true
+    }
+
+    fn reset_transform_quick_sliders(&self) {
+        let Some(panel) = self.tool_pages.child_by_name("transform") else {
+            return;
+        };
+        for widget in text_widgets(&panel) {
+            if let Some(scale) = widget.downcast_ref::<gtk::Scale>() {
+                match scale.widget_name().as_str() {
+                    "keystone-vertical"
+                    | "keystone-horizontal"
+                    | "keystone-rotate"
+                    | "affine-quick-rotation" => scale.set_value(0.),
+                    "keystone-scale" | "affine-quick-scale" => scale.set_value(100.),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn update_geometry_preview(&self) {
+        let tool = self.active_tool.get();
+        let Some([cw, ch]) = self.tabs.borrow().active().and_then(|t| t.dimensions()) else {
+            self.canvas.set_preview_transform(None);
+            return;
+        };
+        if tool == "rotate" {
+            let deg = self.tool_value("rotate", "Angle (degrees)");
+            if !deg.is_finite() || deg.abs() < 1e-4 {
+                self.canvas.set_preview_transform(None);
+                return;
+            }
+            let keep_size = self
+                .tool_pages
+                .child_by_name("rotate")
+                .map(|p| {
+                    text_widgets(&p)
+                        .into_iter()
+                        .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+                        .any(|c| {
+                            c.label().as_deref() == Some("Auto-fill (keep size)") && c.is_active()
+                        })
+                })
+                .unwrap_or(true);
+            let scale = if keep_size {
+                CanvasEdit::straighten_fill_scale(cw, ch, deg)
+            } else {
+                1.0
+            };
+            let rad = deg.to_radians();
+            let (sin, cos) = rad.sin_cos();
+            let cx = f64::from(cw) * 0.5;
+            let cy = f64::from(ch) * 0.5;
+            let a = scale * cos;
+            let b = -scale * sin;
+            let c = cx - a * cx - b * cy;
+            let d = scale * sin;
+            let e = scale * cos;
+            let f = cy - d * cx - e * cy;
+            self.canvas
+                .set_preview_transform(Some(([a, b, c, d, e, f, 0., 0., 1.], keep_size)));
+            return;
+        }
+        if tool == "transform" {
+            match self.transform_delta([cw, ch]) {
+                Ok(delta) if transform_changed(delta) => {
+                    self.canvas
+                        .set_preview_transform(Some((*delta.matrix(), false)));
+                }
+                _ => self.canvas.set_preview_transform(None),
+            }
+            return;
+        }
+        self.canvas.set_preview_transform(None);
+    }
+
+    pub(super) fn apply_crop_aspect_to_rect(&self) {
+        if self.geometry_initializing.get() || self.active_tool.get() != "crop" {
+            return;
+        }
+        let Some([cw, ch]) = self.tabs.borrow().active().and_then(|t| t.dimensions()) else {
+            return;
+        };
+        let fw = f64::from(cw);
+        let fh = f64::from(ch);
+        let idx = self.tool_choice_index("crop", "Aspect");
+        let custom = self.tool_value("crop", "Custom aspect");
+        let swapped = self
+            .tool_pages
+            .child_by_name("crop")
+            .map(|p| {
+                text_widgets(&p)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+                    .any(|c| c.label().as_deref() == Some("Swap orientation") && c.is_active())
+            })
+            .unwrap_or(false);
+        let mut target_ratio = match idx {
+            0 => None,
+            1 => Some(fw / fh),
+            2 => Some(1.0),
+            3 => Some(4.0 / 3.0),
+            4 => Some(3.0 / 2.0),
+            5 => Some(16.0 / 9.0),
+            6 => Some(5.0 / 4.0),
+            _ => Some(custom.max(0.01)),
+        };
+        if let Some(r) = target_ratio.as_mut() {
+            if swapped && *r > 0. {
+                *r = 1. / *r;
+            }
+        }
+        let Some(ratio) = target_ratio else {
+            self.update_geometry_actions();
+            self.update_local_overlay();
+            return;
+        };
+        let x0 = self.tool_value("crop", "X (px)");
+        let y0 = self.tool_value("crop", "Y (px)");
+        let w0 = self.tool_value("crop", "geometry-width").max(1.);
+        let h0 = self.tool_value("crop", "geometry-height").max(1.);
+        let cx = x0 + w0 * 0.5;
+        let cy = y0 + h0 * 0.5;
+        // Fit the largest rectangle matching `ratio` within the current crop rect (or canvas)
+        let (mut nw, mut nh) = if w0 / h0 > ratio {
+            (h0 * ratio, h0)
+        } else {
+            (w0, w0 / ratio)
+        };
+        if nw > fw {
+            nw = fw;
+            nh = nw / ratio;
+        }
+        if nh > fh {
+            nh = fh;
+            nw = nh * ratio;
+        }
+        nw = nw.round().clamp(1., fw);
+        nh = nh.round().clamp(1., fh);
+        let nx = (cx - nw * 0.5).round().clamp(0., (fw - nw).max(0.));
+        let ny = (cy - nh * 0.5).round().clamp(0., (fh - nh).max(0.));
+        self.geometry_initializing.set(true);
+        for (name, val) in [
+            ("X (px)", nx),
+            ("Y (px)", ny),
+            ("geometry-width", nw),
+            ("geometry-height", nh),
+        ] {
+            if let Some(spin) = self.tool_spin("crop", name) {
+                spin.set_value(val);
+                spin.sync_text_from_value();
+            }
+        }
+        self.geometry_initializing.set(false);
+        self.stage_geometry();
+        self.read_local_numbers("crop");
+        self.update_geometry_actions();
+    }
+
+    pub(super) fn swap_crop_rect_orientation(&self) {
+        let Some([cw, ch]) = self.tabs.borrow().active().and_then(|t| t.dimensions()) else {
+            return;
+        };
+        let fw = f64::from(cw);
+        let fh = f64::from(ch);
+        let x0 = self.tool_value("crop", "X (px)");
+        let y0 = self.tool_value("crop", "Y (px)");
+        let w0 = self.tool_value("crop", "geometry-width").max(1.);
+        let h0 = self.tool_value("crop", "geometry-height").max(1.);
+        let cx = x0 + w0 * 0.5;
+        let cy = y0 + h0 * 0.5;
+        let mut nw = h0;
+        let mut nh = w0;
+        if nw > fw {
+            let s = fw / nw;
+            nw *= s;
+            nh *= s;
+        }
+        if nh > fh {
+            let s = fh / nh;
+            nw *= s;
+            nh *= s;
+        }
+        nw = nw.round().clamp(1., fw);
+        nh = nh.round().clamp(1., fh);
+        let nx = (cx - nw * 0.5).round().clamp(0., (fw - nw).max(0.));
+        let ny = (cy - nh * 0.5).round().clamp(0., (fh - nh).max(0.));
+        self.geometry_initializing.set(true);
+        for (name, val) in [
+            ("X (px)", nx),
+            ("Y (px)", ny),
+            ("geometry-width", nw),
+            ("geometry-height", nh),
+        ] {
+            if let Some(spin) = self.tool_spin("crop", name) {
+                spin.set_value(val);
+                spin.sync_text_from_value();
+            }
+        }
+        self.geometry_initializing.set(false);
+        self.stage_geometry();
+        self.read_local_numbers("crop");
+        self.update_geometry_actions();
+    }
+
+    fn apply_keystone_sliders(&self, kv: f64, kh: f64, rot_deg: f64, scale_pct: f64) {
+        let Some([cw, ch]) = self.tabs.borrow().active().and_then(|t| t.dimensions()) else {
+            return;
+        };
+        let fw = f64::from(cw);
+        let fh = f64::from(ch);
+        let cx = fw * 0.5;
+        let cy = fh * 0.5;
+        let s = (scale_pct / 100.).clamp(0.1, 4.0);
+        let rad = rot_deg.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        // Normalized keystone offsets in [-0.38, +0.38] so quad always remains convex
+        let v = (kv / 100.) * 0.35;
+        let h = (kh / 100.) * 0.35;
+        let top_dx = fw * v;
+        let bot_dx = -fw * v;
+        let left_dy = fh * h;
+        let right_dy = -fh * h;
+        let base = [
+            [0. + top_dx.max(0.), 0. + left_dy.max(0.)],
+            [fw - top_dx.max(0.), 0. + right_dy.max(0.)],
+            [fw - bot_dx.max(0.), fh - right_dy.max(0.)],
+            [0. + bot_dx.max(0.), fh - left_dy.max(0.)],
+        ];
+        // Apply negative-side pinch symmetrically
+        let mut pts = base;
+        if top_dx < 0. {
+            pts[0][0] = 0. + top_dx;
+            pts[1][0] = fw - top_dx;
+        }
+        if bot_dx < 0. {
+            pts[3][0] = 0. + bot_dx;
+            pts[2][0] = fw - bot_dx;
+        }
+        if left_dy < 0. {
+            pts[0][1] = 0. + left_dy;
+            pts[3][1] = fh - left_dy;
+        }
+        if right_dy < 0. {
+            pts[1][1] = 0. + right_dy;
+            pts[2][1] = fh - right_dy;
+        }
+        let corners = pts.map(|[px, py]| {
+            let rx = (px - cx) * s;
+            let ry = (py - cy) * s;
+            [
+                (cx + rx * cos - ry * sin).round(),
+                (cy + rx * sin + ry * cos).round(),
+            ]
+        });
+        self.geometry_initializing.set(true);
+        for (names, pt) in CORNER_FIELDS.iter().zip(corners.iter()) {
+            if let Some(sx) = self.tool_spin("transform", names[0]) {
+                sx.set_value(pt[0]);
+                sx.sync_text_from_value();
+            }
+            if let Some(sy) = self.tool_spin("transform", names[1]) {
+                sy.set_value(pt[1]);
+                sy.sync_text_from_value();
+            }
+        }
+        if let Some(cx_s) = self.tool_spin("transform", "Center x") {
+            cx_s.set_value(cx);
+            cx_s.sync_text_from_value();
+        }
+        if let Some(cy_s) = self.tool_spin("transform", "Center y") {
+            cy_s.set_value(cy);
+            cy_s.sync_text_from_value();
+        }
+        self.geometry_initializing.set(false);
+        self.stage_geometry();
+        self.read_local_numbers("transform");
+        self.update_geometry_preview();
+        self.update_geometry_actions();
+    }
+
+    pub(super) fn sync_affine_quick_sliders(&self) {
+        let Some(panel) = self.tool_pages.child_by_name("transform") else {
+            return;
+        };
+        let rot_v = self.tool_value("transform", "Rotation (degrees)");
+        let sx_v = self.tool_value("transform", "Scale x (%)");
+        for widget in text_widgets(&panel) {
+            if let Ok(scale) = widget.downcast::<gtk::Scale>() {
+                match scale.widget_name().as_str() {
+                    "affine-quick-rotation" => scale.set_value(rot_v),
+                    "affine-quick-scale" => scale.set_value(sx_v.clamp(10., 300.)),
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn straighten_slider(&self) -> Option<gtk::Scale> {
@@ -1506,23 +2331,29 @@ impl Workspace {
                 spin.remove_css_class("error");
                 spin.remove_css_class("pending-edit");
                 spin.set_value(value);
-                spin.emit_by_name::<bool>("output", &[]);
+                spin.sync_text_from_value();
             }
         }
         if id == "rotate" {
             if let Some(slider) = self.straighten_slider() {
                 slider.remove_css_class("pending-edit");
+                slider.set_value(0.);
             }
         }
+        if id == "transform" {
+            self.reset_transform_quick_sliders();
+        }
         self.geometry_initializing.set(false);
+        self.canvas.set_preview_transform(None);
         self.start_local_tool(id);
-        if id != "transform" {
+        if id != "transform" && id != "crop" {
             self.clear_geometry_overlay();
         }
 
         self.update_geometry_actions();
     }
     pub(super) fn update_geometry_actions(&self) {
+        let dims = self.tabs.borrow().active().and_then(|t| t.dimensions());
         for (id, label) in [
             ("crop", "Apply crop"),
             ("rotate", "Apply straighten"),
@@ -1533,8 +2364,45 @@ impl Workspace {
                 continue;
             };
             let result = self.geometry_changed(id);
+            let is_pending = self.active_tool.get() == id
+                && self.geometry_gesture.get().is_some()
+                && matches!(result, Ok(true));
             for widget in text_widgets(&panel) {
-                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                if widget.widget_name() == "geometry-pending-badge" {
+                    widget.set_visible(is_pending);
+                } else if id == "crop" && widget.widget_name() == "crop-readout" {
+                    if let Some(lbl) = widget.downcast_ref::<gtk::Label>() {
+                        let cw = self.tool_value("crop", "geometry-width").round() as u32;
+                        let ch = self.tool_value("crop", "geometry-height").round() as u32;
+                        let aspect_name = [
+                            "Free", "Original", "1:1", "4:3", "3:2", "16:9", "5:4", "Custom",
+                        ]
+                        .get(self.tool_choice_index("crop", "Aspect") as usize)
+                        .copied()
+                        .unwrap_or("Free");
+                        let mp = (f64::from(cw) * f64::from(ch)) / 1_000_000.;
+                        lbl.set_text(&format!("{cw} × {ch} px · {mp:.2} MP · {aspect_name}"));
+                    }
+                } else if id == "resize" && widget.widget_name() == "resize-summary" {
+                    if let (Some(lbl), Some([ow, oh])) = (widget.downcast_ref::<gtk::Label>(), dims)
+                    {
+                        let nw = self.tool_value("resize", "geometry-width").round().max(1.) as u32;
+                        let nh =
+                            self.tool_value("resize", "geometry-height").round().max(1.) as u32;
+                        let omp = (f64::from(ow) * f64::from(oh)) / 1_000_000.;
+                        let nmp = (f64::from(nw) * f64::from(nh)) / 1_000_000.;
+                        let pct = ((f64::from(nw) / f64::from(ow.max(1))) * 100.).round();
+                        lbl.set_text(&format!(
+                            "{ow} × {oh} ({omp:.2} MP) → {nw} × {nh} ({nmp:.2} MP · {pct:.0}%)"
+                        ));
+                    }
+                } else if id == "resize" && widget.widget_name() == "resize-upscale-warning" {
+                    if let Some([ow, oh]) = dims {
+                        let nw = self.tool_value("resize", "geometry-width").round() as u32;
+                        let nh = self.tool_value("resize", "geometry-height").round() as u32;
+                        widget.set_visible(nw > ow || nh > oh);
+                    }
+                } else if let Some(button) = widget.downcast_ref::<gtk::Button>() {
                     if button.label().as_deref() == Some(label) {
                         button.set_sensitive(
                             self.active_tool.get() == id
@@ -1547,7 +2415,7 @@ impl Workspace {
                                 && matches!(result, Ok(true)),
                         );
                         button.set_tooltip_text(Some(match &result {
-                            Ok(true) => "Apply validated geometry",
+                            Ok(true) => "Apply validated geometry (Enter)",
                             Ok(false) => "No geometry changes",
                             Err(_) => "Invalid geometry or locked target; correct the draft",
                         }));
@@ -1665,21 +2533,19 @@ impl Workspace {
             return Ok(canvas.width != current.width || canvas.height != current.height);
         }
         if id == "rotate" {
-            CanvasEdit::straighten(current, v("Angle (degrees)"), flag("Inscribed crop"))?;
-            return Ok(v("Angle (degrees)") != 0.);
+            let deg = v("Angle (degrees)");
+            if flag("Auto-fill (keep size)") {
+                CanvasEdit::straighten_fill(current, deg)?;
+            } else {
+                CanvasEdit::straighten(current, deg, false)?;
+            }
+            return Ok(deg != 0.);
         }
-        if v("Angle (degrees)") != 0. {
-            return Err(CoreError::InvalidParameter("angled crop"));
-        }
-        let aspect = match self.tool_choice_index(id, "Aspect") {
-            0 => None,
-            1 => Some(f64::from(current.width) / f64::from(current.height)),
-            2 => Some(1.),
-            3 => Some(1.5),
-            4 => Some(4. / 3.),
-            5 => Some(16. / 9.),
-            _ => Some(v("Custom aspect")),
-        }
+        let aspect = crop_aspect_ratio(
+            self.tool_choice_index(id, "Aspect"),
+            current,
+            v("Custom aspect"),
+        )
         .map(|ratio| {
             if flag("Swap orientation") {
                 1. / ratio
@@ -1864,6 +2730,7 @@ impl Workspace {
             return;
         };
         let widgets = text_widgets(&panel);
+        let panel_spins = spins(&panel);
         let buffer = text.buffer();
         self.text_drafts.borrow_mut().insert(
             target,
@@ -1871,10 +2738,7 @@ impl Workspace {
                 text: buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), true)
                     .to_string(),
-                numbers: widgets
-                    .iter()
-                    .filter_map(|w| w.downcast_ref::<gtk::SpinButton>().map(|s| s.value()))
-                    .collect(),
+                numbers: panel_spins.iter().map(|s| s.value()).collect(),
                 choices: widgets
                     .iter()
                     .filter_map(|w| {
@@ -1897,7 +2761,11 @@ impl Workspace {
                     .collect(),
                 entries: widgets
                     .iter()
-                    .filter_map(|w| w.downcast_ref::<gtk::Entry>().map(|s| s.text().to_string()))
+                    .filter_map(|w| {
+                        w.downcast_ref::<gtk::Entry>()
+                            .filter(|e| !e.has_css_class("stepper-entry"))
+                            .map(|s| s.text().to_string())
+                    })
                     .collect(),
                 fonts: widgets
                     .iter()
@@ -1973,11 +2841,7 @@ impl Workspace {
         }
         if let Some(draft) = self.text_drafts.borrow().get(&target) {
             text.buffer().set_text(&draft.text);
-            for (spin, value) in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::SpinButton>())
-                .zip(&draft.numbers)
-            {
+            for (spin, value) in spins(&panel).iter().zip(&draft.numbers) {
                 spin.set_value(*value);
             }
             for (choice, (labels, value)) in widgets
@@ -1992,7 +2856,10 @@ impl Workspace {
             }
             for (entry, value) in widgets
                 .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .filter_map(|w| {
+                    w.downcast_ref::<gtk::Entry>()
+                        .filter(|e| !e.has_css_class("stepper-entry"))
+                })
                 .zip(&draft.entries)
             {
                 entry.set_text(value);
@@ -2017,10 +2884,7 @@ impl Workspace {
         } else {
             text.buffer()
                 .set_text(saved.as_ref().map_or("", |s| s.text.as_str()));
-            let spins = widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::SpinButton>())
-                .collect::<Vec<_>>();
+            let spins = spins(&panel);
             let choices = widgets
                 .iter()
                 .filter_map(|w| w.downcast_ref::<gtk::DropDown>())
@@ -2049,10 +2913,10 @@ impl Workspace {
             if let Some(spacing) = spins.get(1) {
                 spacing.set_value(1.);
             }
-            for e in widgets
-                .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
-            {
+            for e in widgets.iter().filter_map(|w| {
+                w.downcast_ref::<gtk::Entry>()
+                    .filter(|e| !e.has_css_class("stepper-entry"))
+            }) {
                 e.set_text("");
             }
             for f in widgets
@@ -2092,10 +2956,10 @@ impl Workspace {
                             run.colour[3],
                         ));
                     }
-                    for e in widgets
-                        .iter()
-                        .filter_map(|w| w.downcast_ref::<gtk::Entry>())
-                    {
+                    for e in widgets.iter().filter_map(|w| {
+                        w.downcast_ref::<gtk::Entry>()
+                            .filter(|e| !e.has_css_class("stepper-entry"))
+                    }) {
                         e.set_text(&run.language);
                     }
                     if let Some(c) = choices.first() {
@@ -2246,17 +3110,8 @@ fn gradient_stop(stops: &gtk::Box, position: f64) {
     });
     stops.append(&row);
 }
-pub(super) fn spins(widget: &gtk::Widget) -> Vec<gtk::SpinButton> {
-    let mut result = vec![];
-    if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
-        result.push(spin.clone());
-    }
-    let mut child = widget.first_child();
-    while let Some(w) = child {
-        result.extend(spins(&w));
-        child = w.next_sibling();
-    }
-    result
+pub(super) fn spins(widget: &gtk::Widget) -> Vec<stepper::CenteredStepper> {
+    stepper::steppers_in(widget)
 }
 fn clear_text(widget: &gtk::Widget) {
     if let Some(text) = widget.downcast_ref::<gtk::TextView>() {
@@ -2267,4 +3122,132 @@ fn clear_text(widget: &gtk::Widget) {
         clear_text(&w);
         child = w.next_sibling();
     }
+}
+
+#[derive(Clone, Copy)]
+enum ResizePreset {
+    Percent(u32),
+    LongEdge(u32),
+}
+
+fn crop_aspect_ratio(
+    selected: u32,
+    current: &visualysium_core::CanvasSpec,
+    custom: f64,
+) -> Option<f64> {
+    match selected {
+        0 => None,
+        1 => Some(f64::from(current.width) / f64::from(current.height)),
+        2 => Some(1.0),
+        3 => Some(4.0 / 3.0),
+        4 => Some(3.0 / 2.0),
+        5 => Some(16.0 / 9.0),
+        6 => Some(5.0 / 4.0),
+        _ => Some(custom),
+    }
+}
+
+/// Crisp custom 22x22 studio vector icon for Rotate Left 90°, Rotate Right 90°,
+/// Flip Horizontal, and Flip Vertical.
+fn orientation_icon(kind: u8) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(22);
+    area.set_content_height(22);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.set_draw_func(move |w, cr, width, height| {
+        let fg = w.color();
+        cr.set_source_rgba(
+            f64::from(fg.red()),
+            f64::from(fg.green()),
+            f64::from(fg.blue()),
+            f64::from(fg.alpha()),
+        );
+        let cx = f64::from(width) * 0.5;
+        let cy = f64::from(height) * 0.5;
+        cr.set_line_width(1.7);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        match kind {
+            0 => {
+                // Rotate Left 90°: bold, unmistakable 270° counter-clockwise studio arc + chevron
+                let r = 6.8;
+                cr.set_line_width(1.9);
+                cr.arc(
+                    cx,
+                    cy + 0.5,
+                    r,
+                    -std::f64::consts::FRAC_PI_2 - 0.15,
+                    std::f64::consts::PI,
+                );
+                let _ = cr.stroke();
+                // Crisp CCW arrowhead at the top-left end of the arc
+                let tip_x = cx - 2.2;
+                let tip_y = cy + 0.5 - r;
+                cr.move_to(tip_x + 3.8, tip_y - 2.8);
+                cr.line_to(tip_x - 0.6, tip_y + 0.2);
+                cr.line_to(tip_x + 3.4, tip_y + 3.4);
+                let _ = cr.stroke();
+            }
+            1 => {
+                // Rotate Right 90°: bold, unmistakable 270° clockwise studio arc + chevron
+                let r = 6.8;
+                cr.set_line_width(1.9);
+                cr.arc_negative(cx, cy + 0.5, r, -std::f64::consts::FRAC_PI_2 + 0.15, 0.0);
+                let _ = cr.stroke();
+                // Crisp CW arrowhead at the top-right end of the arc
+                let tip_x = cx + 2.2;
+                let tip_y = cy + 0.5 - r;
+                cr.move_to(tip_x - 3.8, tip_y - 2.8);
+                cr.line_to(tip_x + 0.6, tip_y + 0.2);
+                cr.line_to(tip_x - 3.4, tip_y + 3.4);
+                let _ = cr.stroke();
+            }
+            2 => {
+                // Flip Horizontal: dashed vertical axis + filled left triangle + outlined right triangle
+                let _ = cr.save();
+                cr.set_dash(&[2.2, 2.2], 0.0);
+                cr.set_line_width(1.3);
+                cr.move_to(cx, 2.5);
+                cr.line_to(cx, f64::from(height) - 2.5);
+                let _ = cr.stroke();
+                let _ = cr.restore();
+                // Left solid triangle
+                cr.move_to(cx - 2.5, cy - 6.5);
+                cr.line_to(cx - 9.0, cy + 5.5);
+                cr.line_to(cx - 2.5, cy + 5.5);
+                cr.close_path();
+                let _ = cr.fill();
+                // Right outlined triangle
+                cr.move_to(cx + 2.5, cy - 6.5);
+                cr.line_to(cx + 9.0, cy + 5.5);
+                cr.line_to(cx + 2.5, cy + 5.5);
+                cr.close_path();
+                let _ = cr.stroke();
+            }
+            _ => {
+                // Flip Vertical: dashed horizontal axis + filled top triangle + outlined bottom triangle
+                let _ = cr.save();
+                cr.set_dash(&[2.2, 2.2], 0.0);
+                cr.set_line_width(1.3);
+                cr.move_to(2.5, cy);
+                cr.line_to(f64::from(width) - 2.5, cy);
+                let _ = cr.stroke();
+                let _ = cr.restore();
+                // Top solid triangle
+                cr.move_to(cx - 6.5, cy - 2.5);
+                cr.line_to(cx + 5.5, cy - 9.0);
+                cr.line_to(cx + 5.5, cy - 2.5);
+                cr.close_path();
+                let _ = cr.fill();
+                // Bottom outlined triangle
+                cr.move_to(cx - 6.5, cy + 2.5);
+                cr.line_to(cx + 5.5, cy + 9.0);
+                cr.line_to(cx + 5.5, cy + 2.5);
+                cr.close_path();
+                let _ = cr.stroke();
+            }
+        }
+    });
+    area
 }

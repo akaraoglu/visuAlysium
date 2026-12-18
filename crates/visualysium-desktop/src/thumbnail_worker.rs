@@ -36,6 +36,7 @@ pub(crate) struct Request {
 pub(crate) struct Finished {
     pub request: Request,
     pub result: Result<(DisplayFrame, [u32; 2], String), String>,
+    pub observed: Option<(u64, Option<std::time::SystemTime>)>,
 }
 pub(crate) struct ThumbnailWorker {
     wake: super::CompletionWake,
@@ -64,7 +65,10 @@ enum Tier {
 
 impl Tier {
     fn initial(request: &Request) -> Self {
-        if !is_native(request) && request.entry.modified.is_some() {
+        if !is_native(request)
+            && (request.entry.modified.is_some()
+                || request.entry.size == crate::browser::UNKNOWN_SIZE)
+        {
             Self::CacheOnly
         } else {
             Self::decode_start(request)
@@ -77,8 +81,10 @@ impl Tier {
                 .iter()
                 .any(|suffix| extension.eq_ignore_ascii_case(suffix))
         });
+        let known_large =
+            request.entry.size != crate::browser::UNKNOWN_SIZE && request.entry.size > 4 << 20;
         // Compressed PNG and TIFF sizes do not bound their decoded raster.
-        if request.entry.size > 4 << 20 || raster || is_native(request) {
+        if known_large || raster || is_native(request) {
             Self::Normal
         } else {
             Self::Light
@@ -116,8 +122,10 @@ type Decoded = Result<(DisplayFrame, [u32; 2], String), String>;
 const CPU_BUDGET: usize = 1024 << 20;
 const SCRATCH_BUDGET: usize = 1024 << 20;
 
+type Observed = Option<(u64, Option<std::time::SystemTime>)>;
+
 enum Outcome {
-    Complete(Decoded),
+    Complete(Decoded, Observed),
     Promote,
 }
 
@@ -319,14 +327,15 @@ impl ThumbnailWorker {
             return Some(Finished {
                 request: work.request,
                 result: Err("Thumbnail cancelled".into()),
+                observed: None,
             });
         }
         while let Ok((mut work, outcome)) = self.receive.try_recv() {
             self.active.retain(|(id, ..)| *id != work.request.serial);
-            let result = match outcome {
-                Outcome::Complete(result) => result,
+            let (result, observed) = match outcome {
+                Outcome::Complete(result, observed) => (result, observed),
                 Outcome::Promote if work.request.cancel.check().is_err() => {
-                    Err("Thumbnail cancelled".into())
+                    (Err("Thumbnail cancelled".into()), None)
                 }
                 Outcome::Promote => match work
                     .tier
@@ -348,16 +357,21 @@ impl ThumbnailWorker {
                             return Some(Finished {
                                 request: deferred.request,
                                 result: Err("Thumbnail deferred".into()),
+                                observed: None,
                             });
                         }
                         continue;
                     }
-                    _ => Err("Thumbnail exceeds the available Browse decode budget".into()),
+                    _ => (
+                        Err("Thumbnail exceeds the available Browse decode budget".into()),
+                        None,
+                    ),
                 },
             };
             return Some(Finished {
                 request: work.request,
                 result,
+                observed,
             });
         }
         self.dispatch();
@@ -398,18 +412,30 @@ fn is_native(request: &Request) -> bool {
 }
 
 fn decode(request: &Request, resources: &Resources, tier: Tier) -> Outcome {
-    match decode_image(request, resources, tier) {
-        Ok(Some(result)) => Outcome::Complete(Ok(result)),
+    match decode_image_observed(request, resources, tier) {
+        Ok(Some((result, observed))) => Outcome::Complete(Ok(result), Some(observed)),
         Ok(None) => Outcome::Promote,
-        Err(error) => Outcome::Complete(Err(error)),
+        Err(error) => Outcome::Complete(Err(error), None),
     }
 }
 
+#[cfg(test)]
 fn decode_image(
     request: &Request,
     resources: &Resources,
     tier: Tier,
 ) -> Result<Option<(DisplayFrame, [u32; 2], String)>, String> {
+    decode_image_observed(request, resources, tier).map(|opt| opt.map(|(result, _)| result))
+}
+
+type DecodedThumbnail = (DisplayFrame, [u32; 2], String);
+type ObservedFacts = (u64, Option<std::time::SystemTime>);
+
+fn decode_image_observed(
+    request: &Request,
+    resources: &Resources,
+    tier: Tier,
+) -> Result<Option<(DecodedThumbnail, ObservedFacts)>, String> {
     use std::{
         fs,
         io::{Cursor, Read, Seek},
@@ -418,34 +444,57 @@ fn decode_image(
     let path = &request.entry.path;
     request.cancel.check().map_err(|error| error.to_string())?;
     crate::browser::thumbnail_route(path)?;
-    let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
-    let mut file = fs::File::open(&canonical).map_err(|error| error.to_string())?;
-    let observed = file.metadata().map_err(|error| error.to_string())?;
+    let expected_size =
+        (request.entry.size != crate::browser::UNKNOWN_SIZE).then_some(request.entry.size);
+    let expected_modified = request.entry.modified;
+    const CHANGED: &str = "File changed during preview. Refresh to retry.";
+    // On warm CacheOnly lookups, avoid opening the source image file when it
+    // is a regular file; stat is enough to compute the exact cache stamp.
+    let (canonical, mut file, observed) = if tier == Tier::CacheOnly {
+        let lmeta = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if lmeta.file_type().is_symlink() {
+            let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+            let observed = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            (canonical, None, observed)
+        } else {
+            let canonical = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                fs::canonicalize(path).map_err(|error| error.to_string())?
+            };
+            (canonical, None, lmeta)
+        }
+    } else {
+        let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let file = fs::File::open(&canonical).map_err(|error| error.to_string())?;
+        let observed = file.metadata().map_err(|error| error.to_string())?;
+        (canonical, Some(file), observed)
+    };
+    let observed_len = observed.len();
+    let observed_modified = observed.modified().ok();
     let matches = |meta: &fs::Metadata| {
         meta.is_file()
             && meta.dev() == observed.dev()
             && meta.ino() == observed.ino()
-            && meta.len() == request.entry.size
-            && meta.modified().ok() == request.entry.modified
+            && meta.len() == expected_size.unwrap_or(observed_len)
+            && (expected_modified.is_none() || meta.modified().ok() == expected_modified)
+            && meta.modified().ok() == observed_modified
     };
     let path_valid =
         || request.cancel.check().is_ok() && fs::metadata(path).is_ok_and(|meta| matches(&meta));
     let valid = |file: &fs::File| file.metadata().is_ok_and(|meta| matches(&meta)) && path_valid();
-    const CHANGED: &str = "File changed during preview. Refresh to retry.";
     if !matches(&observed) || (tier != Tier::CacheOnly && !path_valid()) {
         return Err(CHANGED.into());
     }
     if is_native(request) {
+        let file = file.as_ref().expect("native thumbnail opens file");
         let result = super::native_thumbnail(&canonical, &request.cancel, resources)?;
-        return valid(&file)
-            .then_some(Some(result))
+        return valid(file)
+            .then_some(Some((result, (observed_len, observed_modified))))
             .ok_or_else(|| CHANGED.into());
     }
     let edge = request.edge.unwrap_or(256);
-    let stamp = request
-        .entry
-        .modified
-        .and_then(|time| Stamp::new(time, request.entry.size));
+    let stamp = observed_modified.and_then(|time| Stamp::new(time, observed_len));
     let cache = stamp.and_then(|stamp| Some((Cache::new(&canonical)?, stamp)));
     let mut work = resources.clone();
     work.ui = ResourcePool::bounded_by(edge as usize * edge as usize * 4, work.scratch.clone())
@@ -471,6 +520,7 @@ fn decode_image(
             None => return Ok(None),
         }
     } else {
+        let file = file.as_mut().expect("decode opens file");
         let mut prefix = [0; 1024];
         let prefix_len = file.read(&mut prefix).map_err(|error| error.to_string())?;
         file.rewind().map_err(|error| error.to_string())?;
@@ -484,17 +534,16 @@ fn decode_image(
             return Err("Thumbnail unavailable: RAW filename and content disagree".into());
         }
         let started = std::time::Instant::now();
-        let decoded =
-            visualysium_formats::thumbnail_srgb8(&mut file, edge, &limits, &request.cancel);
+        let decoded = visualysium_formats::thumbnail_srgb8(file, edge, &limits, &request.cancel);
         super::loading_stage("browse_thumbnail_fit", started);
         match decoded {
             Ok(image) => {
                 let tiny_jpeg = format == visualysium_formats::FormatId::Jpeg
-                    && observed.len() <= 64 * 1024
+                    && observed_len <= 64 * 1024
                     && image.source_dimensions.into_iter().all(|side| side <= edge);
                 if let Some((cache, stamp)) = cache.as_ref().filter(|_| !tiny_jpeg) {
                     cache.write(*stamp, edge, &image, &limits, &request.cancel, || {
-                        valid(&file)
+                        valid(file)
                     });
                 }
                 image
@@ -507,10 +556,10 @@ fn decode_image(
             Err(FormatError::Unsupported("no bounded thumbnail route")) if edge <= 256 => {
                 file.rewind().map_err(|error| error.to_string())?;
                 let fallback_limits = limits.clone().with_resources(resources.clone());
-                match super::legacy_thumbnail(&mut file, &fallback_limits, edge, &request.cancel) {
+                match super::legacy_thumbnail(file, &fallback_limits, edge, &request.cancel) {
                     Ok(fallback) => {
-                        return valid(&file)
-                            .then_some(Some(fallback))
+                        return valid(file)
+                            .then_some(Some((fallback, (observed_len, observed_modified))))
                             .ok_or_else(|| CHANGED.into())
                     }
                     Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
@@ -538,11 +587,14 @@ fn decode_image(
     if !(if tier == Tier::CacheOnly {
         path_valid()
     } else {
-        valid(&file)
+        valid(file.as_ref().expect("decode opens file"))
     }) {
         return Err(CHANGED.into());
     }
-    Ok(Some((frame, image.source_dimensions, image.detail)))
+    Ok(Some((
+        (frame, image.source_dimensions, image.detail),
+        (observed_len, observed_modified),
+    )))
 }
 
 #[cfg(test)]
@@ -556,7 +608,7 @@ mod tests {
             Self::spawn(
                 2,
                 Arc::new(move |request, resources, _| {
-                    Outcome::Complete(decoder(request, resources))
+                    Outcome::Complete(decoder(request, resources), None)
                 }),
             )
         }
@@ -897,7 +949,7 @@ mod tests {
                     }
                     let outcome = decode(request, resources, tier);
                     if tier == Tier::Normal && matches!(codec, "jpeg" | "png") {
-                        assert!(matches!(outcome, Outcome::Complete(Ok(_))));
+                        assert!(matches!(outcome, Outcome::Complete(Ok(_), _)));
                     }
                     outcome
                 }),
@@ -963,7 +1015,7 @@ mod tests {
                 move |request, _, tier| {
                     started.send(request.serial).unwrap();
                     if tier == Tier::CacheOnly {
-                        return Outcome::Complete(Err("test cache completion".into()));
+                        return Outcome::Complete(Err("test cache completion".into()), None);
                     }
                     assert_eq!(tier, Tier::Normal);
                     let (released, wake) = &*gate;
@@ -975,7 +1027,7 @@ mod tests {
                         )
                         .unwrap();
                     assert!(*released, "test did not release the Normal lanes");
-                    Outcome::Complete(Err("test completion".into()))
+                    Outcome::Complete(Err("test completion".into()), None)
                 }
             }),
         );
@@ -1039,7 +1091,7 @@ mod tests {
                 if request.serial == 1 {
                     let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
                 }
-                Outcome::Complete(Err("test completion".into()))
+                Outcome::Complete(Err("test completion".into()), None)
             }),
         );
         let wait_for_normal = |worker: &mut ThumbnailWorker| {
@@ -1229,5 +1281,62 @@ mod tests {
         drop(all);
         assert_eq!(resources.cpu.used(), 0);
         assert_eq!(resources.scratch.used(), 0);
+    }
+
+    #[test]
+    fn unknown_size_entry_decodes_with_observed_metadata_and_hits_warm_cache() {
+        let Some(root) = isolated_cache_root(
+            "unknown_size_entry_decodes_with_observed_metadata_and_hits_warm_cache",
+        ) else {
+            return;
+        };
+        let path = root.join("photo.jpg");
+        let pixels =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 320, 160)
+                .unwrap();
+        pixels.fill(0x4080c0ff);
+        pixels.savev(&path, "jpeg", &[]).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let entry = Arc::new(Entry {
+            path,
+            name: "photo.jpg".into(),
+            kind: "JPG".into(),
+            directory: false,
+            size: crate::browser::UNKNOWN_SIZE,
+            modified: None,
+        });
+        let (started, starts) = mpsc::channel();
+        let mut worker = ThumbnailWorker::spawn(
+            2,
+            Arc::new(move |request, resources, tier| {
+                started.send(tier).unwrap();
+                decode(request, resources, tier)
+            }),
+        );
+        for serial in 0..2 {
+            assert!(worker.enqueue(Request {
+                entry: entry.clone(),
+                ..request(serial)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let done = loop {
+                if let Some(done) = worker.poll() {
+                    break done;
+                }
+                assert!(Instant::now() < deadline, "thumbnail did not finish");
+                thread::sleep(Duration::from_millis(1));
+            };
+            let (_, dims, _) = done.result.unwrap();
+            assert_eq!(dims, [320, 160]);
+            let (obs_size, obs_mod) = done.observed.expect("observed metadata returned");
+            assert_eq!(obs_size, meta.len());
+            assert_eq!(obs_mod, meta.modified().ok());
+            let tiers: Vec<_> = starts.try_iter().collect();
+            if serial == 0 {
+                assert_eq!(tiers, [Tier::CacheOnly, Tier::Light]);
+            } else {
+                assert_eq!(tiers, [Tier::CacheOnly]);
+            }
+        }
     }
 }

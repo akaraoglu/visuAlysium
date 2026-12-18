@@ -43,7 +43,27 @@ enum NumericEdit {
     Command(Box<EditCommand>),
 }
 
+fn allows_live_preview(session: &editor::Session) -> bool {
+    session.has_draft()
+        || session
+            .document
+            .capture_project()
+            .ok()
+            .is_none_or(|c| c.cursor() >= c.history().len())
+}
+
 impl NumericEdit {
+    fn preview(self, session: &mut editor::Session) -> Result<(), CoreError> {
+        match self {
+            Self::Photo {
+                family,
+                instance,
+                kind,
+            } => session.preview_photo(family, instance, kind),
+            Self::Command(command) => session.update(*command),
+        }
+    }
+
     fn apply(self, session: &mut editor::Session) -> Result<(), CoreError> {
         match self {
             Self::Photo {
@@ -54,7 +74,10 @@ impl NumericEdit {
                 session.preview_photo(family, instance, kind)?;
                 session.commit()
             }
-            Self::Command(command) => session.apply(*command),
+            Self::Command(command) => {
+                session.update(*command)?;
+                session.commit()
+            }
         }
     }
 }
@@ -221,8 +244,8 @@ impl EditBoundary {
 }
 
 fn boundary_value(widget: &gtk::Widget) -> Option<f64> {
-    if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
-        Some(spin.value())
+    if let Some(stepper) = stepper::from_widget(widget) {
+        Some(stepper.value())
     } else {
         widget.downcast_ref::<gtk::Range>().map(gtk::Range::value)
     }
@@ -234,12 +257,15 @@ pub(super) fn connect_edit_boundaries(
     finish: impl Fn(bool) + 'static,
 ) {
     let widget = widget.upcast_ref::<gtk::Widget>();
+    if let Some(stepper) = stepper::from_widget(widget) {
+        let finish = Rc::new(finish);
+        stepper.connect_step_boundary(move |commit| finish(commit));
+        return;
+    }
     let finish = Rc::new(finish);
     let boundary = Rc::new(EditBoundary::default());
     let state = boundary.clone();
-    if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
-        spin.connect_value_changed(move |_| state.changes.set(state.changes.get().wrapping_add(1)));
-    } else if let Some(range) = widget.downcast_ref::<gtk::Range>() {
+    if let Some(range) = widget.downcast_ref::<gtk::Range>() {
         range
             .connect_value_changed(move |_| state.changes.set(state.changes.get().wrapping_add(1)));
     }
@@ -359,7 +385,7 @@ pub(super) fn connect_edit_boundaries(
             let Some(widget) = controller.widget() else {
                 return glib::Propagation::Proceed;
             };
-            if widget.is::<gtk::SpinButton>()
+            if stepper::is_stepper_widget(&widget)
                 && !matches!(
                     key,
                     gdk::Key::Up | gdk::Key::Down | gdk::Key::Page_Up | gdk::Key::Page_Down
@@ -464,7 +490,7 @@ fn parameter_digits(label: &str) -> u32 {
     }
 }
 
-pub(super) fn spin_input(spin: &gtk::SpinButton) -> Result<f64, ()> {
+pub(super) fn spin_input(spin: &stepper::CenteredStepper) -> Result<f64, ()> {
     let text = spin.text();
     if text == numeric_text(spin.value(), spin.digits()) {
         return Ok(spin.value());
@@ -483,7 +509,7 @@ pub(super) fn spin_input(spin: &gtk::SpinButton) -> Result<f64, ()> {
 }
 
 pub(super) fn configure_spin_input(
-    spin: &gtk::SpinButton,
+    spin: &stepper::CenteredStepper,
     label: &str,
     low: f64,
     high: f64,
@@ -494,12 +520,11 @@ pub(super) fn configure_spin_input(
     let field = label.to_owned();
     let invalid_value = format!("{label}: correct the value for this operation.");
     let help = note.downgrade();
-    spin.set_numeric(false);
-    spin.connect_input(move |spin| {
+    spin.set_validator(move |spin| {
         if let Ok(value) = spin_input(spin) {
             if (low..=high).contains(&value) || value == spin.value() {
                 spin.remove_css_class("error");
-                return Some(Ok(value));
+                return Ok(value);
             }
         }
         let digits = spin.digits();
@@ -513,7 +538,7 @@ pub(super) fn configure_spin_input(
         }
         spin.update_property(&[gtk::accessible::Property::Description(&message)]);
         spin.add_css_class("error");
-        Some(Err(()))
+        Err(())
     });
     let help = note.downgrade();
     spin.connect_css_classes_notify(move |spin| {
@@ -532,14 +557,10 @@ pub(super) fn configure_spin_input(
     note
 }
 
-thread_local! {
-    static FORMATTING_SPIN: Cell<bool> = const { Cell::new(false) };
-}
-
 pub(super) fn connect_local_spin_text(
-    spin: &gtk::SpinButton,
-    eligible: impl Fn(&gtk::SpinButton) -> bool + 'static,
-    finish: impl Fn(&gtk::SpinButton, bool) + 'static,
+    spin: &stepper::CenteredStepper,
+    eligible: impl Fn(&stepper::CenteredStepper) -> bool + 'static,
+    finish: impl Fn(&stepper::CenteredStepper, bool) + 'static,
 ) {
     let eligible = Rc::new(eligible);
     let finish = Rc::new(finish);
@@ -548,7 +569,7 @@ pub(super) fn connect_local_spin_text(
     let can_stage = eligible.clone();
     let dirty = edited.clone();
     spin.connect_changed(move |spin| {
-        if syncing.get() || FORMATTING_SPIN.get() || !can_stage(spin) {
+        if syncing.get() || spin.is_formatting() || !can_stage(spin) {
             return;
         }
         let text = spin.text();
@@ -644,23 +665,38 @@ pub(super) fn connect_local_spin_text(
     spin.add_controller(focus);
 }
 
-pub(super) fn spin_output(spin: &gtk::SpinButton) -> glib::Propagation {
-    if !spin.has_css_class("error") {
-        let text = numeric_text(spin.value(), spin.digits());
-        let approximate = text == "0" && spin.value() != 0.;
-        let description = if approximate { "Rounded display. " } else { "" };
-        spin.update_property(&[gtk::accessible::Property::ValueText(&format!(
-            "{description}{}",
-            numeric_readout(spin.value(), spin.digits())
-        ))]);
-        if spin.text() != text {
-            // GtkEditable emits changed for both the deletion and insertion.
-            let was_formatting = FORMATTING_SPIN.replace(true);
-            spin.set_text(&text);
-            FORMATTING_SPIN.set(was_formatting);
+fn short_photo_label(label: &str) -> &str {
+    match label {
+        "Exposure (EV)" => "Exposure",
+        "Temperature (K)" | "Temperature (Kelvin)" => "Temperature",
+        "Spatial sigma" | "Spatial σ" => "Spatial σ",
+        "Range sigma" | "Range σ" => "Range σ",
+        _ => label.split(" (").next().unwrap_or(label),
+    }
+}
+
+fn neutral_photo_value(target: NumericTarget, lo: f64, hi: f64) -> f64 {
+    match target {
+        NumericTarget::Photo {
+            family, parameter, ..
+        } => {
+            let def = editor::default_operation(family);
+            if let Some(param) = editor::parameters(&def).get(parameter) {
+                if family == 8 && parameter == 0 {
+                    return kelvin_to_slider(param.value);
+                }
+                return param.value.clamp(lo, hi);
+            }
+            lo
+        }
+        _ => {
+            if lo < 0. && hi > 0. {
+                0.
+            } else {
+                lo
+            }
         }
     }
-    glib::Propagation::Stop
 }
 
 fn curve_point_summary(point: usize, count: usize, [input, output]: [f32; 2]) -> String {
@@ -1813,10 +1849,22 @@ impl Workspace {
             Some(scopes[scope][channel].clone())
         };
         let initial_curve = curve.clone();
+        let draft_curve: Rc<RefCell<Option<(Curve, usize, usize)>>> = Rc::new(RefCell::new(None));
+        let draw_draft = draft_curve.clone();
         plot.set_draw_func(move |area, cr, w, h| {
             let Some(ui) = weak.upgrade() else { return };
-            let mut candidate = initial_curve.clone();
-            ui.apply_pending_curve(tab, layer, instance, scope, channel, &mut candidate);
+            let (candidate, chosen_idx, is_pending) =
+                if let Some((draft, idx, _)) = draw_draft.borrow().as_ref() {
+                    (draft.clone(), *idx, true)
+                } else {
+                    let mut c = current_curve(&ui).unwrap_or_else(|| initial_curve.clone());
+                    ui.apply_pending_curve(tab, layer, instance, scope, channel, &mut c);
+                    let idx = selected.get().min(c.nodes.len().saturating_sub(1));
+                    let pending = ui.pending_numeric.get().is_some_and(|pending| {
+                        matches!(pending.target, NumericTarget::CurvePoint { .. })
+                    });
+                    (c, idx, pending)
+                };
             let curve = &candidate;
             let extended = ui.curve_extended.get();
             let plot = CurvePlot::new(w, h, extended);
@@ -1871,7 +1919,7 @@ impl Workspace {
 
             for (i, node) in curve.nodes.iter().enumerate() {
                 let [x, y] = plot.position(*node);
-                let chosen = i == selected.get();
+                let chosen = i == chosen_idx;
                 color(if chosen { "v_rule" } else { "v_stage_ink" });
                 cr.arc(
                     x,
@@ -1890,11 +1938,7 @@ impl Workspace {
                     cr.arc(x, y, 6.5, 0., std::f64::consts::TAU);
                     let _ = cr.stroke();
                 }
-                if chosen
-                    && ui.pending_numeric.get().is_some_and(|pending| {
-                        matches!(pending.target, NumericTarget::CurvePoint { .. })
-                    })
-                {
+                if chosen && is_pending {
                     color("v_stage_ink");
                     cr.set_line_width(1.);
                     cr.set_dash(&[2., 2.], 0.);
@@ -1926,7 +1970,9 @@ impl Workspace {
             .child(&plot)
             .build();
         let weak_unmap = Rc::downgrade(self);
+        let unmap_draft = draft_curve.clone();
         plot.connect_unmap(move |_| {
+            unmap_draft.borrow_mut().take();
             if let Some(ui) = weak_unmap.upgrade() {
                 if ui.pending_numeric.get().is_some_and(|pending| {
                     matches!(pending.target, NumericTarget::CurvePoint { .. })
@@ -1945,10 +1991,201 @@ impl Workspace {
         host.append(&summary);
         plot.update_property(&[gtk::accessible::Property::Description(&summary.text())]);
         plot.set_tooltip_text(Some(
-            "Click to add a point. Drag to move it. Right-click, double-click or press Delete to remove an interior point.",
+            "Click and drag anywhere to add or move a point. Right-click, double-click or press Delete to remove an interior point.",
         ));
+        let reset_btn = gtk::Button::with_label("Reset curve");
+        reset_btn.set_widget_name("curve-reset");
+        reset_btn.set_sensitive(editable && curve.nodes != Curve::default().nodes);
+        let points = self.photo_disclosure(PhotoDisclosure::CurvePoints, "Points");
+        points.set_widget_name("curve-points");
+        let numbers = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        points.set_child(Some(&numbers));
+
+        type CurveNodeEditor = Rc<dyn Fn(CurveNodeEdit, bool)>;
+        let edit_nodes_slot: Rc<RefCell<Option<CurveNodeEditor>>> = Rc::new(RefCell::new(None));
+        let refresh_points = {
+            let numbers_weak = numbers.downgrade();
+            let summary_weak = summary.downgrade();
+            let plot_weak = plot.downgrade();
+            let reset_weak = reset_btn.downgrade();
+            let edit_slot = edit_nodes_slot.clone();
+            Rc::new(move |ui: &Rc<Workspace>| {
+                let Some(curve) = current_curve(ui) else {
+                    return;
+                };
+                let sel = ui
+                    .curve_selected_point
+                    .get()
+                    .min(curve.nodes.len().saturating_sub(1));
+                ui.curve_selected_point.set(sel);
+                let text = curve_point_summary(sel, curve.nodes.len(), curve.nodes[sel]);
+                if let Some(label) = summary_weak.upgrade() {
+                    label.set_text(&text);
+                }
+                if let Some(plot) = plot_weak.upgrade() {
+                    plot.update_property(&[gtk::accessible::Property::Description(&text)]);
+                    plot.queue_draw();
+                }
+                if let Some(btn) = reset_weak.upgrade() {
+                    btn.set_sensitive(editable && curve.nodes != Curve::default().nodes);
+                }
+                ui.sync_curve_resets(tab, layer, instance, scope, channel);
+                let Some(numbers) = numbers_weak.upgrade() else {
+                    return;
+                };
+                let previous = ui.rebuilding_inspector.replace(true);
+                clear_box(&numbers);
+                for (point, node) in curve.nodes.iter().enumerate() {
+                    let row_summary = body(&curve_point_summary(point, curve.nodes.len(), *node));
+                    row_summary.set_widget_name(&format!("curve-point-summary-{point}"));
+                    numbers.append(&row_summary);
+                    for (coordinate, value) in node.iter().enumerate() {
+                        ui.numeric(
+                            &numbers,
+                            NumericTarget::CurvePoint {
+                                tab,
+                                layer,
+                                instance,
+                                scope,
+                                channel,
+                                point,
+                                coordinate,
+                            },
+                            editor::Parameter {
+                                label: if coordinate == 0 { "Input" } else { "Output" }.into(),
+                                value: f64::from(*value),
+                                low: if coordinate == 0 { 0. } else { -4. },
+                                high: if coordinate == 0 { 1. } else { 4. },
+                                step: 0.01,
+                            },
+                            None,
+                            editable
+                                && (coordinate == 1
+                                    || (point > 0 && point + 1 < curve.nodes.len())),
+                        );
+                    }
+                }
+                let remove_labels: Vec<String> = (1..curve.nodes.len() - 1)
+                    .map(|p| format!("Point {}", p + 1))
+                    .collect();
+                let remove = gtk::DropDown::from_strings(
+                    &remove_labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                remove.set_tooltip_text(Some(
+                    "Interior point to remove; endpoint inputs remain fixed",
+                ));
+                numbers.append(&remove);
+                let interval_labels: Vec<String> = (0..curve.nodes.len() - 1)
+                    .map(|i| format!("Interval {} → {}", i + 1, i + 2))
+                    .collect();
+                let interval = gtk::DropDown::from_strings(
+                    &interval_labels
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                );
+                interval.set_tooltip_text(Some(
+                    "Add Point inserts at the midpoint of this interval; output uses the numeric value below.",
+                ));
+                numbers.append(&interval);
+                let output = stepper::CenteredStepper::with_range(-4., 4., 0.01);
+                output.set_digits(2);
+                let note = configure_spin_input(&output, "New curve point output", -4., 4.);
+                let weak_ui = Rc::downgrade(ui);
+                connect_local_spin_text(
+                    &output,
+                    move |spin| {
+                        weak_ui
+                            .upgrade()
+                            .is_some_and(|ui| ui.accepts_numeric_input(spin))
+                    },
+                    |_, _| {},
+                );
+                output.set_value(0.5);
+                output.set_tooltip_text(Some(
+                    "New point output · no interpolation is performed by the UI",
+                ));
+                output.set_accessible_label("New curve point output");
+                numbers.append(output.root());
+                numbers.append(&note);
+                for label in ["Add Point", "Remove Point"] {
+                    let button = gtk::Button::with_label(label);
+                    button.set_sensitive(
+                        editable
+                            && (label != "Add Point" || curve.nodes.len() < 64)
+                            && (label != "Remove Point" || curve.nodes.len() > 2),
+                    );
+                    if label == "Add Point" {
+                        let nodes = curve.nodes.clone();
+                        let button_weak = button.downgrade();
+                        let update = move |interval: &gtk::DropDown| {
+                            if let Some(button) = button_weak.upgrade() {
+                                let pair = nodes
+                                    .get(interval.selected() as usize..)
+                                    .and_then(|nodes| nodes.get(..2));
+                                let gap = pair.is_some_and(|pair| {
+                                    clamp_curve_x(
+                                        (pair[0][0] + pair[1][0]) / 2.,
+                                        pair[0][0],
+                                        pair[1][0],
+                                    )
+                                    .is_some()
+                                });
+                                button.set_sensitive(editable && nodes.len() < 64 && gap);
+                                button.set_tooltip_text(Some(match (nodes.len() < 64, gap) {
+                                    (false, _) => "64 point limit. Remove a point to add another.",
+                                    (_, false) => "Choose a wider interval to insert a point.",
+                                    _ => "Insert at the selected interval midpoint.",
+                                }));
+                            }
+                        };
+                        update(&interval);
+                        interval.connect_selected_notify(update);
+                    }
+                    numbers.append(&button);
+                    let remove = remove.clone();
+                    let interval = interval.clone();
+                    let output = output.clone();
+                    let edit_slot = edit_slot.clone();
+                    let weak_ui = Rc::downgrade(ui);
+                    button.connect_clicked(move |_| {
+                        let action = match label {
+                            "Remove Point" => CurveNodeEdit::Remove(remove.selected() as usize + 1),
+                            _ => {
+                                let Some(curve) =
+                                    weak_ui.upgrade().and_then(|ui| current_curve(&ui))
+                                else {
+                                    return;
+                                };
+                                let i = interval.selected() as usize;
+                                let Some(pair) = curve.nodes.get(i..i + 2) else {
+                                    return;
+                                };
+                                output.update();
+                                if output.has_css_class("error") {
+                                    return;
+                                }
+                                let (previous, next) = (pair[0][0], pair[1][0]);
+                                let Some(x) = clamp_curve_x((previous + next) / 2., previous, next)
+                                else {
+                                    return;
+                                };
+                                CurveNodeEdit::Insert([x, output.value() as f32])
+                            }
+                        };
+                        if let Some(edit_nodes) = edit_slot.borrow().as_ref() {
+                            edit_nodes(action, false);
+                        }
+                    });
+                }
+                ui.rebuilding_inspector.set(previous);
+            })
+        };
+
         let weak = Rc::downgrade(self);
-        let edit_nodes = Rc::new(move |action: CurveNodeEdit, focus_plot: bool| {
+        let refresh_after_edit = refresh_points.clone();
+        let plot_weak_edit = plot.downgrade();
+        let edit_nodes: Rc<dyn Fn(CurveNodeEdit, bool)> = Rc::new(move |action, focus_plot| {
             let Some(ui) = weak.upgrade() else { return };
             if !editable || ui.redo_prompt.get() {
                 return;
@@ -1977,6 +2214,22 @@ impl Workspace {
                 return;
             };
             let weak = Rc::downgrade(&ui);
+            let refresh_after = refresh_after_edit.clone();
+            let plot_weak = plot_weak_edit.clone();
+            let in_sync = Rc::new(Cell::new(true));
+            let in_sync_closure = in_sync.clone();
+            let applied = Rc::new(Cell::new(false));
+            let applied_closure = applied.clone();
+            let finish_ui = move |ui: &Rc<Workspace>| {
+                ui.curve_selected_point.set(selected);
+                refresh_after(ui);
+                if focus_plot {
+                    if let Some(plot) = plot_weak.upgrade() {
+                        plot.grab_focus();
+                    }
+                }
+            };
+            let finish_deferred = finish_ui.clone();
             ui.edit(
                 move |s| {
                     if s.selected != Some(layer)
@@ -1987,21 +2240,26 @@ impl Workspace {
                     }
                     s.preview_photo(11, instance, kind)?;
                     s.commit()?;
-                    if let Some(ui) = weak.upgrade() {
-                        ui.curve_selected_point.set(selected);
-                    }
-                    if focus_plot {
+                    applied_closure.set(true);
+                    if !in_sync_closure.get() {
+                        let weak = weak.clone();
+                        let finish = finish_deferred.clone();
                         glib::idle_add_local_once(move || {
                             if let Some(ui) = weak.upgrade() {
-                                ui.focus_inspector_control("curve-canvas");
+                                finish(&ui);
                             }
                         });
                     }
                     Ok(())
                 },
-                true,
+                false,
             );
+            in_sync.set(false);
+            if applied.get() {
+                finish_ui(&ui);
+            }
         });
+        edit_nodes_slot.replace(Some(edit_nodes.clone()));
 
         let moved = Rc::new(Cell::new(false));
         for button in [1, 3] {
@@ -2053,32 +2311,68 @@ impl Workspace {
             });
             plot.add_controller(click);
         }
-        let dragging_point = Rc::new(Cell::new(None));
+        type CurveDragState = (usize, f64, f64, usize, bool);
+        let dragging_point: Rc<Cell<Option<CurveDragState>>> = Rc::new(Cell::new(None));
         let drag = gtk::GestureDrag::new();
         let selected = selected_point.clone();
         let dragging = dragging_point.clone();
         let weak = Rc::downgrade(self);
         let plot_weak = plot.downgrade();
+        let summary_weak_begin = summary.downgrade();
+        let draft_begin = draft_curve.clone();
+        let moved_begin = moved.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
             let (Some(ui), Some(plot)) = (weak.upgrade(), plot_weak.upgrade()) else {
                 return;
             };
-            let bounds = CurvePlot::new(plot.width(), plot.height(), ui.curve_extended.get());
-            let hit = current_curve(&ui).and_then(|curve| bounds.hit(&curve.nodes, x, y));
-            if !editable || hit.is_none() {
+            if !editable || ui.redo_prompt.get() {
                 gesture.set_state(gtk::EventSequenceState::Denied);
                 return;
             }
-            let previous = selected.replace(hit.unwrap());
-            dragging.set(hit.map(|point| (point, x, y, previous)));
-            plot.grab_focus();
-            plot.queue_draw();
+            let bounds = CurvePlot::new(plot.width(), plot.height(), ui.curve_extended.get());
+            let Some(curve) = current_curve(&ui) else {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            };
+            if let Some(point) = bounds.hit(&curve.nodes, x, y) {
+                let previous = selected.replace(point);
+                dragging.set(Some((point, x, y, previous, false)));
+                plot.grab_focus();
+                plot.queue_draw();
+            } else if (24.0..=24. + bounds.width).contains(&x)
+                && (8.0..=8. + bounds.height).contains(&y)
+                && curve.nodes.len() < 64
+            {
+                let mut preview = curve;
+                if let Some(point) = CurveNodeEdit::Insert(bounds.value(x, y)).apply(&mut preview) {
+                    let previous = selected.replace(point);
+                    let text =
+                        curve_point_summary(point, preview.nodes.len(), preview.nodes[point]);
+                    if let Some(label) = summary_weak_begin.upgrade() {
+                        label.set_text(&text);
+                    }
+                    plot.update_property(&[gtk::accessible::Property::Description(&text)]);
+                    draft_begin.replace(Some((preview, point, previous)));
+                    dragging.set(Some((point, x, y, previous, true)));
+                    moved_begin.set(true);
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    plot.grab_focus();
+                    plot.queue_draw();
+                } else {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                }
+            } else {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+            }
         });
         let weak = Rc::downgrade(self);
         let plot_weak = plot.downgrade();
         let dragging = dragging_point.clone();
+        let draft_update = draft_curve.clone();
+        let summary_weak_update = summary.downgrade();
+        let moved_update = moved.clone();
         drag.connect_drag_update(move |gesture, dx, dy| {
-            let (Some(ui), Some(plot), Some((point, sx, sy, _))) =
+            let (Some(ui), Some(plot), Some((point, sx, sy, _, is_new))) =
                 (weak.upgrade(), plot_weak.upgrade(), dragging.get())
             else {
                 return;
@@ -2086,11 +2380,62 @@ impl Workspace {
             if dx == 0. && dy == 0. {
                 return;
             }
-            if !moved.replace(true) {
+            if !moved_update.replace(true) {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
             let bounds = CurvePlot::new(plot.width(), plot.height(), ui.curve_extended.get());
             let [x, y] = bounds.value(sx + dx, sy + dy);
+            if is_new {
+                let live_curve = if let Some((preview, idx, _)) = draft_update.borrow_mut().as_mut()
+                {
+                    let p = *idx;
+                    if p > 0 && p + 1 < preview.nodes.len() {
+                        let clamped_x =
+                            clamp_curve_x(x, preview.nodes[p - 1][0], preview.nodes[p + 1][0])
+                                .unwrap_or(preview.nodes[p][0]);
+                        preview.nodes[p] = [clamped_x, y];
+                        let text = curve_point_summary(p, preview.nodes.len(), preview.nodes[p]);
+                        if let Some(label) = summary_weak_update.upgrade() {
+                            label.set_text(&text);
+                        }
+                        plot.update_property(&[gtk::accessible::Property::Description(&text)]);
+                        Some(preview.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(preview_curve) = live_curve {
+                    if ui.worker.borrow().is_hardware_gpu_active() {
+                        let previewed = {
+                            let mut tabs = ui.tabs.borrow_mut();
+                            tabs.active_mut()
+                                .filter(|active| active.id == tab)
+                                .and_then(|active| active.session.as_mut())
+                                .filter(|s| {
+                                    s.selected == Some(layer)
+                                        && s.editable_target()
+                                        && allows_live_preview(s)
+                                })
+                                .is_some_and(|s| {
+                                    if let Ok((_, mut op)) = s.photo_operation(11, instance) {
+                                        if let OperationKind::Curves { scopes } = &mut op.kind {
+                                            scopes[scope][channel] = preview_curve;
+                                            return s.preview_photo(11, instance, op.kind).is_ok();
+                                        }
+                                    }
+                                    false
+                                })
+                        };
+                        if previewed {
+                            ui.schedule_live_preview_render();
+                        }
+                    }
+                }
+                plot.queue_draw();
+                return;
+            }
             let Some(curve) = current_curve(&ui) else {
                 return;
             };
@@ -2108,13 +2453,29 @@ impl Workspace {
                 point,
                 coordinate: 1,
             };
-            ui.stage_numeric(output, f64::from(y), point_x);
+            ui.stage_numeric(output, f64::from(y), point_x, true);
             plot.queue_draw();
         });
         let weak = Rc::downgrade(self);
         let dragging = dragging_point.clone();
+        let draft_end = draft_curve.clone();
+        let edit_nodes_end = edit_nodes.clone();
         drag.connect_drag_end(move |_, _, _| {
-            if let (Some(ui), Some((point, _, _, _))) = (weak.upgrade(), dragging.take()) {
+            let Some((point, _, _, _, is_new)) = dragging.take() else {
+                return;
+            };
+            if is_new {
+                if let Some(ui) = weak.upgrade() {
+                    ui.cancel_live_preview_draft(tab, false);
+                }
+                if let Some((final_curve, idx, _)) = draft_end.borrow_mut().take() {
+                    if let Some(&node) = final_curve.nodes.get(idx) {
+                        edit_nodes_end(CurveNodeEdit::Insert(node), true);
+                    }
+                }
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
                 ui.numeric_finish(
                     NumericTarget::CurvePoint {
                         tab,
@@ -2132,8 +2493,33 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         let dragging = dragging_point.clone();
         let selection = selected_point.clone();
+        let draft_cancel = draft_curve.clone();
+        let plot_weak_cancel = plot.downgrade();
         drag.connect_cancel(move |_, _| {
-            if let (Some(ui), Some((point, _, _, previous))) = (weak.upgrade(), dragging.take()) {
+            let Some((point, _, _, previous, is_new)) = dragging.take() else {
+                return;
+            };
+            if is_new {
+                draft_cancel.borrow_mut().take();
+                selection.set(previous);
+                if let Some(ui) = weak.upgrade() {
+                    ui.cancel_live_preview_draft(tab, true);
+                    ui.sync_curve_numeric(NumericTarget::CurvePoint {
+                        tab,
+                        layer,
+                        instance,
+                        scope,
+                        channel,
+                        point: previous,
+                        coordinate: 1,
+                    });
+                }
+                if let Some(plot) = plot_weak_cancel.upgrade() {
+                    plot.queue_draw();
+                }
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
                 selection.set(previous);
                 ui.numeric_finish(
                     NumericTarget::CurvePoint {
@@ -2158,6 +2544,7 @@ impl Workspace {
         let held = Rc::new(HeldKey::default());
         let pressing = held.clone();
         let plot_weak = plot.downgrade();
+        let draft_esc = draft_curve.clone();
         keys.connect_key_pressed(move |_, key, code, state| {
             let Some(ui) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -2174,10 +2561,12 @@ impl Workspace {
             if key == gdk::Key::Escape {
                 pressing.cancel();
                 let before = dragging_point.take();
+                let had_draft = draft_esc.borrow_mut().take().is_some();
                 if let Some(plot) = plot_weak.upgrade() {
                     cancel_native_edit(&plot);
+                    plot.queue_draw();
                 }
-                if let Some((_, _, _, previous)) = before {
+                if let Some((_, _, _, previous, _)) = before {
                     selected.set(previous);
                     ui.sync_curve_numeric(NumericTarget::CurvePoint {
                         tab,
@@ -2189,7 +2578,10 @@ impl Workspace {
                         coordinate: 1,
                     });
                 }
-                if ui.cancel_pending_numeric() || before.is_some() {
+                if had_draft {
+                    ui.cancel_live_preview_draft(tab, true);
+                }
+                if ui.cancel_pending_numeric() || before.is_some() || had_draft {
                     return glib::Propagation::Stop;
                 }
                 return glib::Propagation::Proceed;
@@ -2274,7 +2666,7 @@ impl Workspace {
                     let x = current_curve(&ui)
                         .filter(|original| original.nodes[point][0] != x)
                         .map(|_| x);
-                    ui.stage_numeric(target, f64::from(y), x);
+                    ui.stage_numeric(target, f64::from(y), x, true);
                 }
             }
             glib::Propagation::Stop
@@ -2299,157 +2691,15 @@ impl Workspace {
             }
         });
         plot.add_controller(keys);
-        let points = self.photo_disclosure(PhotoDisclosure::CurvePoints, "Points");
-        points.set_widget_name("curve-points");
-        let numbers = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        points.set_child(Some(&numbers));
-        for (point, node) in scopes[scope][channel].nodes.iter().enumerate() {
-            let summary = body(&curve_point_summary(
-                point,
-                scopes[scope][channel].nodes.len(),
-                *node,
-            ));
-            summary.set_widget_name(&format!("curve-point-summary-{point}"));
-            numbers.append(&summary);
-            for (coordinate, value) in node.iter().enumerate() {
-                self.numeric(
-                    &numbers,
-                    NumericTarget::CurvePoint {
-                        tab,
-                        layer,
-                        instance,
-                        scope,
-                        channel,
-                        point,
-                        coordinate,
-                    },
-                    editor::Parameter {
-                        label: if coordinate == 0 { "Input" } else { "Output" }.into(),
-                        value: f64::from(*value),
-                        low: if coordinate == 0 { 0. } else { -4. },
-                        high: if coordinate == 0 { 1. } else { 4. },
-                        step: 0.01,
-                    },
-                    None,
-                    editable
-                        && (coordinate == 1
-                            || (point > 0 && point + 1 < scopes[scope][channel].nodes.len())),
-                );
-            }
-        }
-        let remove = gtk::DropDown::from_strings(
-            &(1..scopes[scope][channel].nodes.len() - 1)
-                .map(|p| format!("Point {}", p + 1))
-                .collect::<Vec<_>>()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-        );
-        remove.set_tooltip_text(Some(
-            "Interior point to remove; endpoint inputs remain fixed",
-        ));
-        numbers.append(&remove);
-        let interval = gtk::DropDown::from_strings(
-            &(0..scopes[scope][channel].nodes.len() - 1)
-                .map(|i| format!("Interval {} → {}", i + 1, i + 2))
-                .collect::<Vec<_>>()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-        );
-        interval.set_tooltip_text(Some("Add Point inserts at the midpoint of this interval; output uses the numeric value below."));
-        numbers.append(&interval);
-        let output = gtk::SpinButton::with_range(-4., 4., 0.01);
-        output.set_digits(2);
-        output.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
-        let note = configure_spin_input(&output, "New curve point output", -4., 4.);
-        let weak = Rc::downgrade(self);
-        connect_local_spin_text(
-            &output,
-            move |spin| {
-                weak.upgrade()
-                    .is_some_and(|ui| ui.accepts_numeric_input(spin))
-            },
-            |_, _| {},
-        );
-        output.connect_output(spin_output);
-        output.set_value(0.5);
-        output.set_tooltip_text(Some(
-            "New point output · no interpolation is performed by the UI",
-        ));
-        output.update_property(&[gtk::accessible::Property::Label("New curve point output")]);
-        numbers.append(&output);
-        numbers.append(&note);
-        for label in ["Reset curve", "Add Point", "Remove Point"] {
-            let button = gtk::Button::with_label(label);
-            button.set_sensitive(
-                editable
-                    && (label != "Reset curve" || curve.nodes != Curve::default().nodes)
-                    && (label != "Add Point" || scopes[scope][channel].nodes.len() < 64)
-                    && (label != "Remove Point" || scopes[scope][channel].nodes.len() > 2),
-            );
-            if label == "Add Point" {
-                let nodes = curve.nodes.clone();
-                let button_weak = button.downgrade();
-                let update = move |interval: &gtk::DropDown| {
-                    if let Some(button) = button_weak.upgrade() {
-                        let pair = nodes
-                            .get(interval.selected() as usize..)
-                            .and_then(|nodes| nodes.get(..2));
-                        let gap = pair.is_some_and(|pair| {
-                            clamp_curve_x((pair[0][0] + pair[1][0]) / 2., pair[0][0], pair[1][0])
-                                .is_some()
-                        });
-                        button.set_sensitive(editable && nodes.len() < 64 && gap);
-                        button.set_tooltip_text(Some(match (nodes.len() < 64, gap) {
-                            (false, _) => "64 point limit. Remove a point to add another.",
-                            (_, false) => "Choose a wider interval to insert a point.",
-                            _ => "Insert at the selected interval midpoint.",
-                        }));
-                    }
-                };
-                update(&interval);
-                interval.connect_selected_notify(update);
-            }
-            if label == "Reset curve" {
-                host.append(&button);
-            } else {
-                numbers.append(&button);
-            }
-            let remove = remove.clone();
-            let interval = interval.clone();
-            let output = output.clone();
-            let edit_nodes = edit_nodes.clone();
-            let weak = Rc::downgrade(self);
-            button.connect_clicked(move |_| {
-                let action = match label {
-                    "Reset curve" => CurveNodeEdit::Reset,
-                    "Remove Point" => CurveNodeEdit::Remove(remove.selected() as usize + 1),
-                    _ => {
-                        let Some(curve) = weak.upgrade().and_then(|ui| current_curve(&ui)) else {
-                            return;
-                        };
-                        let i = interval.selected() as usize;
-                        let Some(pair) = curve.nodes.get(i..i + 2) else {
-                            return;
-                        };
-                        output.update();
-                        if output.has_css_class("error") {
-                            return;
-                        }
-                        let (previous, next) = (pair[0][0], pair[1][0]);
-                        let Some(x) = clamp_curve_x((previous + next) / 2., previous, next) else {
-                            return;
-                        };
-                        CurveNodeEdit::Insert([x, output.value() as f32])
-                    }
-                };
-                edit_nodes(action, false);
-            });
-        }
+        let edit_reset = edit_nodes.clone();
+        reset_btn.connect_clicked(move |_| {
+            edit_reset(CurveNodeEdit::Reset, false);
+        });
+        host.append(&reset_btn);
+        refresh_points(self);
         host.append(&points);
     }
-    fn accepts_numeric_input(&self, spin: &gtk::SpinButton) -> bool {
+    fn accepts_numeric_input(&self, spin: &stepper::CenteredStepper) -> bool {
         !self.rebuilding_inspector.get()
             && !self.inspector_transition.get()
             && spin.is_ancestor(&self.inspector)
@@ -2472,41 +2722,45 @@ impl Workspace {
                 ..
             }
         );
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, if photo { 0 } else { 2 });
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, if photo { 1 } else { 2 });
         box_.add_css_class("parameter-row");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let label = gtk::Label::new(Some(&p.label));
+        row.add_css_class("parameter-header");
+        let display_label = if photo {
+            short_photo_label(&p.label)
+        } else {
+            p.label.as_str()
+        };
+        let label = gtk::Label::new(Some(display_label));
+        label.add_css_class("parameter-label");
         label.set_xalign(0.);
-        label.set_wrap(true);
         if photo {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_can_target(true);
             label.set_tooltip_text(Some(&p.label));
+        } else {
+            label.set_wrap(true);
         }
         label.set_hexpand(true);
         row.append(&label);
-        let spin = gtk::SpinButton::with_range(p.low, p.high, p.step);
         let digits = if matches!(target, NumericTarget::Opacity { .. }) {
             1
         } else {
             parameter_digits(&p.label)
         };
+        let step = p.step.max(10_f64.powi(-(digits as i32)));
+        let spin = stepper::CenteredStepper::with_range(p.low, p.high, step);
         spin.set_digits(digits);
-        spin.set_increments(
-            p.step.max(10_f64.powi(-(digits as i32))),
-            spin.adjustment().page_increment().max(p.step),
-        );
-        spin.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
+        spin.set_increments(step, (step * 10.).max(p.step));
         let error_note = configure_spin_input(&spin, &p.label, p.low, p.high);
         spin.set_widget_name(&target.widget_name());
-        spin.set_width_chars(7);
+        spin.set_width_chars(if photo { 4 } else { 5 });
+        spin.set_max_width_chars(7);
         if photo {
-            spin.set_max_width_chars(8);
-            gtk::prelude::EditableExt::set_alignment(&spin, 1.);
+            spin.root().set_hexpand(false);
+            spin.root().set_width_request(132);
         }
-        spin.connect_output(spin_output);
         spin.set_value(p.value);
-        spin.emit_by_name::<bool>("output", &[]);
-        spin.add_css_class("numeric");
         spin.set_sensitive(editable);
         spin.set_tooltip_text(Some(&format!(
             "{} · {} to {} · Enter commits, Escape restores",
@@ -2514,8 +2768,8 @@ impl Workspace {
             numeric_readout(p.low, digits),
             numeric_readout(p.high, digits)
         )));
-        spin.update_property(&[gtk::accessible::Property::Label(&p.label)]);
-        row.append(&spin);
+        spin.set_accessible_label(&p.label);
+        row.append(spin.root());
         box_.append(&row);
         let syncing = Rc::new(Cell::new(false));
         let source = Rc::new(Cell::new(None));
@@ -2528,13 +2782,13 @@ impl Workspace {
             }
             if let Some(ui) = weak.upgrade().filter(|ui| ui.accepts_numeric_input(spin)) {
                 owner.set(Some(NumericInput::Spin));
-                ui.stage_numeric(target, spin.value(), None);
+                ui.stage_numeric(target, spin.value(), None, false);
             }
         });
         let weak = Rc::downgrade(self);
         let field = spin.downgrade();
         let owner = source.clone();
-        connect_edit_boundaries(&spin, &self.boundary_release, move |commit| {
+        connect_edit_boundaries(spin.root(), &self.boundary_release, move |commit| {
             if owner.get() != Some(NumericInput::Spin) {
                 return;
             }
@@ -2597,7 +2851,7 @@ impl Workspace {
             let range_hint = gtk::Label::new(Some("Outside slider range"));
             range_hint.add_css_class("quick-range-hint");
             range_hint.set_visible(false);
-            let quick_range = move |spin: &gtk::SpinButton, scale: &gtk::Scale| {
+            let quick_range = move |spin: &stepper::CenteredStepper, scale: &gtk::Scale| {
                 if temperature {
                     let kelvin = numeric_text(spin.value(), 0);
                     scale.update_property(&[gtk::accessible::Property::ValueText(&format!(
@@ -2661,11 +2915,11 @@ impl Workspace {
                     if spin.value() != value {
                         scale.set_value(to_scale(spin.value()));
                     }
-                    spin.emit_by_name::<bool>("output", &[]);
+                    spin.sync_text_from_value();
                     sync.set(false);
                     if let Some(ui) = weak.upgrade().filter(|ui| ui.accepts_numeric_input(&spin)) {
                         owner.set(Some(NumericInput::Scale));
-                        ui.stage_numeric(target, spin.value(), None);
+                        ui.stage_numeric(target, spin.value(), None, true);
                     }
                 }
             });
@@ -2713,8 +2967,9 @@ impl Workspace {
                 glib::Propagation::Proceed
             });
             scale.add_controller(keys);
-            scale.set_hexpand(true);
-            box_.append(&scale);
+            let neutral = neutral_photo_value(target, to_scale(lo), to_scale(hi));
+            let wrapped = stepper::wrap_studio_scale(&scale, neutral);
+            box_.append(&wrapped);
             box_.append(&range_hint);
             scale
         });
@@ -2743,12 +2998,13 @@ impl Workspace {
     fn cancel_numeric_field(
         self: &Rc<Self>,
         target: NumericTarget,
-        spin: &gtk::SpinButton,
+        spin: &stepper::CenteredStepper,
         syncing: &Cell<bool>,
     ) {
         let previous = syncing.replace(true);
-        cancel_native_edit(spin);
-        if let Some(parent) = spin.parent().and_then(|row| row.parent()) {
+        spin.cancel_step();
+        cancel_native_edit(spin.root());
+        if let Some(parent) = spin.root().parent().and_then(|row| row.parent()) {
             for scale in widgets(&parent)
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk::Scale>().ok())
@@ -2757,9 +3013,12 @@ impl Workspace {
             }
         }
         if let Some(pending) = self.pending_numeric.take() {
+            self.cancel_live_preview_draft(pending.target.tab(), true);
             if pending.target != target {
                 self.restore_numeric(pending.target);
             }
+        } else {
+            self.cancel_live_preview_draft(target.tab(), true);
         }
         self.restore_numeric(target);
         syncing.set(previous);
@@ -2801,10 +3060,10 @@ impl Workspace {
             let name = widget.widget_name();
             for (coordinate, value) in coordinates.iter().zip(node) {
                 if name == coordinate.as_str() {
-                    if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
+                    if let Some(spin) = stepper::from_widget(&widget) {
                         spin.remove_css_class("error");
                         spin.set_value(f64::from(value));
-                        spin.emit_by_name::<bool>("output", &[]);
+                        spin.sync_text_from_value();
                     }
                 }
             }
@@ -2825,13 +3084,78 @@ impl Workspace {
         }
         self.rebuilding_inspector.set(previous);
     }
+
+    fn sync_curve_resets(
+        &self,
+        tab: TabId,
+        layer: LayerId,
+        instance: Option<OperationId>,
+        scope: usize,
+        channel: usize,
+    ) {
+        let info = {
+            let tabs = self.tabs.borrow();
+            tabs.active()
+                .filter(|active| active.id == tab)
+                .and_then(|active| active.session.as_ref())
+                .filter(|session| session.selected == Some(layer))
+                .and_then(|session| {
+                    let editable = session.editable_target();
+                    let (_, op) = session.photo_operation(11, instance).ok()?;
+                    Some((op.kind, editable))
+                })
+        };
+        let Some((kind, editable)) = info else {
+            return;
+        };
+        let curve_modified = match &kind {
+            OperationKind::Curves { scopes } => {
+                scopes[scope][channel].nodes != Curve::default().nodes
+            }
+            _ => false,
+        };
+        for widget in widgets(self.inspector.upcast_ref()) {
+            let name = widget.widget_name();
+            if name == "curve-reset" {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    button.set_sensitive(editable && curve_modified);
+                }
+            } else if name == "photo-reset-11" {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    super::photo::set_photo_reset(button, &kind, editable);
+                }
+            }
+        }
+    }
     fn clear_numeric_error(&self, target: NumericTarget) {
         if self.numeric_error.get() == Some(target) {
             self.numeric_error.set(None);
             self.notice_bar.set_visible(false);
         }
     }
-    fn stage_numeric(&self, target: NumericTarget, value: f64, point_x: Option<f32>) {
+    fn cancel_live_preview_draft(self: &Rc<Self>, tab: TabId, rerender: bool) -> bool {
+        self.live_preview_dirty.set(false);
+        let cancelled = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.active_mut()
+                .filter(|active| active.id == tab)
+                .and_then(|active| active.session.as_mut())
+                .filter(|s| s.has_draft())
+                .is_some_and(|s| s.cancel().is_ok())
+        };
+        if cancelled && rerender {
+            self.schedule_view_render();
+        }
+        cancelled
+    }
+
+    fn stage_numeric(
+        self: &Rc<Self>,
+        target: NumericTarget,
+        value: f64,
+        point_x: Option<f32>,
+        live_preview: bool,
+    ) {
         if self.rebuilding_inspector.get() || self.redo_prompt.get() || !value.is_finite() {
             return;
         }
@@ -2867,6 +3191,31 @@ impl Workspace {
                 self.sync_curve_numeric(target);
             } else {
                 self.sync_numeric_dependencies(target, Some(value));
+            }
+            // Hardware GPU path: live interactive preview at display cadence while
+            // holding one uncommitted transaction; CPU fallback and text entry retain
+            // release/enter-to-apply semantics.
+            if live_preview && self.worker.borrow().is_hardware_gpu_active() {
+                let previewed = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    tabs.active_mut()
+                        .filter(|t| t.id == target.tab())
+                        .and_then(|t| t.session.as_mut())
+                        .filter(|s| {
+                            s.document.revision() == revision
+                                && s.editable_target()
+                                && allows_live_preview(s)
+                        })
+                        .is_some_and(|s| {
+                            target
+                                .edit(s, value, point_x)
+                                .and_then(|edit| edit.preview(s))
+                                .is_ok()
+                        })
+                };
+                if previewed {
+                    self.schedule_live_preview_render();
+                }
             }
         }
     }
@@ -2939,7 +3288,7 @@ impl Workspace {
                 if let Some(spin) = controls
                     .iter()
                     .find(|w| w.widget_name() == name)
-                    .and_then(|w| w.downcast_ref::<gtk::SpinButton>())
+                    .and_then(stepper::from_widget)
                 {
                     spin.set_value(p.value);
                 }
@@ -2952,14 +3301,21 @@ impl Workspace {
         let name = target.widget_name();
         for widget in widgets(self.inspector.upcast_ref()) {
             if widget.widget_name() == name {
-                if let Some(row) = widget.parent().and_then(|row| row.parent()) {
-                    if pending {
-                        row.add_css_class("pending-edit");
-                        row.update_property(&[gtk::accessible::Property::Description("Pending")]);
-                    } else {
-                        row.remove_css_class("pending-edit");
-                        row.reset_property(gtk::AccessibleProperty::Description);
+                let mut ancestor = widget.parent();
+                while let Some(node) = ancestor {
+                    if node.has_css_class("parameter-row") {
+                        if pending {
+                            node.add_css_class("pending-edit");
+                            node.update_property(&[gtk::accessible::Property::Description(
+                                "Pending",
+                            )]);
+                        } else {
+                            node.remove_css_class("pending-edit");
+                            node.reset_property(gtk::AccessibleProperty::Description);
+                        }
+                        break;
                     }
+                    ancestor = node.parent();
                 }
                 break;
             }
@@ -3025,11 +3381,11 @@ impl Workspace {
         let name = target.widget_name();
         for widget in widgets(self.inspector.upcast_ref()) {
             if widget.widget_name() == name {
-                if let Some(spin) = widget.downcast_ref::<gtk::SpinButton>() {
+                if let Some(spin) = stepper::from_widget(&widget) {
                     let previous = self.rebuilding_inspector.replace(true);
                     spin.remove_css_class("error");
                     spin.set_value(value);
-                    spin.emit_by_name::<bool>("output", &[]);
+                    spin.sync_text_from_value();
                     self.rebuilding_inspector.set(previous);
                 }
                 break;
@@ -3039,27 +3395,39 @@ impl Workspace {
 
     pub(super) fn cancel_inspector_input(&self) {
         self.boundary_release.0.take();
-        self.cancel_pending_numeric();
+        if let Some(pending) = self.pending_numeric.take() {
+            self.live_preview_dirty.set(false);
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(session) = tabs
+                .active_mut()
+                .filter(|active| active.id == pending.target.tab())
+                .and_then(|active| active.session.as_mut())
+                .filter(|s| s.has_draft())
+            {
+                let _ = session.cancel();
+            }
+            drop(tabs);
+            self.restore_numeric(pending.target);
+        }
         let tool = self.active_tool.get();
         if ["crop", "rotate", "resize", "transform"].contains(&tool) {
             self.cancel_geometry_values(tool);
         }
         cancel_native_edit(&self.inspector);
-        for spin in widgets(self.inspector.upcast_ref())
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::SpinButton>().ok())
-        {
+        for spin in stepper::steppers_in(self.inspector.upcast_ref()) {
+            spin.cancel_step();
             if spin.has_css_class("error") || spin_input(&spin).is_err() {
                 spin.remove_css_class("error");
-                spin.emit_by_name::<bool>("output", &[]);
+                spin.sync_text_from_value();
             }
         }
     }
 
-    pub(super) fn cancel_pending_numeric(&self) -> bool {
+    pub(super) fn cancel_pending_numeric(self: &Rc<Self>) -> bool {
         let Some(pending) = self.pending_numeric.take() else {
             return false;
         };
+        self.cancel_live_preview_draft(pending.target.tab(), true);
         self.restore_numeric(pending.target);
         true
     }
@@ -3104,11 +3472,13 @@ impl Workspace {
             return;
         };
         if !commit {
+            self.cancel_live_preview_draft(target.tab(), true);
             self.restore_numeric(target);
             return;
         }
         self.numeric_pending_style(target, false);
-        let edit = {
+        self.live_preview_dirty.set(false);
+        let (edit, had_live_preview) = {
             let tabs = self.tabs.borrow();
             let Some(session) = tabs
                 .active()
@@ -3121,7 +3491,10 @@ impl Workspace {
                 self.rebuild_inspector();
                 return;
             };
-            target.edit(session, pending.value, pending.point_x)
+            (
+                target.edit(session, pending.value, pending.point_x),
+                session.has_draft(),
+            )
         };
         let Some(old) = self.numeric_value(target) else {
             return;
@@ -3130,7 +3503,7 @@ impl Workspace {
             NumericTarget::Opacity { .. } => (old / 100.) as f32 == (pending.value / 100.) as f32,
             _ => old as f32 == pending.value as f32,
         };
-        if unchanged && pending.point_x.is_none() {
+        if unchanged && pending.point_x.is_none() && !had_live_preview {
             self.restore_numeric(target);
             return;
         }
@@ -3184,6 +3557,22 @@ impl Workspace {
         }
         self.clear_numeric_error(target);
         let revision = pending.revision;
+        let curve_in_place = match target {
+            NumericTarget::CurvePoint {
+                tab,
+                layer,
+                instance,
+                scope,
+                channel,
+                ..
+            } => Some((tab, layer, instance, scope, channel)),
+            _ => None,
+        };
+        let weak = Rc::downgrade(self);
+        let in_sync = Rc::new(Cell::new(true));
+        let in_sync_closure = in_sync.clone();
+        let applied = Rc::new(Cell::new(false));
+        let applied_closure = applied.clone();
         self.edit(
             move |session| {
                 if session.document.revision() != revision || !session.editable_target() {
@@ -3191,10 +3580,30 @@ impl Workspace {
                 }
                 target
                     .edit(session, pending.value, pending.point_x)?
-                    .apply(session)
+                    .apply(session)?;
+                applied_closure.set(true);
+                if !in_sync_closure.get() {
+                    if let Some((tab, layer, instance, scope, channel)) = curve_in_place {
+                        let weak = weak.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.sync_curve_numeric(target);
+                                ui.sync_curve_resets(tab, layer, instance, scope, channel);
+                            }
+                        });
+                    }
+                }
+                Ok(())
             },
-            true,
+            curve_in_place.is_none(),
         );
+        in_sync.set(false);
+        if applied.get() {
+            if let Some((tab, layer, instance, scope, channel)) = curve_in_place {
+                self.sync_curve_numeric(target);
+                self.sync_curve_resets(tab, layer, instance, scope, channel);
+            }
+        }
     }
 }
 pub(super) fn heading(text: &str) -> gtk::Label {

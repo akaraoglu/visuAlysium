@@ -6,7 +6,9 @@ mod numerics;
 mod pointwise;
 pub(crate) mod spatial;
 pub(crate) use numerics::Prepared;
+pub use numerics::{curve_spline_table, temperature_matrix};
 pub use pointwise::sample_curve;
+pub use spatial::reconstruction_inverse;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LevelChannel {

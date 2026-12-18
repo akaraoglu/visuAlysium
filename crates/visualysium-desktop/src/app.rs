@@ -6,6 +6,7 @@ pub const STYLE_RESOURCE: &str = "/io/github/visualysium/Visualysium/style.css";
 
 pub(crate) const THEME_CLASSES: [&str; 4] =
     ["theme-dark", "theme-gray", "theme-light", "theme-system"];
+pub(crate) const DEFAULT_THEME: usize = 3;
 
 const ROLES: [&str; 21] = [
     "stage",
@@ -33,16 +34,16 @@ const ROLES: [&str; 21] = [
 
 const CUSTOM_PALETTES: [[&str; 16]; 3] = [
     [
-        "#141618", "#1B1D20", "#24272B", "#2C3035", "#F2F4F6", "#BCC4CD", "#454C55", "#7D8793",
-        "#30445E", "#F2F4F6", "#94BFFF", "#A9CAFF", "#94BFFF", "#141618", "#FFAEAA", "#A6DAB8",
+        "#141618", "#1B1D20", "#24272B", "#2C3035", "#F2F4F6", "#BCC4CD", "#454C55", "#818C98",
+        "#334558", "#F2F4F6", "#97B6D1", "#B7D6F2", "#90B1CE", "#141618", "#FFAEAA", "#A6DAB8",
     ],
     [
-        "#2B2C2E", "#333537", "#3C3E40", "#46484B", "#F4F4F4", "#D0D2D4", "#626568", "#A1A5AB",
-        "#46566B", "#F4F4F4", "#B1D0FF", "#B1D0FF", "#B1D0FF", "#20262D", "#FFBDBA", "#B6E6C5",
+        "#2B2C2E", "#333537", "#3C3E40", "#46484B", "#F4F4F4", "#D0D2D4", "#626568", "#A6ACB2",
+        "#49596A", "#F4F4F4", "#B2C9DE", "#C7E1F6", "#AFCBE4", "#20262D", "#FFBDBA", "#B6E6C5",
     ],
     [
-        "#DCE0E4", "#EBEEF1", "#F4F6F8", "#FFFFFF", "#20262D", "#515D69", "#C9D0D8", "#727D89",
-        "#DCE9FA", "#20262D", "#174F94", "#174F94", "#174F94", "#FFFFFF", "#9D2929", "#226344",
+        "#DCE0E4", "#EBEEF1", "#F4F6F8", "#FFFFFF", "#20262D", "#515D69", "#C9D0D8", "#606D7B",
+        "#DCE8F2", "#20262D", "#365E83", "#204F7B", "#345D80", "#FFFFFF", "#9D2929", "#226344",
     ],
 ];
 
@@ -142,25 +143,71 @@ fn contrast_ratio(foreground: gtk::gdk::RGBA, background: gtk::gdk::RGBA) -> f32
     (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
 }
 
+fn composite_over(fg: gtk::gdk::RGBA, bg: gtk::gdk::RGBA) -> gtk::gdk::RGBA {
+    let a = fg.alpha().clamp(0., 1.);
+    gtk::gdk::RGBA::new(
+        fg.red() * a + bg.red() * (1. - a),
+        fg.green() * a + bg.green() * (1. - a),
+        fg.blue() * a + bg.blue() * (1. - a),
+        1.,
+    )
+}
+
 fn system_contrast(
     colors: &mut [&'static str; 21],
     dark: bool,
     native: impl Fn(&str) -> Option<gtk::gdk::RGBA>,
 ) {
     let custom = CUSTOM_PALETTES[if dark { 0 } else { 2 }];
-    let resolve = |value: &str| match value.strip_prefix('@') {
-        Some(name) => native(name),
-        None => gtk::gdk::RGBA::parse(value).ok(),
+    let base_bg = native("window_bg_color")
+        .filter(|c| c.alpha() == 1.)
+        .unwrap_or_else(|| gtk::gdk::RGBA::parse(custom[1]).unwrap());
+    let resolve = |value: &str| -> Option<gtk::gdk::RGBA> {
+        if let Some(inner) = value
+            .strip_prefix("alpha(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let (color_expr, factor_str) = inner.split_once(',')?;
+            let factor = factor_str.trim().parse::<f32>().ok()?.clamp(0., 1.);
+            let c = match color_expr.trim().strip_prefix('@') {
+                Some(name) => native(name)?,
+                None => gtk::gdk::RGBA::parse(color_expr.trim()).ok()?,
+            };
+            return Some(gtk::gdk::RGBA::new(
+                c.red(),
+                c.green(),
+                c.blue(),
+                c.alpha() * factor,
+            ));
+        }
+        match value.strip_prefix('@') {
+            Some(name) => native(name),
+            None => gtk::gdk::RGBA::parse(value).ok(),
+        }
+    };
+    let resolve_surface = |value: &str| -> Option<gtk::gdk::RGBA> {
+        let c = resolve(value)?;
+        Some(if c.alpha() < 1. {
+            composite_over(c, base_bg)
+        } else {
+            c
+        })
     };
     let passes = |ink, fill, threshold| {
         resolve(ink)
-            .zip(resolve(fill))
-            .is_some_and(|(ink, fill)| fill.alpha() == 1. && contrast_ratio(ink, fill) >= threshold)
+            .zip(resolve_surface(fill))
+            .is_some_and(|(ink, fill)| contrast_ratio(ink, fill) >= threshold)
     };
-    for (fill, ink, fallback_ink) in [(0, 16, 4), (2, 17, 4), (3, 4, 4), (8, 9, 9), (12, 13, 13)] {
-        if !passes(colors[ink], colors[fill], 4.5) {
+    for (fill, ink, fallback_ink, threshold) in [
+        (0, 16, 4, 4.5),
+        (2, 17, 4, 4.5),
+        (3, 4, 4, 4.5),
+        (8, 9, 9, 4.5),
+        (12, 13, 13, 3.0),
+    ] {
+        if !passes(colors[ink], colors[fill], threshold) {
             colors[ink] = custom[fallback_ink];
-            if !passes(colors[ink], colors[fill], 4.5) {
+            if !passes(colors[ink], colors[fill], threshold) {
                 colors[fill] = custom[fill];
             }
         }
@@ -214,17 +261,22 @@ fn resolved_palette_css(
     dark: bool,
     native: impl Fn(&str) -> Option<gtk::gdk::RGBA>,
 ) -> String {
+    let card_token = if native("card_bg_color").is_some() {
+        "@card_bg_color"
+    } else {
+        "@window_bg_color"
+    };
     let mut colors = [
         "@view_bg_color",
         "@window_bg_color",
         "@headerbar_bg_color",
-        "@window_bg_color",
+        card_token,
         "@window_fg_color",
-        "@window_fg_color",
+        "alpha(@window_fg_color, 0.68)",
         "@borders",
+        "alpha(@window_fg_color, 0.18)",
+        "alpha(@accent_bg_color, 0.20)",
         "@window_fg_color",
-        "@accent_bg_color",
-        "@accent_fg_color",
         "@accent_color",
         "@accent_color",
         "@accent_bg_color",
@@ -233,9 +285,9 @@ fn resolved_palette_css(
         "@success_color",
         "@view_fg_color",
         "@headerbar_fg_color",
-        "@accent_fg_color",
-        "@accent_fg_color",
-        "rgba(0, 0, 0, .24)",
+        "@accent_color",
+        "@accent_color",
+        "rgba(0, 0, 0, .14)",
     ];
     if high_contrast_override(native_contrast, legacy) {
         let (base, ink) = match legacy {
@@ -281,7 +333,7 @@ pub fn application() -> adw::Application {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        refresh_palette(0);
+        refresh_palette(DEFAULT_THEME);
     });
     application.connect_open(|app, files, _| {
         let window = app
@@ -384,8 +436,57 @@ mod tests {
                     "{css}"
                 );
             }
-            assert!(css.contains("@define-color v_card @window_bg_color;"));
+            assert!(css.contains("@define-color v_card @card_bg_color;"));
         }
+    }
+
+    #[test]
+    fn system_palette_preserves_native_adwaita_light_and_dark_tokens() {
+        let parse = |s: &str| gtk::gdk::RGBA::parse(s).ok();
+        // Realistic Adwaita Light native colors
+        let light_css = resolved_palette_css(3, false, None, false, |name| match name {
+            "window_bg_color" => parse("#fafafa"),
+            "window_fg_color" => parse("#242424"),
+            "view_bg_color" => parse("#ffffff"),
+            "view_fg_color" => parse("#242424"),
+            "headerbar_bg_color" => parse("#ffffff"),
+            "headerbar_fg_color" => parse("#242424"),
+            "card_bg_color" => parse("#ffffff"),
+            "accent_bg_color" => parse("#3584e4"),
+            "accent_fg_color" => parse("#ffffff"),
+            "accent_color" => parse("#1c71d8"),
+            "error_color" => parse("#c01c28"),
+            "success_color" => parse("#1b8553"),
+            "borders" => parse("rgba(0, 0, 0, 0.12)"),
+            _ => None,
+        });
+        assert!(light_css.contains("@define-color v_window @window_bg_color;"));
+        assert!(light_css.contains("@define-color v_card @card_bg_color;"));
+        assert!(light_css.contains("@define-color v_selected alpha(@accent_bg_color, 0.20);"));
+        assert!(light_css.contains("@define-color v_primary @accent_bg_color;"));
+        assert!(light_css.contains("@define-color v_dock @headerbar_bg_color;"));
+
+        // Realistic Adwaita Dark native colors (translucent card_bg_color!)
+        let dark_css = resolved_palette_css(3, false, None, true, |name| match name {
+            "window_bg_color" => parse("#242424"),
+            "window_fg_color" => parse("#ffffff"),
+            "view_bg_color" => parse("#1e1e1e"),
+            "view_fg_color" => parse("#ffffff"),
+            "headerbar_bg_color" => parse("#303030"),
+            "headerbar_fg_color" => parse("#ffffff"),
+            "card_bg_color" => parse("rgba(255, 255, 255, 0.08)"),
+            "accent_bg_color" => parse("#3584e4"),
+            "accent_fg_color" => parse("#ffffff"),
+            "accent_color" => parse("#78aeed"),
+            "error_color" => parse("#ff7b63"),
+            "success_color" => parse("#8ff0a4"),
+            "borders" => parse("rgba(255, 255, 255, 0.15)"),
+            _ => None,
+        });
+        assert!(dark_css.contains("@define-color v_window @window_bg_color;"));
+        assert!(dark_css.contains("@define-color v_card @card_bg_color;"));
+        assert!(dark_css.contains("@define-color v_selected alpha(@accent_bg_color, 0.20);"));
+        assert!(dark_css.contains("@define-color v_dock @headerbar_bg_color;"));
     }
 
     #[test]

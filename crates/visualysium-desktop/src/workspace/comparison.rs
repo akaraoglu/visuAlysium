@@ -420,32 +420,184 @@ pub(super) fn action_spacer() -> gtk::Box {
     gtk::Box::builder().hexpand(true).build()
 }
 
+#[cfg(test)]
 fn show_back_caption(strip: i32, caption: i32, link: i32) -> bool {
     strip >= caption + link + 3 * 32 + 8
+}
+
+fn overlay_direction_icon(right_to_left: bool) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::builder()
+        .content_width(28)
+        .content_height(16)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_can_target(false);
+    icon.set_draw_func(move |area, cr, width, height| {
+        let color = area.color();
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let r = 2.0;
+        let frame = |x: f64, y: f64, fw: f64, fh: f64| {
+            cr.new_sub_path();
+            cr.arc(x + fw - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+            cr.arc(x + fw - r, y + fh - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+            cr.arc(
+                x + r,
+                y + fh - r,
+                r,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                x + r,
+                y + r,
+                r,
+                std::f64::consts::PI,
+                1.5 * std::f64::consts::PI,
+            );
+            cr.close_path();
+        };
+        let fw = 10.5;
+        let fh = (h - 4.0).max(8.0);
+        let y = (h - fh) / 2.0;
+        let lx = 1.5;
+        let rx = (w - fw - 1.5).max(lx + fw + 2.0);
+        let dest_x = if right_to_left { lx } else { rx };
+        let src_x = if right_to_left { rx } else { lx };
+
+        // Destination pane receives translucent fill to show active overlay target.
+        frame(dest_x, y, fw, fh);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.28,
+        );
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.92,
+        );
+        cr.set_line_width(1.35);
+        let _ = cr.stroke();
+
+        // Source pane outline.
+        frame(src_x, y, fw, fh);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.58,
+        );
+        cr.set_line_width(1.2);
+        let _ = cr.stroke();
+
+        // Bold directional arrow across the two frames.
+        let cy = h / 2.0;
+        let (x0, x1) = if right_to_left {
+            (src_x + fw * 0.48, dest_x + fw * 0.48)
+        } else {
+            (src_x + fw * 0.52, dest_x + fw * 0.52)
+        };
+        let dir = if x1 > x0 { 1.0 } else { -1.0 };
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.set_line_width(1.75);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.move_to(x0, cy);
+        cr.line_to(x1, cy);
+        let _ = cr.stroke();
+
+        cr.move_to(x1 - dir * 3.6, cy - 3.2);
+        cr.line_to(x1, cy);
+        cr.line_to(x1 - dir * 3.6, cy + 3.2);
+        let _ = cr.stroke();
+    });
+    icon
+}
+
+fn overlay_button_content(right_to_left: bool, text: &str) -> gtk::Box {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    content.set_halign(gtk::Align::Center);
+    content.set_valign(gtk::Align::Center);
+    content.append(&overlay_direction_icon(right_to_left));
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("comparison-overlay-label");
+    content.append(&label);
+    content
+}
+
+fn opacity_glyph() -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::builder()
+        .content_width(14)
+        .content_height(14)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_can_target(false);
+    icon.set_draw_func(|area, cr, width, height| {
+        let color = area.color();
+        let cx = f64::from(width) / 2.0;
+        let cy = f64::from(height) / 2.0;
+        let r = (cx.min(cy) - 1.5).max(3.0);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.9,
+        );
+        cr.set_line_width(1.3);
+        cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        // Half-filled semicircle suggesting opacity/alpha blending.
+        cr.arc(
+            cx,
+            cy,
+            r - 0.6,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+        );
+        cr.close_path();
+        let _ = cr.fill();
+    });
+    icon
 }
 pub(super) struct Comparison {
     pub root: gtk::Box,
     pub panes: [Pane; 4],
     grid: gtk::Grid,
     pub topbar: gtk::Box,
-    back: gtk::Button,
+    pub back: gtk::Button,
+    pub back_label: gtk::Label,
     targets: gtk::Box,
     hud: gtk::Box,
-    linked: gtk::CheckButton,
-    names: gtk::CheckButton,
-    smoothing: gtk::CheckButton,
-    details: gtk::CheckButton,
-    histogram: gtk::CheckButton,
-    pub(super) percent: gtk::SpinButton,
+    linked: gtk::ToggleButton,
+    pub names: gtk::ToggleButton,
+    pub smoothing: gtk::ToggleButton,
+    pub details: gtk::ToggleButton,
+    pub histogram: gtk::ToggleButton,
+    pub(super) percent: stepper::CenteredStepper,
     syncing: Cell<bool>,
     temporary_single: Cell<bool>,
+    quick_overlay: Cell<bool>,
+    quick_overlay_saved: Cell<Option<(bool, bool)>>,
+    quick_overlay_release_source: RefCell<Option<glib::SourceId>>,
     overlay: gtk::ToggleButton,
     overlay_reverse: gtk::ToggleButton,
     overlay_divider: gtk::Separator,
     overlay_group: gtk::Box,
+    opacity_menu: gtk::MenuButton,
+    opacity_menu_label: gtk::Label,
     opacity: gtk::Scale,
     opacity_value: gtk::Label,
-    count: Cell<usize>,
+    pub count: Cell<usize>,
+    pub entry_origin: Cell<&'static str>,
     pub(super) fullscreen: Cell<bool>,
     layout: Cell<(usize, bool, usize)>,
     drag: RefCell<Option<Drag>>,
@@ -481,10 +633,11 @@ impl Comparison {
         back.set_tooltip_text(Some("Back to Browser"));
         back.set_widget_name("comparison-return");
         tools.append(&action_spacer());
-        let linked = gtk::CheckButton::with_label("Link views");
+        let linked = gtk::ToggleButton::with_label("Link views");
+        linked.add_css_class("flat");
+        linked.add_css_class("bar-toggle");
         linked.set_active(true);
         linked.set_widget_name("comparison-linked");
-        tools.append(&linked);
         linked.update_property(&[gtk::accessible::Property::Label("Link views")]);
         let help = "Link zoom and pan · hold Ctrl to operate on one image · View only; does not do pixel alignment";
         linked.set_tooltip_text(Some(help));
@@ -496,39 +649,52 @@ impl Comparison {
             button.set_tooltip_text(Some(&format!("Select image {slot}")));
             targets.append(&button);
         }
-        let names = gtk::CheckButton::with_label("Filenames");
+        let names = gtk::ToggleButton::with_label("Filenames");
+        names.add_css_class("flat");
+        names.add_css_class("bar-toggle");
         names.set_active(true);
-        let details = gtk::CheckButton::with_label("EXIF");
+        let details = gtk::ToggleButton::with_label("EXIF");
+        details.add_css_class("flat");
+        details.add_css_class("bar-toggle");
         details.set_tooltip_text(Some("Show EXIF and image facts"));
-        let histogram = gtk::CheckButton::with_label("Histogram");
-        let smoothing = gtk::CheckButton::with_label("Smoothing");
+        let histogram = gtk::ToggleButton::with_label("Histogram");
+        histogram.add_css_class("flat");
+        histogram.add_css_class("bar-toggle");
+        let smoothing = gtk::ToggleButton::with_label("Smoothing");
+        smoothing.add_css_class("flat");
+        smoothing.add_css_class("bar-toggle");
         smoothing.set_tooltip_text(Some("Smooth preview interpolation"));
         smoothing.set_active(true);
-        let overlay = gtk::ToggleButton::with_label("R→L");
+
+        // Centered comparison tools: R→L (left) | L→R (right) + compact Opacity menu + Link views.
+        let overlay = gtk::ToggleButton::new();
+        overlay.set_child(Some(&overlay_button_content(true, "R → L")));
+        overlay.add_css_class("comparison-overlay-btn");
         overlay.set_widget_name("comparison-overlay-right");
         overlay.set_tooltip_text(Some(
-            "Overlay the right image on the left image; no pixel alignment",
+            "Overlay right image onto left pane (hold Ctrl+Tab for quick check); no pixel alignment",
         ));
         overlay.update_property(&[gtk::accessible::Property::Label("Right over left")]);
-        let overlay_reverse = gtk::ToggleButton::with_label("L→R");
+
+        let overlay_reverse = gtk::ToggleButton::new();
+        overlay_reverse.set_child(Some(&overlay_button_content(false, "L → R")));
+        overlay_reverse.add_css_class("comparison-overlay-btn");
         overlay_reverse.set_widget_name("comparison-overlay-left");
         overlay_reverse.set_tooltip_text(Some(
-            "Overlay the left image on the right image; no pixel alignment",
+            "Overlay left image onto right pane; no pixel alignment",
         ));
         overlay_reverse.update_property(&[gtk::accessible::Property::Label("Left over right")]);
+
         let directions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         directions.add_css_class("linked");
-        directions.append(&overlay_reverse);
+        directions.add_css_class("comparison-overlay-directions");
+        // R→L on the left, L→R on the right.
         directions.append(&overlay);
-        let overlay_divider = gtk::Separator::new(gtk::Orientation::Vertical);
-        tools.append(&overlay_divider);
-        let overlay_group = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        overlay_group.set_widget_name("comparison-overlay-group");
-        overlay_group.append(&directions);
-        overlay_group.append(&gtk::Label::new(Some("Overlay Opacity")));
+        directions.append(&overlay_reverse);
+
         let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
         opacity.set_widget_name("comparison-overlay-opacity");
-        opacity.set_width_request(96);
+        opacity.set_width_request(164);
         opacity.set_value(100.);
         opacity.set_draw_value(false);
         opacity.set_sensitive(false);
@@ -547,44 +713,82 @@ impl Comparison {
                 }
             }
         }
-        overlay_group.append(&opacity);
         let opacity_value = gtk::Label::new(Some("100%"));
         opacity_value.set_widget_name("comparison-overlay-opacity-value");
         opacity_value.set_width_chars(4);
-        overlay_group.append(&opacity_value);
-        tools.append(&overlay_group);
-        tools.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        for (name, check) in [
-            ("comparison-filenames", &names),
-            ("comparison-histogram", &histogram),
-            ("comparison-exif", &details),
-            ("comparison-smoothing", &smoothing),
-        ] {
-            check.set_widget_name(name);
-            tools.append(check);
+        opacity_value.set_xalign(1.);
+
+        let opacity_popover_body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        opacity_popover_body.add_css_class("comparison-opacity-popover");
+        let opacity_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let opacity_title = gtk::Label::new(Some("Overlay Opacity"));
+        opacity_title.add_css_class("heading");
+        opacity_title.set_hexpand(true);
+        opacity_title.set_xalign(0.);
+        opacity_header.append(&opacity_title);
+        opacity_header.append(&opacity_value);
+        opacity_popover_body.append(&opacity_header);
+        opacity_popover_body.append(&opacity);
+        let presets = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        presets.set_homogeneous(true);
+        for pct in [25, 50, 75, 100] {
+            let btn = gtk::Button::with_label(&format!("{pct}%"));
+            btn.add_css_class("flat");
+            btn.add_css_class("comparison-opacity-preset");
+            let scale_weak = opacity.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(scale) = scale_weak.upgrade() {
+                    scale.set_value(f64::from(pct));
+                }
+            });
+            presets.append(&btn);
         }
-        let settings = scrollable_row(&tools, "comparison-topbar");
+        opacity_popover_body.append(&presets);
+        let opacity_popover = gtk::Popover::builder().child(&opacity_popover_body).build();
+        opacity_popover.set_widget_name("comparison-overlay-opacity-popover");
+
+        let opacity_menu_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        opacity_menu_content.set_valign(gtk::Align::Center);
+        opacity_menu_content.append(&opacity_glyph());
+        let opacity_menu_label = gtk::Label::new(Some("100%"));
+        opacity_menu_label.set_widget_name("comparison-overlay-opacity-button-label");
+        opacity_menu_label.add_css_class("numeric");
+        opacity_menu_content.append(&opacity_menu_label);
+        opacity_menu_content.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+
+        let opacity_menu = gtk::MenuButton::builder()
+            .child(&opacity_menu_content)
+            .popover(&opacity_popover)
+            .tooltip_text("Overlay opacity")
+            .sensitive(false)
+            .build();
+        opacity_menu.set_widget_name("comparison-overlay-opacity-menu");
+        opacity_menu.add_css_class("flat");
+        opacity_menu.add_css_class("comparison-opacity-menu");
+        opacity_menu.update_property(&[gtk::accessible::Property::Label("Overlay opacity")]);
+
+        let overlay_group = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        overlay_group.set_widget_name("comparison-overlay-group");
+        overlay_group.append(&directions);
+        overlay_group.append(&opacity_menu);
+
+        let overlay_divider = gtk::Separator::new(gtk::Orientation::Vertical);
+        let center_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        center_tools.set_widget_name("comparison-tools-center");
+        center_tools.append(&overlay_group);
+        center_tools.append(&overlay_divider);
+        center_tools.append(&linked);
+        names.set_widget_name("comparison-filenames");
+        histogram.set_widget_name("comparison-histogram");
+        details.set_widget_name("comparison-exif");
+        smoothing.set_widget_name("comparison-smoothing");
+        let settings = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         settings.set_widget_name("comparison-settings");
-        let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        topbar.set_widget_name("comparison-topbar");
-        topbar.append(&back);
+        settings.append(&center_tools);
+        let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        topbar.set_widget_name("comparison-tools-scroller");
         topbar.append(&settings);
-        let scroll = settings.first_child().unwrap().next_sibling().unwrap();
-        let scroll = scroll.downcast::<gtk::ScrolledWindow>().unwrap();
-        let strip = topbar.downgrade();
-        let link = linked.downgrade();
-        scroll.hadjustment().connect_changed(move |_| {
-            if let (Some(strip), Some(link)) = (strip.upgrade(), link.upgrade()) {
-                let caption = back_label
-                    .create_pango_layout(Some(&back_label.text()))
-                    .pixel_size()
-                    .0;
-                let (link, _, _, _) = link.measure(gtk::Orientation::Horizontal, -1);
-                back_label.set_visible(show_back_caption(strip.width(), caption, link));
-            }
-        });
-        topbar.add_css_class("secondary-action-bar");
-        topbar.set_visible(false);
+        let _ = tools;
         let grid = gtk::Grid::builder()
             .column_homogeneous(true)
             .row_homogeneous(true)
@@ -610,6 +814,10 @@ impl Comparison {
             let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             heading.add_css_class("comparison-heading");
             heading.set_widget_name(&format!("comparison-pane-{}-heading", side + 1));
+            let letter = gtk::Label::new(Some(["A", "B", "C", "D"][side]));
+            letter.set_widget_name(&format!("comparison-pane-{}-letter", side + 1));
+            letter.add_css_class("comparison-letter-badge");
+            heading.append(&letter);
             label.set_hexpand(true);
             heading.append(&label);
             pane.append(&heading);
@@ -674,24 +882,15 @@ impl Comparison {
         shelf.add_css_class("comparison-hud");
         shelf.set_halign(gtk::Align::Center);
         shelf.append(&targets);
-        let percent = gtk::SpinButton::with_range(1., 6400., 1.);
+        let percent = stepper::CenteredStepper::with_suffix(1., 6400., 1., "%");
+        percent.set_digits(0);
+        percent.set_width_chars(4);
         percent.set_widget_name("comparison-percent");
         percent.set_value(100.);
-        percent.update_property(&[gtk::accessible::Property::Label(
-            "Active image zoom percent",
-        )]);
-        shelf.append(&percent);
-        shelf.append(&gtk::Label::new(Some("%")));
-        // Keep one native percentage model and its accessible −/+ pair.
-        let mut child = percent.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if widget.has_css_class("down") {
-                widget.set_widget_name("comparison-out");
-            } else if widget.has_css_class("up") {
-                widget.set_widget_name("comparison-in");
-            }
-        }
+        percent.set_accessible_label("Active image zoom percent");
+        percent.dec_button().set_widget_name("comparison-out");
+        percent.inc_button().set_widget_name("comparison-in");
+        shelf.append(percent.root());
         shelf.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         for (name, text) in [
             ("fit", "Fit"),
@@ -714,6 +913,7 @@ impl Comparison {
             grid,
             topbar,
             back,
+            back_label,
             targets,
             hud: shelf,
             linked,
@@ -724,13 +924,19 @@ impl Comparison {
             percent,
             syncing: Cell::new(false),
             temporary_single: Cell::new(false),
+            quick_overlay: Cell::new(false),
+            quick_overlay_saved: Cell::new(None),
+            quick_overlay_release_source: RefCell::new(None),
             overlay,
             overlay_reverse,
             overlay_divider,
             overlay_group,
+            opacity_menu,
+            opacity_menu_label,
             opacity,
             opacity_value,
             count: Cell::new(2),
+            entry_origin: Cell::new("browser"),
             fullscreen: Cell::new(false),
             layout: Cell::new((0, false, 0)),
             drag: RefCell::new(None),
@@ -1067,6 +1273,9 @@ impl Workspace {
                     if ui.comparison.syncing.get() {
                         return;
                     }
+                    ui.cancel_comparison_quick_overlay_timer();
+                    ui.comparison.quick_overlay.set(false);
+                    ui.comparison.quick_overlay_saved.set(None);
                     if ui.comparison.count.get() != 2 {
                         ui.reset_comparison_overlay();
                         return;
@@ -1089,6 +1298,7 @@ impl Workspace {
                 }
                 let text = format!("{:.0}%", scale.value());
                 ui.comparison.opacity_value.set_text(&text);
+                ui.comparison.opacity_menu_label.set_text(&text);
                 scale.update_property(&[gtk::accessible::Property::ValueText(&text)]);
                 if !ui.comparison.syncing.get() {
                     ui.sync_comparison();
@@ -1128,33 +1338,96 @@ impl Workspace {
             _ => {}
         }
     }
-    pub(super) fn compare_selected(self: &Rc<Self>) {
-        let paths = self.browser.selected_images();
+    pub(super) fn comparison_member_paths(&self) -> Vec<PathBuf> {
+        let count = self.comparison.count.get().min(4);
+        (0..count)
+            .filter_map(|i| self.comparison.panes[i].state.borrow().path.clone())
+            .collect()
+    }
+
+    pub(super) fn comparison_active_path(&self) -> Option<PathBuf> {
+        let active = self.comparison.active.get().min(3);
+        self.comparison.panes[active]
+            .state
+            .borrow()
+            .path
+            .clone()
+            .or_else(|| self.comparison_member_paths().into_iter().next())
+    }
+
+    pub(super) fn compare_paths(self: &Rc<Self>, paths: Vec<PathBuf>, origin: &'static str) {
         if !(2..=4).contains(&paths.len()) {
             self.message("Select 2–4 files to compare. More than four are never truncated.");
             return;
         }
-        self.comparison_reset_interaction();
-        self.comparison.count.set(paths.len());
-        self.comparison.active.set(0);
-        self.comparison.linked.set_active(true);
-        self.comparison.names.set_active(true);
-        self.comparison.details.set_active(false);
-        self.reset_notice();
-        self.comparison.histogram.set_active(false);
-        self.comparison.smoothing.set_active(true);
-        for pane in &self.comparison.panes {
-            pane.state.borrow_mut().inspection = Inspection::default();
+        let already_comparing = self.is_compare();
+        let current = self.comparison_member_paths();
+        if already_comparing && current == paths {
+            self.sync_filmstrip();
+            return;
         }
-        for side in 0..4 {
-            if let Some(path) = paths.get(side) {
-                self.choose_comparison(side, path.clone());
-            } else {
-                self.reset_comparison_slot(side);
+        self.comparison_reset_interaction();
+        if !already_comparing {
+            self.comparison.entry_origin.set(origin);
+            self.comparison.active.set(0);
+            self.comparison.linked.set_active(true);
+            self.comparison.names.set_active(true);
+            self.comparison.details.set_active(false);
+            self.reset_notice();
+            self.comparison.histogram.set_active(false);
+            self.comparison.smoothing.set_active(true);
+            for pane in &self.comparison.panes {
+                pane.state.borrow_mut().inspection = Inspection::default();
+            }
+        } else {
+            self.reset_comparison_overlay();
+            self.reset_notice();
+            if self.comparison.active.get() >= paths.len() {
+                self.comparison.active.set(0);
             }
         }
-        self.set_mode("compare");
+        self.comparison.count.set(paths.len());
+        for side in 0..4 {
+            let existing = self.comparison.panes[side].state.borrow().path.clone();
+            match paths.get(side) {
+                Some(path) if already_comparing && existing.as_ref() == Some(path) => {}
+                Some(path) => self.choose_comparison(side, path.clone()),
+                None => self.reset_comparison_slot(side),
+            }
+        }
+        if !already_comparing {
+            self.set_mode("compare");
+        }
         self.sync_comparison();
+        self.sync_filmstrip();
+    }
+
+    pub(super) fn compare_selected(self: &Rc<Self>) {
+        if self.is_browser() {
+            let paths = self.browser.selected_images();
+            self.compare_paths(paths, "browser");
+            return;
+        }
+        let paths = self.film_selected_paths();
+        if !(2..=4).contains(&paths.len()) {
+            self.message("Select 2–4 photos in the filmstrip to compare.");
+            return;
+        }
+        if self.is_compare() && self.comparison_member_paths() == paths {
+            let target = self
+                .comparison_active_path()
+                .unwrap_or_else(|| paths[0].clone());
+            self.isolate_film_photo(target);
+            return;
+        }
+        let origin = if self.is_compare() {
+            self.comparison.entry_origin.get()
+        } else if self.viewer.get() {
+            "viewer"
+        } else {
+            "edit"
+        };
+        self.compare_paths(paths, origin);
     }
     fn choose_comparison(self: &Rc<Self>, side: usize, path: PathBuf) {
         self.reset_comparison_overlay();
@@ -1282,46 +1555,58 @@ impl Workspace {
                         .set(self.comparison.panes[i].size.get());
                 }
             }
-            {
+            let changed = {
                 let mut state = self.comparison.panes[i].state.borrow_mut();
-                match change {
-                    Change::Zoom(_, anchor) => state.inspection.zoom(zoom, anchor, geometry),
-                    Change::Preset(scale) => {
-                        let factor = scale / state.inspection.scale;
-                        state.inspection.zoom(factor, [0.5; 2], geometry);
+                if matches!(change, Change::Pan(_))
+                    && (state.inspection.fitted
+                        || !state
+                            .view
+                            .can_pan(geometry.image, geometry.viewport, geometry.gtk))
+                {
+                    false
+                } else {
+                    match change {
+                        Change::Zoom(_, anchor) => state.inspection.zoom(zoom, anchor, geometry),
+                        Change::Preset(scale) => {
+                            let factor = scale / state.inspection.scale;
+                            state.inspection.zoom(factor, [0.5; 2], geometry);
+                        }
+                        Change::Pan(_) => state.inspection.pan(delta, geometry),
+                        Change::Fit => {
+                            state.inspection = Inspection::fit(geometry);
+                        }
+                        Change::Actual => {
+                            state.inspection.scale = 1.;
+                            state.inspection.fitted = false;
+                            state.inspection.actual = true;
+                        }
+                        Change::Align => {
+                            state.inspection.center = active.center;
+                            state.inspection.clamp(geometry);
+                        }
                     }
-                    Change::Pan(_) => state.inspection.pan(delta, geometry),
-                    Change::Fit => {
-                        state.inspection = Inspection::fit(geometry);
+                    if !state.inspection.fitted {
+                        if let Some(view) = state
+                            .viewing
+                            .as_ref()
+                            .filter(|view| view.source.camera_preview)
+                        {
+                            let limit = f64::from(view.fit.width().max(view.fit.height()))
+                                / f64::from(geometry.image[0].max(geometry.image[1]));
+                            state.inspection.scale = state.inspection.scale.min(limit);
+                            state.inspection.clamp(geometry);
+                        }
                     }
-                    Change::Actual => {
-                        state.inspection.scale = 1.;
-                        state.inspection.fitted = false;
-                        state.inspection.actual = true;
+                    state.view = state.inspection.view(geometry, state.view.epoch + 1);
+                    if state.snapshot.is_none() {
+                        state.shown_view = state.view;
                     }
-                    Change::Align => {
-                        state.inspection.center = active.center;
-                        state.inspection.clamp(geometry);
-                    }
+                    true
                 }
-                if !state.inspection.fitted {
-                    if let Some(view) = state
-                        .viewing
-                        .as_ref()
-                        .filter(|view| view.source.camera_preview)
-                    {
-                        let limit = f64::from(view.fit.width().max(view.fit.height()))
-                            / f64::from(geometry.image[0].max(geometry.image[1]));
-                        state.inspection.scale = state.inspection.scale.min(limit);
-                        state.inspection.clamp(geometry);
-                    }
-                }
-                state.view = state.inspection.view(geometry, state.view.epoch + 1);
-                if state.snapshot.is_none() {
-                    state.shown_view = state.view;
-                }
+            };
+            if changed {
+                self.schedule_comparison(i, false);
             }
-            self.schedule_comparison(i, false);
         }
         self.sync_comparison();
     }
@@ -1854,21 +2139,27 @@ impl Workspace {
             .percent
             .set_value(comparison.panes[side].state.borrow().inspection.scale * 100.);
         comparison.syncing.set(false);
-        if self.pages.visible_child_name().as_deref() == Some("compare") {
+        if self.is_compare() {
             for (id, action) in self.actions.borrow().iter() {
                 match id.as_str() {
                     "properties" => action.set_state(&comparison.details.is_active().to_variant()),
                     "histogram" => action.set_state(&comparison.histogram.is_active().to_variant()),
+                    "smoothing" => action.set_state(&comparison.smoothing.is_active().to_variant()),
                     _ => {}
                 }
             }
         }
         let overlay_on = has_pair && comparison.overlay_active();
         let overlay_ready = overlay_on && comparison.overlay_ready();
-        if comparison.opacity.has_focus() && !overlay_ready {
-            comparison.overlay_reverse.grab_focus();
+        if (comparison.opacity.has_focus() || comparison.opacity_menu.has_focus()) && !overlay_ready
+        {
+            comparison.overlay.grab_focus();
+        }
+        if !overlay_ready {
+            comparison.opacity_menu.popdown();
         }
         comparison.opacity.set_sensitive(overlay_ready);
+        comparison.opacity_menu.set_sensitive(overlay_ready);
         if overlay_ready {
             let rtl = comparison.grid.direction() == gtk::TextDirection::Rtl;
             let (destination, source) =
@@ -1895,11 +2186,89 @@ impl Workspace {
                 );
             }
         }
-        if self.pages.visible_child_name().as_deref() == Some("compare") {
+        if self.is_compare() {
             self.status.set_text(&self.comparison_status());
         }
     }
+    fn cancel_comparison_quick_overlay_timer(&self) {
+        if let Some(source) = self
+            .comparison
+            .quick_overlay_release_source
+            .borrow_mut()
+            .take()
+        {
+            source.remove();
+        }
+    }
+
+    pub(super) fn has_comparison(&self) -> bool {
+        self.comparison.panes[0].state.borrow().path.is_some()
+    }
+
+    pub(super) fn comparison_quick_overlay_press(self: &Rc<Self>) {
+        self.cancel_comparison_quick_overlay_timer();
+        if self.comparison.count.get() != 2 {
+            return;
+        }
+        if self.comparison.quick_overlay.get() {
+            return;
+        }
+        let saved = (
+            self.comparison.overlay.is_active(),
+            self.comparison.overlay_reverse.is_active(),
+        );
+        self.comparison.quick_overlay_saved.set(Some(saved));
+        self.comparison.quick_overlay.set(true);
+        self.comparison.syncing.set(true);
+        self.comparison.overlay.set_active(true);
+        self.comparison.overlay_reverse.set_active(false);
+        self.comparison.syncing.set(false);
+        self.sync_comparison();
+    }
+
+    pub(super) fn comparison_quick_overlay_release_now(&self) {
+        self.cancel_comparison_quick_overlay_timer();
+        if !self.comparison.quick_overlay.replace(false) {
+            return;
+        }
+        let (prev_overlay, prev_reverse) = self
+            .comparison
+            .quick_overlay_saved
+            .take()
+            .unwrap_or((false, false));
+        self.comparison.syncing.set(true);
+        self.comparison.overlay.set_active(prev_overlay);
+        self.comparison.overlay_reverse.set_active(prev_reverse);
+        self.comparison.syncing.set(false);
+        self.sync_comparison();
+    }
+
+    pub(super) fn comparison_quick_overlay_tab_released(self: &Rc<Self>) {
+        if !self.comparison.quick_overlay.get() {
+            return;
+        }
+        self.cancel_comparison_quick_overlay_timer();
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(input::SYNTHETIC_KEY_REPEAT_WINDOW, move || {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.comparison
+                .quick_overlay_release_source
+                .borrow_mut()
+                .take();
+            ui.comparison_quick_overlay_release_now();
+        });
+        self.comparison
+            .quick_overlay_release_source
+            .borrow_mut()
+            .replace(source);
+    }
+
     fn reset_comparison_overlay(&self) {
+        self.cancel_comparison_quick_overlay_timer();
+        self.comparison.quick_overlay.set(false);
+        self.comparison.quick_overlay_saved.set(None);
         let comparison = &self.comparison;
         comparison.syncing.set(true);
         comparison.overlay.set_active(false);
@@ -1953,7 +2322,7 @@ impl Workspace {
         )
     }
     pub(super) fn comparison_pulse(self: &Rc<Self>) {
-        if self.pages.visible_child_name().as_deref() != Some("compare") {
+        if !self.is_compare() {
             return;
         }
         for side in 0..self.comparison.count.get() {
@@ -2099,6 +2468,12 @@ impl Workspace {
                 .set_active(!self.comparison.histogram.is_active());
             return;
         }
+        if id == "smoothing" {
+            self.comparison
+                .smoothing
+                .set_active(!self.comparison.smoothing.is_active());
+            return;
+        }
         if ["previous-image", "next-image"].contains(&id) {
             let count = self.comparison.count.get();
             let side = if id == "next-image" {
@@ -2142,6 +2517,7 @@ impl Workspace {
     }
     pub(super) fn comparison_reset_interaction(&self) {
         self.comparison.temporary_single.set(false);
+        self.comparison_quick_overlay_release_now();
         self.comparison_reset_drag();
     }
     fn comparison_reset_drag(&self) {
@@ -2149,6 +2525,10 @@ impl Workspace {
         self.sync_comparison();
     }
     pub(super) fn comparison_escape(self: &Rc<Self>) -> bool {
+        if self.comparison.quick_overlay.get() {
+            self.comparison_quick_overlay_release_now();
+            return true;
+        }
         let gesture = self.comparison.drag.borrow_mut().take();
         if let Some(d) = gesture {
             for i in 0..self.comparison.count.get() {
@@ -2167,6 +2547,12 @@ impl Workspace {
             self.comparison_fullscreen(false);
             return true;
         }
+        if self.comparison.entry_origin.get() == "viewer" {
+            if let Some(path) = self.comparison_active_path() {
+                self.isolate_film_photo(path);
+                return true;
+            }
+        }
         self.set_mode("browser");
         true
     }
@@ -2177,25 +2563,25 @@ impl Workspace {
         if let Some(host) = self.header.parent() {
             host.set_visible(!enabled);
         }
-        self.comparison
-            .topbar
-            .set_visible(!enabled && self.pages.visible_child_name().as_deref() == Some("compare"));
+        self.action_bar.set_visible(!enabled && self.is_compare());
         if enabled {
             self.window.fullscreen();
         } else {
             self.window.unfullscreen();
         }
+        self.sync_filmstrip();
         self.sync_comparison();
         self.comparison.panes[self.comparison.active.get()]
             .canvas
             .grab_focus();
     }
     pub(super) fn comparison_modifier_released(&self) {
+        self.comparison_quick_overlay_release_now();
         self.comparison_control_modifier(false);
     }
     pub(super) fn comparison_control_modifier(&self, down: bool) {
         self.comparison.temporary_single.set(down);
-        if self.pages.visible_child_name().as_deref() == Some("compare") {
+        if self.is_compare() {
             self.status.set_text(&self.comparison_status());
         }
     }
@@ -2276,6 +2662,7 @@ impl Workspace {
         };
         drop(state);
         self.sync_comparison();
+        self.sync_filmstrip();
     }
     pub(super) fn comparison_add_paths(self: &Rc<Self>, paths: Vec<PathBuf>) -> bool {
         let slots = (0..4)
@@ -2294,6 +2681,7 @@ impl Workspace {
         for (side, path) in slots.into_iter().zip(paths) {
             self.choose_comparison(side, path);
         }
+        self.sync_filmstrip();
         true
     }
 }

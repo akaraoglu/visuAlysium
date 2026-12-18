@@ -208,6 +208,9 @@ mod imp {
         pub wipe_horizontal: Cell<bool>,
         pub stamp: Cell<u64>,
         pub smoothing: Cell<bool>,
+        pub preview_transform: Cell<Option<([f64; 9], bool)>>,
+        pub preview_src_cache: RefCell<Option<super::PreviewSrcCache>>,
+        pub preview_warp_cache: RefCell<Option<super::PreviewWarpCache>>,
         pub(super) overlay: RefCell<Option<InspectionOverlay>>,
         pub(super) jobs: Rc<Jobs>,
     }
@@ -249,9 +252,21 @@ mod imp {
                     rect[2] as f32,
                     rect[3] as f32,
                 );
-                snapshot.push_clip(&bounds);
+                let preview_xform = self.preview_transform.get();
+                let clip_bounds = preview_xform.is_none_or(|(_, clip)| clip);
+                if clip_bounds {
+                    snapshot.push_clip(&bounds);
+                }
                 for y in (0..height as i32).step_by(16) {
                     for x in (0..width as i32).step_by(16) {
+                        if !clip_bounds
+                            && (x as f32 + 16. < bounds.x()
+                                || x as f32 > bounds.x() + bounds.width()
+                                || y as f32 + 16. < bounds.y()
+                                || y as f32 > bounds.y() + bounds.height())
+                        {
+                            continue;
+                        }
                         let v = if (x / 16 + y / 16) % 2 == 0 {
                             0.22
                         } else {
@@ -309,48 +324,103 @@ mod imp {
                         gtk::gsk::ScalingFilter::Nearest
                     };
                     let detail = texture_bounds(regions[0], texture);
-                    if let Some(fit) = self
-                        .fit_fallback
-                        .borrow()
-                        .as_ref()
-                        .filter(|_| regions[0].is_some())
-                    {
-                        let bounds_right = bounds.x() + bounds.width();
-                        let bounds_bottom = bounds.y() + bounds.height();
-                        let x = detail.x().clamp(bounds.x(), bounds_right);
-                        let y = detail.y().clamp(bounds.y(), bounds_bottom);
-                        let right = (detail.x() + detail.width()).clamp(x, bounds_right);
-                        let bottom = (detail.y() + detail.height()).clamp(y, bounds_bottom);
-                        for clip in [
-                            graphene::Rect::new(
-                                bounds.x(),
-                                bounds.y(),
-                                bounds.width(),
-                                y - bounds.y(),
-                            ),
-                            graphene::Rect::new(
-                                bounds.x(),
-                                bottom,
-                                bounds.width(),
-                                bounds_bottom - bottom,
-                            ),
-                            graphene::Rect::new(bounds.x(), y, x - bounds.x(), bottom - y),
-                            graphene::Rect::new(right, y, bounds_right - right, bottom - y),
-                        ] {
-                            if clip.width() > 0.0 && clip.height() > 0.0 {
-                                snapshot.push_clip(&clip);
-                                snapshot.append_scaled_texture(fit, filter, &bounds);
-                                snapshot.pop();
+                    let active_warp = preview_xform
+                        .filter(|(m, _)| !super::is_near_identity_homography(m))
+                        .and_then(|(m, _)| {
+                            let src_tex = if regions[0].is_some() {
+                                self.fit_fallback
+                                    .borrow()
+                                    .clone()
+                                    .unwrap_or_else(|| texture.clone())
+                            } else {
+                                texture.clone()
+                            };
+                            super::cached_warped_preview(
+                                &self.preview_src_cache,
+                                &self.preview_warp_cache,
+                                &src_tex,
+                                dimensions,
+                                m,
+                            )
+                        });
+                    if let Some(warped) = active_warp {
+                        snapshot.append_scaled_texture(&warped, filter, &bounds);
+                    } else {
+                        if let Some(fit) = self
+                            .fit_fallback
+                            .borrow()
+                            .as_ref()
+                            .filter(|_| regions[0].is_some())
+                        {
+                            let bounds_right = bounds.x() + bounds.width();
+                            let bounds_bottom = bounds.y() + bounds.height();
+                            let x = detail.x().clamp(bounds.x(), bounds_right);
+                            let y = detail.y().clamp(bounds.y(), bounds_bottom);
+                            let right = (detail.x() + detail.width()).clamp(x, bounds_right);
+                            let bottom = (detail.y() + detail.height()).clamp(y, bounds_bottom);
+                            for clip in [
+                                graphene::Rect::new(
+                                    bounds.x(),
+                                    bounds.y(),
+                                    bounds.width(),
+                                    y - bounds.y(),
+                                ),
+                                graphene::Rect::new(
+                                    bounds.x(),
+                                    bottom,
+                                    bounds.width(),
+                                    bounds_bottom - bottom,
+                                ),
+                                graphene::Rect::new(bounds.x(), y, x - bounds.x(), bottom - y),
+                                graphene::Rect::new(right, y, bounds_right - right, bottom - y),
+                            ] {
+                                if clip.width() > 0.0 && clip.height() > 0.0 {
+                                    snapshot.push_clip(&clip);
+                                    snapshot.append_scaled_texture(fit, filter, &bounds);
+                                    snapshot.pop();
+                                }
                             }
                         }
+                        snapshot.append_scaled_texture(texture, filter, &detail);
                     }
-                    snapshot.append_scaled_texture(texture, filter, &detail);
                     if comparing {
                         snapshot.pop();
                     }
                 }
                 if comparing {
                     if let Some(before) = self.before.borrow().as_ref() {
+                        let before_rect = {
+                            let raw = texture_bounds(regions[1], before);
+                            if regions[1].is_none() && before.width() > 0 && before.height() > 0 {
+                                let opening_aspect =
+                                    f64::from(before.width()) / f64::from(before.height());
+                                let current_aspect = f64::from(dimensions[0].max(1))
+                                    / f64::from(dimensions[1].max(1));
+                                if (opening_aspect - current_aspect).abs() > 0.005 {
+                                    // When geometry changed (Crop/Rotate/Resize), fit the opening
+                                    // reference proportionally inside the current photo bounds so
+                                    // it never stretches or clips awkwardly.
+                                    let bw = bounds.width();
+                                    let bh = bounds.height();
+                                    let box_aspect = f64::from(bw) / f64::from(bh.max(1.));
+                                    let (fw, fh) = if opening_aspect >= box_aspect {
+                                        (bw, (f64::from(bw) / opening_aspect) as f32)
+                                    } else {
+                                        ((f64::from(bh) * opening_aspect) as f32, bh)
+                                    };
+                                    graphene::Rect::new(
+                                        bounds.x() + (bw - fw) * 0.5,
+                                        bounds.y() + (bh - fh) * 0.5,
+                                        fw,
+                                        fh,
+                                    )
+                                } else {
+                                    raw
+                                }
+                            } else {
+                                raw
+                            }
+                        };
                         snapshot.push_clip(&if self.wipe_horizontal.get() {
                             graphene::Rect::new(0., 0., width, edge)
                         } else {
@@ -363,7 +433,7 @@ mod imp {
                             } else {
                                 gtk::gsk::ScalingFilter::Nearest
                             },
-                            &texture_bounds(regions[1], before),
+                            &before_rect,
                         );
                         snapshot.pop();
                     }
@@ -371,7 +441,9 @@ mod imp {
                 if let Some((texture, region)) = self.selection.borrow().as_ref() {
                     snapshot.append_texture(texture, &texture_bounds(Some(*region), texture));
                 }
-                snapshot.pop();
+                if clip_bounds {
+                    snapshot.pop();
+                }
                 // Comparator overlay owns its geometry; Editor reference modes
                 // above retain their exact shared-coordinate contract.
                 if let Some(overlay) = self.overlay.borrow().as_ref() {
@@ -405,23 +477,24 @@ mod imp {
                     );
                     snapshot.pop();
                 }
-                if self.comparison.get() == 2 {
+                if self.comparison.get() == 2 && self.before.borrow().is_some() {
                     let horizontal = self.wipe_horizontal.get();
                     let edge = (if horizontal { height } else { width }) * self.wipe.get() as f32;
+                    // Crisp darkroom 1px white divider over a 3px dark underlay so it reads on any photo.
                     snapshot.append_color(
-                        &gdk::RGBA::new(0.58, 0.75, 1., 1.),
+                        &gdk::RGBA::new(0., 0., 0., 0.72),
+                        &if horizontal {
+                            graphene::Rect::new(0., (edge - 1.).max(0.), width, 3.)
+                        } else {
+                            graphene::Rect::new((edge - 1.).max(0.), 0., 3., height)
+                        },
+                    );
+                    snapshot.append_color(
+                        &gdk::RGBA::new(1., 1., 1., 0.96),
                         &if horizontal {
                             graphene::Rect::new(0., edge, width, 1.)
                         } else {
                             graphene::Rect::new(edge, 0., 1., height)
-                        },
-                    );
-                    snapshot.append_color(
-                        &gdk::RGBA::new(0.58, 0.75, 1., 1.),
-                        &if horizontal {
-                            graphene::Rect::new(width / 2. - 16., edge - 3., 32., 7.)
-                        } else {
-                            graphene::Rect::new(edge - 3., height / 2. - 16., 7., 32.)
                         },
                     );
                 }
@@ -472,11 +545,22 @@ impl Canvas {
         self.imp().smoothing.set(smooth);
         self.queue_draw();
     }
+    pub fn set_preview_transform(&self, transform: Option<([f64; 9], bool)>) {
+        if self.imp().preview_transform.replace(transform) != transform {
+            if transform.is_none() {
+                self.imp().preview_warp_cache.take();
+            }
+            self.queue_draw();
+        }
+    }
     pub fn clear_image(&self) {
         self.imp().texture.take();
         self.imp().before.take();
         self.imp().fit_fallback.take();
         self.imp().dimensions.set(None);
+        self.imp().preview_transform.set(None);
+        self.imp().preview_src_cache.take();
+        self.imp().preview_warp_cache.take();
         self.imp().overlay.take();
         self.queue_draw();
     }
@@ -516,6 +600,8 @@ impl Canvas {
         state.texture.take();
         state.before.take();
         state.fit_fallback.take();
+        state.preview_src_cache.take();
+        state.preview_warp_cache.take();
         state.dimensions.set(None);
         state.regions.set([None; 2]);
         self.queue_draw();
@@ -532,6 +618,8 @@ impl Canvas {
     ) {
         self.imp().texture.replace(texture);
         self.imp().before.replace(before);
+        self.imp().preview_src_cache.take();
+        self.imp().preview_warp_cache.take();
         self.imp().dimensions.set(Some(dimensions));
         self.imp().view.set(view);
         self.imp().regions.set(regions);
@@ -550,6 +638,8 @@ impl Canvas {
     }
     fn publish(&self, stamp: u64, frame: DisplayFrame) {
         self.imp().texture.replace(Some(frame.texture().upcast()));
+        self.imp().preview_src_cache.take();
+        self.imp().preview_warp_cache.take();
         self.imp().stamp.set(stamp);
         self.queue_draw();
     }
@@ -641,6 +731,168 @@ impl Presenter {
         Ok(stamp)
     }
 }
+fn is_near_identity_homography(m: &[f64; 9]) -> bool {
+    const ID: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    m.iter().zip(ID.iter()).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+fn invert_homography(m: [f64; 9]) -> Option<[f64; 9]> {
+    let [a, b, c, d, e, f, g, h, i] = m;
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let c10 = -(b * i - c * h);
+    let c11 = a * i - c * g;
+    let c12 = -(a * h - b * g);
+    let c20 = b * f - c * e;
+    let c21 = -(a * f - c * d);
+    let c22 = a * e - b * d;
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        c00 * inv_det,
+        c10 * inv_det,
+        c20 * inv_det,
+        c01 * inv_det,
+        c11 * inv_det,
+        c21 * inv_det,
+        c02 * inv_det,
+        c12 * inv_det,
+        c22 * inv_det,
+    ])
+}
+
+type PreviewSrcCache = (usize, i32, i32, Vec<u8>);
+type PreviewWarpCache = (usize, [u64; 9], gdk::MemoryTexture);
+
+/// Fast renderer-agnostic bilinear inverse-homography warp cached per `(texture, matrix)`.
+/// Avoids GSK Cairo's hot-pink `#FF69B4` fallback on 4x4 projective transforms so live
+/// Straighten, Affine, and Perspective previews render accurately across GL, Vulkan, and Cairo.
+fn cached_warped_preview(
+    src_cache: &RefCell<Option<PreviewSrcCache>>,
+    warp_cache: &RefCell<Option<PreviewWarpCache>>,
+    texture: &gdk::Texture,
+    dimensions: [u32; 2],
+    m: [f64; 9],
+) -> Option<gdk::MemoryTexture> {
+    let tw = texture.width();
+    let th = texture.height();
+    if tw <= 0 || th <= 0 || dimensions[0] == 0 || dimensions[1] == 0 {
+        return None;
+    }
+    let tex_key = texture.as_ptr() as usize;
+    let m_bits = m.map(f64::to_bits);
+    if let Some((cached_key, cached_bits, cached_tex)) = warp_cache.borrow().as_ref() {
+        if *cached_key == tex_key && *cached_bits == m_bits {
+            return Some(cached_tex.clone());
+        }
+    }
+    let inv = invert_homography(m)?;
+
+    // Cache the downloaded source bytes so interactive 60fps dragging never re-downloads.
+    let need_download = src_cache
+        .borrow()
+        .as_ref()
+        .is_none_or(|(k, w, h, _)| *k != tex_key || *w != tw || *h != th);
+    if need_download {
+        let stride = (tw as usize).checked_mul(4)?;
+        let len = stride.checked_mul(th as usize)?;
+        let mut buf = vec![0u8; len];
+        texture.download(&mut buf, stride);
+        src_cache.replace(Some((tex_key, tw, th, buf)));
+    }
+    let src_borrow = src_cache.borrow();
+    let (_, sw_i, sh_i, src) = src_borrow.as_ref()?;
+    let sw = *sw_i as usize;
+    let sh = *sh_i as usize;
+
+    // Cap live preview proxy to 768px long edge (~1-2 ms per frame on CPU, crisp at fit zoom).
+    const MAX_PREVIEW_EDGE: u32 = 768;
+    let doc_w = f64::from(dimensions[0]);
+    let doc_h = f64::from(dimensions[1]);
+    let long = dimensions[0].max(dimensions[1]);
+    let (out_w, out_h) = if long > MAX_PREVIEW_EDGE {
+        let scale = f64::from(MAX_PREVIEW_EDGE) / f64::from(long);
+        (
+            (doc_w * scale).round().max(1.) as usize,
+            (doc_h * scale).round().max(1.) as usize,
+        )
+    } else {
+        (dimensions[0] as usize, dimensions[1] as usize)
+    };
+
+    let out_stride = out_w * 4;
+    let mut out = vec![0u8; out_stride * out_h];
+    let dx_step = doc_w / out_w as f64;
+    let dy_step = doc_h / out_h as f64;
+    let sx_scale = sw as f64 / doc_w;
+    let sy_scale = sh as f64 / doc_h;
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
+    for oy in 0..out_h {
+        let dy = (oy as f64 + 0.5) * dy_step;
+        let row_x = inv[1] * dy + inv[2];
+        let row_y = inv[4] * dy + inv[5];
+        let row_w = inv[7] * dy + inv[8];
+        let dst_row = &mut out[oy * out_stride..(oy + 1) * out_stride];
+        for ox in 0..out_w {
+            let dx = (ox as f64 + 0.5) * dx_step;
+            let w = inv[6] * dx + row_w;
+            if w.abs() < 1e-9 {
+                continue;
+            }
+            let inv_w = 1.0 / w;
+            let sx = (inv[0] * dx + row_x) * inv_w;
+            let sy = (inv[3] * dx + row_y) * inv_w;
+            if sx < 0.0 || sx >= doc_w || sy < 0.0 || sy >= doc_h {
+                continue;
+            }
+            let ux = (sx * sx_scale - 0.5).clamp(0.0, max_x as f64);
+            let uy = (sy * sy_scale - 0.5).clamp(0.0, max_y as f64);
+            let x0 = ux.floor() as usize;
+            let y0 = uy.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let y1 = (y0 + 1).min(max_y);
+            let fx = ux - x0 as f64;
+            let fy = uy - y0 as f64;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let o = ox * 4;
+            for c in 0..4 {
+                let v = f64::from(src[i00 + c]) * w00
+                    + f64::from(src[i10 + c]) * w10
+                    + f64::from(src[i01 + c]) * w01
+                    + f64::from(src[i11 + c]) * w11;
+                dst_row[o + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    let fmt = gdk::MemoryFormat::B8g8r8a8Premultiplied;
+    #[cfg(target_endian = "big")]
+    let fmt = gdk::MemoryFormat::A8r8g8b8Premultiplied;
+    let mem = gdk::MemoryTexture::new(
+        out_w as i32,
+        out_h as i32,
+        fmt,
+        &glib::Bytes::from_owned(out),
+        out_stride,
+    );
+    warp_cache.replace(Some((tex_key, m_bits, mem.clone())));
+    Some(mem)
+}
+
 pub fn ramp() -> Result<DisplayFrame, String> {
     let limits = ResourceLimits::new(65536, 1048576, 1048576).map_err(|e| e.to_string())?;
     let mut samples = Vec::new();

@@ -30,10 +30,8 @@ fn button(root: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
         .unwrap_or_else(|| panic!("missing {label}"))
 }
 fn spin(root: &impl IsA<gtk::Widget>, name: &str, value: f64) {
-    named(root, name)
-        .downcast::<gtk::SpinButton>()
-        .unwrap()
-        .set_value(value);
+    let w = named(root, name);
+    assert!(visualysium_desktop::workspace::set_stepper_value(&w, value));
 }
 fn choice(root: &impl IsA<gtk::Widget>, label: &str, value: u32) {
     descendants(root.as_ref())
@@ -209,10 +207,8 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
         "Selection height",
     ]
     .map(|name| {
-        named(&marquee, name)
-            .downcast::<gtk::SpinButton>()
-            .unwrap()
-            .value()
+        let w = named(&marquee, name);
+        visualysium_desktop::workspace::stepper_value(&w).unwrap()
     });
     assert!(pointer_geometry[2] > 0. && pointer_geometry[3] > 0.);
     drag.emit_by_name::<()>("drag-end", &[&30f64, &20f64]);
@@ -260,16 +256,16 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
         button(&freehand, "Add point").emit_clicked();
         let xs = descendants(&freehand)
             .into_iter()
-            .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
+            .filter(visualysium_desktop::workspace::is_stepper)
             .filter(|s| s.widget_name() == "Point x")
             .collect::<Vec<_>>();
         let ys = descendants(&freehand)
             .into_iter()
-            .filter_map(|w| w.downcast::<gtk::SpinButton>().ok())
+            .filter(visualysium_desktop::workspace::is_stepper)
             .filter(|s| s.widget_name() == "Point y")
             .collect::<Vec<_>>();
-        xs.last().unwrap().set_value(p[0]);
-        ys.last().unwrap().set_value(p[1]);
+        visualysium_desktop::workspace::set_stepper_value(xs.last().unwrap(), p[0]);
+        visualysium_desktop::workspace::set_stepper_value(ys.last().unwrap(), p[1]);
     }
     let inspector = named(&window, "inspector-scroll");
     until("populated point controls allocated", || {
@@ -282,10 +278,9 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
                 .iter()
                 .all(|w| w.is_mapped() && w.width() > 0 && w.height() > 0)
     });
-    for control in descendants(&freehand)
-        .into_iter()
-        .filter(|w| w.is_mapped() && (w.is::<gtk::SpinButton>() || w.is::<gtk::Button>()))
-    {
+    for control in descendants(&freehand).into_iter().filter(|w| {
+        w.is_mapped() && (visualysium_desktop::workspace::is_stepper(w) || w.is::<gtk::Button>())
+    }) {
         let bounds = control.compute_bounds(&inspector).unwrap();
         assert!(
             bounds.x() >= -1. && bounds.x() + bounds.width() <= inspector.width() as f32 + 1.,

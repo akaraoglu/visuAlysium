@@ -13,7 +13,10 @@ use crate::{
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     task::{Poll, Waker},
     thread,
 };
@@ -227,6 +230,8 @@ pub struct Worker {
     active: Option<ActiveJob>,
     handle: Option<thread::JoinHandle<()>>,
     views: ViewPool,
+    hardware_gpu: Arc<AtomicBool>,
+    vulkan_initialized: Arc<AtomicBool>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct CompletionWake(Arc<Mutex<(bool, Option<Waker>)>>);
@@ -909,26 +914,67 @@ impl ViewPool {
     }
 }
 
+fn force_cpu_env() -> bool {
+    std::env::var_os("VISUALYSIUM_FORCE_CPU")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn ensure_renderer<'a>(
+    slot: &'a mut Option<Result<Renderer, CoreError>>,
+    hardware_gpu: &AtomicBool,
+    vulkan_initialized: &AtomicBool,
+) -> Result<&'a Renderer, String> {
+    slot.get_or_insert_with(|| create_edit_renderer(hardware_gpu, vulkan_initialized))
+        .as_ref()
+        .map_err(|e| e.to_string())
+}
+
+fn create_edit_renderer(
+    hardware_gpu: &AtomicBool,
+    vulkan_initialized: &AtomicBool,
+) -> Result<Renderer, CoreError> {
+    let storage = Arc::new(MemoryBlobStore::default());
+    let threads = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    let (preference, backend): (BackendPreference, Option<Arc<dyn RenderBackend>>) =
+        if force_cpu_env() {
+            (BackendPreference::Cpu, None)
+        } else {
+            match visualysium_gpu::VulkanEditEngine::try_new(true) {
+                Ok(engine) => {
+                    vulkan_initialized.store(true, Ordering::Relaxed);
+                    (BackendPreference::Auto, Some(Arc::new(engine)))
+                }
+                Err(_) => (BackendPreference::Cpu, None),
+            }
+        };
+    let renderer = Renderer::new(
+        RendererConfig {
+            threads,
+            export_jobs: 1,
+            decode_jobs: 1,
+            preference,
+            ..Default::default()
+        },
+        storage,
+        backend,
+    )?;
+    hardware_gpu.store(renderer.is_hardware_gpu_active(), Ordering::Relaxed);
+    Ok(renderer)
+}
+
 impl Worker {
     pub fn new() -> Self {
         let wake = CompletionWake::default();
+        let hardware_gpu = Arc::new(AtomicBool::new(false));
+        let worker_gpu = Arc::clone(&hardware_gpu);
+        let vulkan_initialized = Arc::new(AtomicBool::new(false));
+        let worker_vulkan = Arc::clone(&vulkan_initialized);
         let (send, receive_job) = mpsc::sync_channel::<Job>(1);
         let (finish, receive) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("visualysium-workspace".into())
             .spawn(move || {
-                let storage = Arc::new(MemoryBlobStore::default());
-                let renderer = Renderer::new(
-                    RendererConfig {
-                        threads: 1,
-                        export_jobs: 1,
-                        decode_jobs: 1,
-                        preference: BackendPreference::Cpu,
-                        ..Default::default()
-                    },
-                    storage,
-                    None,
-                );
+                let mut renderer: Option<Result<Renderer, CoreError>> = None;
                 let scratch = MemoryBlobStore::spill_in(&std::env::temp_dir(), 32 << 20, 2 << 30, ResourceLimits::default().resources().clone());
                 let owned_directory = scratch.as_ref().ok().and_then(MemoryBlobStore::directory);
                 let mut selection_summaries: VecDeque<(StateId,crate::selection::Coverage)>=VecDeque::new();
@@ -936,7 +982,7 @@ impl Worker {
                     let completion = match job.task {
                         Task::Selection { identity, snapshot, request, preview } => {
                             let result = (|| {
-                                let renderer = renderer.as_ref().map_err(|e| e.to_string())?;
+                                let renderer = ensure_renderer(&mut renderer, &worker_gpu, &worker_vulkan)?;
                                 let scratch = scratch.as_ref().map_err(|e| e.to_string())?;
                                 let c = snapshot.state.canvas();
                                 let limits = ResourceLimits::default().with_resources(snapshot.sources.blobs().resources());
@@ -984,13 +1030,11 @@ impl Worker {
                             current,
                             opening,
                         } => {
-                            let frames =
-                                renderer
-                                    .as_ref()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|renderer| {
-                                        render_pair(renderer, &current, opening.as_ref(), &identity, &job.cancel)
-                                    });
+                            let frames = ensure_renderer(&mut renderer, &worker_gpu, &worker_vulkan).and_then(|renderer| {
+                                let res = render_pair(renderer, &current, opening.as_ref(), &identity, &job.cancel);
+                                worker_gpu.store(renderer.is_hardware_gpu_active(), Ordering::Relaxed);
+                                res
+                            });
                             Completion::Render { identity, frames }
                         }
                         Task::Save {
@@ -1009,7 +1053,7 @@ impl Worker {
                             }
                         }
                         Task::Export { capture, path, policy, settings } => {
-                            Completion::Export(match &renderer {
+                            Completion::Export(match ensure_renderer(&mut renderer, &worker_gpu, &worker_vulkan) {
                                 Ok(renderer) => export::export_file(&capture, &path, &policy, &settings, renderer, &job.cancel),
                                 Err(_) => Err(export::FileExportError::BeforePublication(FormatError::InvalidData("export renderer unavailable"))),
                             })
@@ -1046,7 +1090,12 @@ impl Worker {
             pending: VecDeque::new(),
             active: None,
             handle: Some(handle),
+            hardware_gpu,
+            vulkan_initialized,
         }
+    }
+    pub fn is_hardware_gpu_active(&self) -> bool {
+        self.hardware_gpu.load(Ordering::Relaxed)
     }
     pub(crate) fn notification(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.wake.notification()
@@ -1165,6 +1214,14 @@ impl Worker {
         let (_, empty) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.receive, empty));
         self.wake.signal();
+        // Join the workspace thread before process exit whenever Vulkan was
+        // initialized so vkDestroyDevice completes before libGLX/libnvidia
+        // .fini_array destructors tear down driver state.
+        if self.vulkan_initialized.load(Ordering::Relaxed) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
     pub fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
@@ -1468,6 +1525,37 @@ fn render(
     let d = 1u32 << mip;
     let w = roi.width.div_ceil(d);
     let h = roi.height.div_ceil(d);
+    let stride = w as usize * 4;
+    let size = stride * h as usize;
+    if size > MAX_DISPLAY_BYTES {
+        return Err("display frame budget exceeded".into());
+    }
+    let reservation = limits::Resources::default()
+        .ui
+        .reserve(size)
+        .map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    if let Some(display) = renderer
+        .render_display(RenderRequest {
+            snapshot: snapshot.clone(),
+            preview: identity.preview,
+            view_epoch: identity.view,
+            roi,
+            mip,
+            purpose: RenderPurpose::Interactive,
+            quality: Quality::Full,
+            colour: ColourPipeline::working(),
+            cancel: cancel.clone(),
+        })
+        .map_err(|e| format!("{e:?}"))?
+    {
+        loading_stage("render_display_gpu", started);
+        if display.width != w || display.height != h || display.bytes.len() != size {
+            return Err("Render attribution mismatch".into());
+        }
+        cancel.check().map_err(|e| e.to_string())?;
+        return DisplayFrame::reserved(w, h, stride, display.bytes, reservation);
+    }
     let request = RenderRequest {
         snapshot: snapshot.clone(),
         preview: identity.preview,
@@ -1479,7 +1567,6 @@ fn render(
         colour: ColourPipeline::working(),
         cancel: cancel.clone(),
     };
-    let started = std::time::Instant::now();
     let output = renderer
         .submit(request)
         .map_err(|e| e.to_string())?
@@ -1498,15 +1585,6 @@ fn render(
     {
         return Err("Render attribution mismatch".into());
     }
-    let stride = w as usize * 4;
-    let size = stride * h as usize;
-    if size > MAX_DISPLAY_BYTES {
-        return Err("display frame budget exceeded".into());
-    }
-    let reservation = limits::Resources::default()
-        .ui
-        .reserve(size)
-        .map_err(|e| e.to_string())?;
     let mut bytes = vec![0; size];
     let origin = [roi.x as u32 / d, roi.y as u32 / d];
     for (coord, tile) in output.pixels.tiles {
@@ -1638,6 +1716,8 @@ mod tests {
                 pending: VecDeque::new(),
                 active: None,
                 handle: None,
+                hardware_gpu: Arc::new(AtomicBool::new(false)),
+                vulkan_initialized: Arc::new(AtomicBool::new(false)),
                 views: ViewPool {
                     pending: VecDeque::new(),
                     lanes: Vec::new(),
@@ -2064,6 +2144,38 @@ mod tests {
         assert!(first.cancel.check().is_err());
         assert_eq!(pool.pending[0].job.ticket, 3);
         assert!(matches!(pool.pending[1].job.task, Task::WarmFit { .. }));
+    }
+
+    #[test]
+    fn worker_defers_edit_renderer_and_honors_force_cpu_fallback() {
+        let worker = Worker::new();
+        assert!(
+            !worker.is_hardware_gpu_active(),
+            "browse/viewer startup must not eagerly initialize Vulkan"
+        );
+        let prev = std::env::var_os("VISUALYSIUM_FORCE_CPU");
+        std::env::set_var("VISUALYSIUM_FORCE_CPU", "1");
+        let gpu_flag = AtomicBool::new(true);
+        let vk_flag = AtomicBool::new(false);
+        let renderer = create_edit_renderer(&gpu_flag, &vk_flag).expect("CPU fallback renderer");
+        match prev {
+            Some(v) => std::env::set_var("VISUALYSIUM_FORCE_CPU", v),
+            None => std::env::remove_var("VISUALYSIUM_FORCE_CPU"),
+        }
+        assert!(!gpu_flag.load(Ordering::Relaxed));
+        assert!(!vk_flag.load(Ordering::Relaxed));
+        assert!(!renderer.is_hardware_gpu_active());
+
+        let session = editor::blank(64, 48).expect("blank session");
+        let snapshot = session.snapshot();
+        let identity = FrameIdentity::new(1, 1, &snapshot, None, 0);
+        let cancel = CancelToken::default();
+        let (current, before) = render_pair(&renderer, &snapshot, None, &identity, &cancel)
+            .expect("CPU fallback render");
+        let rows: Vec<&[u8]> = current.rgba_rows().collect();
+        assert_eq!(rows.len(), 48);
+        assert_eq!(rows[0].len(), 64 * 4);
+        assert!(before.is_none());
     }
 
     #[cfg(debug_assertions)]

@@ -67,8 +67,8 @@ fn initializes_resources_and_presents_native_window() {
         .downcast::<gtk::DropDown>()
         .unwrap();
     let themes = ["theme-dark", "theme-gray", "theme-light", "theme-system"];
-    assert!(root.has_css_class("theme-dark"));
-    for (index, color) in [(1, "#333537"), (2, "#EBEEF1"), (3, ""), (0, "#1B1D20")] {
+    assert!(root.has_css_class("theme-system"));
+    for (index, color) in [(0, "#1B1D20"), (1, "#333537"), (2, "#EBEEF1"), (3, "")] {
         theme.set_selected(index as u32);
         for widget in [&root, &utility] {
             for (marker, class) in themes.iter().enumerate() {

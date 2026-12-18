@@ -170,6 +170,14 @@ fn integer(value: f64) -> Result<i64, CoreError> {
         Ok(value as i64)
     }
 }
+pub fn reconstruction_inverse(
+    forward: Homography,
+    sampling: Sampling,
+) -> Result<([f64; 9], bool), CoreError> {
+    let r = Reconstruction::new(forward, sampling)?;
+    Ok((r.inverse, r.exact))
+}
+
 impl Reconstruction {
     pub(crate) fn new(forward: Homography, sampling: Sampling) -> Result<Self, CoreError> {
         forward.validate()?;

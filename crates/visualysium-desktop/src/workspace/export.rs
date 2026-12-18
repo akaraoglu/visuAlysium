@@ -16,7 +16,7 @@ struct Controls {
     filename: gtk::Entry,
     format: gtk::DropDown,
     depth: gtk::DropDown,
-    quality: gtk::SpinButton,
+    quality: stepper::CenteredStepper,
     alpha: gtk::DropDown,
     matte: gtk::ColorDialogButton,
     matte_confirm: gtk::CheckButton,
@@ -395,7 +395,7 @@ impl Workspace {
                     depth.set_selected(0);
                 }
                 depth.set_sensitive(!jpeg);
-                if let Some(row) = quality.parent() {
+                if let Some(row) = quality.root().parent() {
                     row.set_visible(jpeg);
                 }
                 alpha.set_visible(!jpeg);

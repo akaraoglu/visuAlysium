@@ -30,8 +30,13 @@ pub(crate) fn list_names(
     mut first_rows: impl FnMut(&[Entry]) -> Result<(), String>,
 ) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
-    for item in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
-        cancel.check().map_err(|e| e.to_string())?;
+    for (index, item) in std::fs::read_dir(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .enumerate()
+    {
+        if index % 128 == 0 {
+            cancel.check().map_err(|e| e.to_string())?;
+        }
         let item = item.map_err(|e| e.to_string())?;
         // Follow a local symlink once; never descend into a directory here.
         let path = item.path();
@@ -61,19 +66,51 @@ pub(crate) fn list_names(
             first_rows(&entries)?;
         }
     }
+    cancel.check().map_err(|e| e.to_string())?;
     Ok(entries)
 }
 
 pub(crate) fn enrich(entries: &mut [Entry], cancel: &CancelToken) -> Result<(), String> {
-    for entry in entries {
-        cancel.check().map_err(|e| e.to_string())?;
-        if let Ok(metadata) = std::fs::metadata(&entry.path) {
-            entry.directory = metadata.is_dir();
-            entry.size = metadata.len();
-            entry.modified = metadata.modified().ok();
+    if entries.len() < 512 {
+        for entry in entries {
+            cancel.check().map_err(|e| e.to_string())?;
+            if let Ok(metadata) = std::fs::metadata(&entry.path) {
+                entry.directory = metadata.is_dir();
+                entry.size = metadata.len();
+                entry.modified = metadata.modified().ok();
+            }
         }
+        return Ok(());
     }
-    Ok(())
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let chunk_size = entries.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in entries.chunks_mut(chunk_size) {
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                for (index, entry) in chunk.iter_mut().enumerate() {
+                    if index % 64 == 0 {
+                        cancel.check().map_err(|e| e.to_string())?;
+                    }
+                    if let Ok(metadata) = std::fs::metadata(&entry.path) {
+                        entry.directory = metadata.is_dir();
+                        entry.size = metadata.len();
+                        entry.modified = metadata.modified().ok();
+                    }
+                }
+                cancel.check().map_err(|e| e.to_string())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| "Browser metadata enrichment worker panicked".to_string())??;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -85,11 +122,15 @@ pub enum Sort {
     Modified,
 }
 
+fn compare_ascii_ci(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
 fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
     if left.is_ascii() && right.is_ascii() {
-        left.bytes()
-            .map(|byte| byte.to_ascii_lowercase())
-            .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+        compare_ascii_ci(left, right)
     } else {
         left.to_lowercase().cmp(&right.to_lowercase())
     }
@@ -136,9 +177,48 @@ pub(crate) fn sort_entries(
     descending: bool,
     cancel: &CancelToken,
 ) -> Result<(), String> {
-    let compare = |a: &Entry, b: &Entry| {
+    let len = entries.len();
+    if len <= 1 {
+        return cancel.check().map_err(|e| e.to_string());
+    }
+    // Precompute lowercase keys only for non-ASCII names so ASCII-only folders
+    // pay zero per-entry heap allocations and avoid repeated `is_ascii()` scans.
+    let lower_keys: Option<Vec<Option<String>>> = if sort == Sort::Name {
+        let mut any_non_ascii = false;
+        for entry in entries.iter() {
+            if !entry.name.is_ascii() {
+                any_non_ascii = true;
+                break;
+            }
+        }
+        any_non_ascii.then(|| {
+            entries
+                .iter()
+                .map(|entry| (!entry.name.is_ascii()).then(|| entry.name.to_lowercase()))
+                .collect()
+        })
+    } else {
+        None
+    };
+    let compare_indices = |li: usize, ri: usize| {
+        let a = &entries[li];
+        let b = &entries[ri];
         let primary = match sort {
-            Sort::Name => compare_names(&a.name, &b.name),
+            Sort::Name => match lower_keys.as_deref() {
+                None => compare_ascii_ci(&a.name, &b.name),
+                Some(keys) => match (&keys[li], &keys[ri]) {
+                    (None, None) => compare_ascii_ci(&a.name, &b.name),
+                    (Some(la), Some(rb)) => la.cmp(rb),
+                    (Some(la), None) => la
+                        .bytes()
+                        .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase())),
+                    (None, Some(rb)) => a
+                        .name
+                        .bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(rb.bytes()),
+                },
+            },
             Sort::Size => a.size.cmp(&b.size),
             Sort::Type => a.kind.cmp(&b.kind),
             Sort::Modified => a.modified.cmp(&b.modified),
@@ -151,31 +231,39 @@ pub(crate) fn sort_entries(
             .then_with(|| unknown(a, sort).cmp(&unknown(b, sort)))
             .then_with(|| if descending { order.reverse() } else { order })
     };
-    let mut target = entries.clone();
+    // Sort `usize` indices rather than cloning `Arc<Entry>` `N log N` times.
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut target = vec![0usize; len];
     let mut width = 1;
-    while width < entries.len() {
-        for start in (0..entries.len()).step_by(width * 2) {
-            let mid = (start + width).min(entries.len());
-            let end = (mid + width).min(entries.len());
+    while width < len {
+        for start in (0..len).step_by(width * 2) {
+            let mid = (start + width).min(len);
+            let end = (mid + width).min(len);
             let (mut left, mut right) = (start, mid);
             for (offset, output) in target[start..end].iter_mut().enumerate() {
-                if offset % 128 == 0 {
+                if offset % 1024 == 0 {
                     cancel.check().map_err(|e| e.to_string())?;
                 }
-                if left < mid && (right == end || !compare(&entries[left], &entries[right]).is_gt())
+                if left < mid
+                    && (right == end || !compare_indices(order[left], order[right]).is_gt())
                 {
-                    *output = entries[left].clone();
+                    *output = order[left];
                     left += 1;
                 } else {
-                    *output = entries[right].clone();
+                    *output = order[right];
                     right += 1;
                 }
             }
         }
-        std::mem::swap(entries, &mut target);
+        std::mem::swap(&mut order, &mut target);
         width *= 2;
     }
-    cancel.check().map_err(|e| e.to_string())
+    cancel.check().map_err(|e| e.to_string())?;
+    let mut slots: Vec<Option<std::sync::Arc<Entry>>> = entries.drain(..).map(Some).collect();
+    for idx in order {
+        entries.push(slots[idx].take().expect("unique permutation index"));
+    }
+    Ok(())
 }
 
 fn unknown(entry: &Entry, sort: Sort) -> bool {
@@ -210,34 +298,33 @@ pub fn selection_positions(entries: &[Entry], selected: &[PathBuf]) -> Vec<u32> 
 /// Browser eligibility mirrors the existing Desktop import chooser, not preview codecs.
 pub(crate) fn image_candidate(entry: &Entry) -> bool {
     !entry.directory
-        && matches!(
-            entry
-                .path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(str::to_lowercase)
-                .as_deref(),
-            Some(
-                "vlys"
-                    | "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "tif"
-                    | "tiff"
-                    | "exr"
-                    | "nef"
-                    | "raf"
-                    | "heif"
-                    | "heic"
-                    | "avif"
-            )
-        )
+        && entry
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                [
+                    "vlys", "jpg", "jpeg", "png", "tif", "tiff", "exr", "nef", "raf", "heif",
+                    "heic", "avif",
+                ]
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+            })
 }
 
 pub fn thumbnail_route(path: &Path) -> Result<(), String> {
-    match path.extension().and_then(|s| s.to_str()).map(str::to_lowercase).as_deref() {
-        Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "vlys" | "raf" | "nef") => Ok(()),
-        _ => Err("Thumbnail unavailable: this codec has no bounded Browser preview route. Open in Editor to import.".into()),
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ["jpg", "jpeg", "png", "tif", "tiff", "vlys", "raf", "nef"]
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+    {
+        Ok(())
+    } else {
+        Err("Thumbnail unavailable: this codec has no bounded Browser preview route. Open in Editor to import.".into())
     }
 }
 

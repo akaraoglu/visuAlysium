@@ -396,6 +396,7 @@ impl Workspace {
     }
     pub(super) fn selection_completed(self: &Rc<Self>, done: Finished) {
         let mut reschedule = false;
+        let mut rebuild = false;
         let mut error = None;
         {
             let mut tabs = self.tabs.borrow_mut();
@@ -409,6 +410,7 @@ impl Workspace {
                     preview,
                     result,
                 } => {
+                    rebuild = true;
                     let valid = t.accepts_selection(&identity);
                     if !valid {
                         if t.selection_serial == identity.serial {
@@ -479,7 +481,7 @@ impl Workspace {
                 "Selection failed: {e}. Existing selection is retained."
             ));
         }
-        self.refresh(true);
+        self.refresh(rebuild);
     }
     pub(super) fn selection_tick(self: &Rc<Self>) {
         let ready = self.tabs.borrow().active().is_some_and(|t| {

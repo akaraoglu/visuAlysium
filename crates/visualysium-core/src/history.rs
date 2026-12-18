@@ -854,6 +854,63 @@ impl CanvasEdit {
             transform: Homography::new(matrix)?,
         })
     }
+
+    /// Exact minimum uniform scale factor around center so that rotating a
+    /// `width x height` image by `clockwise_degrees` fills the original
+    /// `width x height` frame completely with zero black corner wedges and
+    /// zero canvas shrinkage.
+    pub fn straighten_fill_scale(width: u32, height: u32, clockwise_degrees: f64) -> f64 {
+        let (sin, cos) = clockwise_degrees.to_radians().sin_cos();
+        let w = f64::from(width.max(1));
+        let h = f64::from(height.max(1));
+        cos.abs() + sin.abs() * (w / h).max(h / w)
+    }
+
+    /// Straighten while keeping the exact original canvas `width x height` by
+    /// uniformly zooming around center just enough to eliminate corner wedges.
+    pub fn straighten_fill(
+        current: &CanvasSpec,
+        clockwise_degrees: f64,
+    ) -> Result<Self, CoreError> {
+        current.validate()?;
+        if !clockwise_degrees.is_finite() || !(-180. ..=180.).contains(&clockwise_degrees) {
+            return Err(CoreError::InvalidParameter("straighten angle"));
+        }
+        if clockwise_degrees == 0. {
+            return Ok(Self::Transform {
+                canvas: current.clone(),
+                transform: Homography::default(),
+            });
+        }
+        if clockwise_degrees % 90. == 0. {
+            return Ok(Self::Rotate {
+                quarter_turns: ((clockwise_degrees / 90.) as i32).rem_euclid(4) as u8,
+            });
+        }
+        let scale = Self::straighten_fill_scale(current.width, current.height, clockwise_degrees);
+        let (sin, cos) = clockwise_degrees.to_radians().sin_cos();
+        let (w, h) = (f64::from(current.width), f64::from(current.height));
+        let (cx, cy) = (w / 2., h / 2.);
+        let a = scale * cos;
+        let b = -scale * sin;
+        let c = scale * sin;
+        let d = scale * cos;
+        let matrix = [
+            a,
+            b,
+            cx - a * cx - b * cy,
+            c,
+            d,
+            cy - c * cx - d * cy,
+            0.,
+            0.,
+            1.,
+        ];
+        Ok(Self::Transform {
+            canvas: current.clone(),
+            transform: Homography::new(matrix)?,
+        })
+    }
 }
 pub enum EditCommand {
     InsertLayer {
@@ -2421,4 +2478,50 @@ fn transform_canvas(s: &mut DocumentState, matrix: [f64; 9]) -> Result<(), CoreE
         selection.mask_to_owner = transform(selection.mask_to_owner)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod straighten_fill_tests {
+    use super::*;
+
+    #[test]
+    fn straighten_fill_preserves_exact_dimensions_without_black_corners() {
+        for (w, h) in [(1920u32, 1080u32), (1080, 1920), (1200, 1200), (4000, 3000)] {
+            let current = CanvasSpec::new(w, h).unwrap();
+            for deg in [-35.0_f64, -12.5, -3.2, 0.0, 2.7, 15.0, 45.0] {
+                let edit = CanvasEdit::straighten_fill(&current, deg).unwrap();
+                let CanvasEdit::Transform { canvas, transform } = edit else {
+                    panic!("expected Transform edit");
+                };
+                assert_eq!(
+                    (canvas.width, canvas.height),
+                    (w, h),
+                    "straighten_fill must never shrink canvas ({w}x{h} @ {deg}°)"
+                );
+                let matrix = transform.matrix();
+                // Invert the 2x2 affine part and verify all 4 output corners lie inside [0, W] x [0, H]
+                let det = matrix[0] * matrix[4] - matrix[1] * matrix[3];
+                assert!(det.abs() > 1e-9);
+                for [ox, oy] in [
+                    [0., 0.],
+                    [f64::from(w), 0.],
+                    [f64::from(w), f64::from(h)],
+                    [0., f64::from(h)],
+                ] {
+                    let rx = ox - matrix[2];
+                    let ry = oy - matrix[5];
+                    let ix = (matrix[4] * rx - matrix[1] * ry) / det;
+                    let iy = (-matrix[3] * rx + matrix[0] * ry) / det;
+                    assert!(
+                        ix >= -1e-6 && ix <= f64::from(w) + 1e-6,
+                        "corner x={ix} outside [0,{w}] at {deg}°"
+                    );
+                    assert!(
+                        iy >= -1e-6 && iy <= f64::from(h) + 1e-6,
+                        "corner y={iy} outside [0,{h}] at {deg}°"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -22,7 +22,7 @@ pub const INVENTORY: &[Action] = &[
         "Ctrl+Shift+O",
         ["<Control><Shift>o"]
     ),
-    action!("browser", "Browser", "Browser", "", []),
+    action!("browser", "Browser", "Browser", "BackSpace", []),
     action!("editor", "Viewer", "Browser", "", []),
     action!(
         "location",
@@ -141,14 +141,28 @@ pub const INVENTORY: &[Action] = &[
         "Zoom in",
         "View",
         "+",
-        ["plus", "equal", "<Shift>plus", "KP_Add"]
+        [
+            "plus",
+            "equal",
+            "<Shift>plus",
+            "KP_Add",
+            "<Control>plus",
+            "<Control>equal",
+            "<Control><Shift>plus",
+            "<Control>KP_Add"
+        ]
     ),
     action!(
         "zoom-out",
         "Zoom out",
         "View",
         "−",
-        ["minus", "KP_Subtract"]
+        [
+            "minus",
+            "KP_Subtract",
+            "<Control>minus",
+            "<Control>KP_Subtract"
+        ]
     ),
     action!("zoom-200", "Zoom to 200%", "View", "2", ["2"]),
     action!("zoom-300", "Zoom to 300%", "View", "3", ["3"]),
@@ -167,7 +181,6 @@ pub const INVENTORY: &[Action] = &[
     action!("before", "Toggle opening reference", "Compare", "", []),
     action!("wipe", "Before / after wipe", "Compare", "", []),
     action!("hold-before", "Hold opening reference", "Compare", "", []),
-    action!("inspector", "Show / hide inspector", "Workspace", "", []),
     action!(
         "panels",
         "Show / hide panels from canvas",
@@ -185,9 +198,9 @@ pub const INVENTORY: &[Action] = &[
     ),
     action!("viewer", "View Image", "View", "", []),
     action!("edit-image", "Edit Image", "View", "", []),
-    action!("guides", "Guides…", "View", "", []),
     action!("histogram", "Histogram", "View", "", []),
     action!("properties", "EXIF", "View", "", []),
+    action!("smoothing", "Smoothing", "View", "", []),
     action!("curve-visibility", "Show Curves", "View", "", []),
     action!("fullscreen", "Fullscreen", "Workspace", "F11", ["F11"]),
     action!(
