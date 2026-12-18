@@ -69,10 +69,11 @@ impl Workspace {
         }
         let query = search.text().to_lowercase();
         for action in INVENTORY {
+            let default_shortcut = action.shortcut_label();
             let current = self.binding_label(action);
             if !format!(
                 "{} {} {} {}",
-                action.label, action.context, action.shortcut, current
+                action.label, action.context, default_shortcut, current
             )
             .to_lowercase()
             .contains(&query)
@@ -85,10 +86,10 @@ impl Workspace {
             row.append(&heading(action.label));
             row.append(&body(&format!(
                 "Default: {} · Current: {}{} · {}",
-                if action.shortcut.is_empty() {
+                if default_shortcut.is_empty() {
                     "Unbound"
                 } else {
-                    action.shortcut
+                    default_shortcut.as_ref()
                 },
                 if current.is_empty() {
                     "Unbound"

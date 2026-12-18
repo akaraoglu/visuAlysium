@@ -17,8 +17,19 @@ pub(crate) fn held_frame_remaining(painted_at: Instant, now: Instant) -> Duratio
     HELD_VIEWER_FRAME_HOLD.saturating_sub(now.saturating_duration_since(painted_at))
 }
 
+#[cfg(target_os = "macos")]
+const PRIMARY_MOD: gdk::ModifierType = gdk::ModifierType::META_MASK;
+#[cfg(not(target_os = "macos"))]
+const PRIMARY_MOD: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
+
+const ACCEL_MODS: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
+    .union(gdk::ModifierType::SHIFT_MASK)
+    .union(gdk::ModifierType::ALT_MASK)
+    .union(gdk::ModifierType::SUPER_MASK)
+    .union(gdk::ModifierType::META_MASK);
+
 fn native_edit_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
-    if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+    if modifiers.contains(PRIMARY_MOD) {
         return key
             .to_unicode()
             .is_some_and(|c| c.is_ascii_digit() && c != '0')
@@ -411,12 +422,8 @@ impl Workspace {
             if !ui.is_browser() {
                 return glib::Propagation::Proceed;
             }
-            let modifiers = state
-                & (gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK);
-            if key == gdk::Key::f && modifiers == gdk::ModifierType::CONTROL_MASK {
+            let modifiers = state & ACCEL_MODS;
+            if key == gdk::Key::f && modifiers == PRIMARY_MOD {
                 ui.browser.focus_search();
                 return glib::Propagation::Stop;
             }
@@ -427,13 +434,7 @@ impl Workspace {
                 }
                 focus = widget.parent();
             }
-            if state
-                & (gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::SUPER_MASK)
-                == gdk::ModifierType::ALT_MASK
-            {
+            if state & ACCEL_MODS == gdk::ModifierType::ALT_MASK {
                 match key {
                     gdk::Key::Left => ui.folder_history(-1),
                     gdk::Key::Right => ui.folder_history(1),
@@ -536,11 +537,7 @@ impl Workspace {
             if editable_focus(&ui.window).is_some() {
                 return glib::Propagation::Proceed;
             }
-            let modifiers = state
-                & (gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK);
+            let modifiers = state & ACCEL_MODS;
             match ui.active_page() {
                 "compare" => {
                     if matches!(key, gdk::Key::p | gdk::Key::P) && modifiers.is_empty() {
@@ -710,11 +707,7 @@ impl Workspace {
                 }
                 return glib::Propagation::Proceed;
             }
-            let modifiers = state
-                & (gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK);
+            let modifiers = state & ACCEL_MODS;
             if editable_focus(&ui.window).is_some() && native_edit_key(key, modifiers) {
                 return glib::Propagation::Proceed;
             }

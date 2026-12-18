@@ -348,6 +348,27 @@ fn mark_current(widget: &gtk::Widget, path: &std::path::Path, current: Option<&s
     widget.update_state(&[gtk::accessible::State::Selected(Some(active))]);
 }
 
+fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    strip_verbatim_prefix(&path.display().to_string())
+}
+
+fn path_leaf_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || display_path(path),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 fn breadcrumb_parts(path: &std::path::Path) -> Vec<PathBuf> {
     path.ancestors()
         .filter(|part| !part.as_os_str().is_empty())
@@ -2185,7 +2206,7 @@ impl Browser {
                 .borrow()
                 .path
                 .as_ref()
-                .map_or_else(String::new, |p| p.display().to_string()),
+                .map_or_else(String::new, |p| display_path(p)),
         );
     }
     pub(super) fn edit_location(&self) {
@@ -2762,15 +2783,7 @@ impl Workspace {
             (parts, names, true)
         } else {
             let parts = breadcrumb_parts(&path);
-            let names: Vec<_> = parts
-                .iter()
-                .map(|part| {
-                    part.file_name().map_or_else(
-                        || part.display().to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect();
+            let names: Vec<_> = parts.iter().map(|part| path_leaf_name(part)).collect();
             (parts, names, false)
         };
         let widths: Vec<_> = names
@@ -2803,8 +2816,7 @@ impl Workspace {
                 menu.add_css_class("crumb-overflow");
                 menu.set_tooltip_text(Some("More parent folders"));
                 for hidden in &parts[hidden_start..hidden_end] {
-                    let button =
-                        self.crumb_button(hidden, &hidden.display().to_string(), false, false);
+                    let button = self.crumb_button(hidden, &display_path(hidden), false, false);
                     let weak = menu.downgrade();
                     button.connect_clicked(move |_| {
                         if let Some(menu) = weak.upgrade() {
@@ -2861,7 +2873,7 @@ impl Workspace {
         } else {
             button.set_child(Some(&label));
         }
-        let full = path.display().to_string();
+        let full = display_path(path);
         button.set_tooltip_text(Some(&full));
         let accessible = if current {
             format!("Current folder: {full}")
@@ -3951,13 +3963,8 @@ impl Workspace {
                 .last_child()
                 .and_downcast::<gtk::Label>()
                 .expect("folder label");
-            label.set_text(
-                &node
-                    .path
-                    .file_name()
-                    .map_or_else(|| "/".into(), |s| s.to_string_lossy()),
-            );
-            label.set_tooltip_text(Some(&node.path.display().to_string()));
+            label.set_text(&path_leaf_name(&node.path));
+            label.set_tooltip_text(Some(&display_path(&node.path)));
             if let Some(ui) = weak.upgrade() {
                 ui.browser
                     .tree_rows
@@ -7050,10 +7057,7 @@ impl Workspace {
         for (index, path) in recents.iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             row.add_css_class("recent-location");
-            let leaf = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            );
+            let leaf = path_leaf_name(path);
             let open = gtk::Button::new();
             open.add_css_class("flat");
             open.add_css_class("recent-open");
@@ -7365,6 +7369,21 @@ mod tests {
         assert_eq!(history.entries.len(), 3);
         assert_eq!(history.entries[2].path, PathBuf::from("/four"));
         assert_eq!(history.target(1), None);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_and_leaf_name_handle_roots() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Photos"), r"C:\Photos");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\nas\photos"),
+            r"\\nas\photos"
+        );
+        assert_eq!(strip_verbatim_prefix("/home/photos"), "/home/photos");
+        assert_eq!(path_leaf_name(std::path::Path::new("/")), "/");
+        assert_eq!(
+            path_leaf_name(std::path::Path::new("/home/photos")),
+            "photos"
+        );
     }
 
     #[test]

@@ -1231,7 +1231,7 @@ impl Workspace {
         let binding = if matches!(action.id, "undo" | "redo") {
             self.binding_label(action).into()
         } else {
-            std::borrow::Cow::Borrowed(action.shortcut)
+            action.shortcut_label()
         };
         if binding.is_empty() {
             action.label.into()

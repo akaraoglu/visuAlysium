@@ -1,4 +1,6 @@
 //! Fixed inventory shared by buttons, menu, search, help and key dispatch.
+use std::borrow::Cow;
+
 pub struct Action {
     pub id: &'static str,
     pub label: &'static str,
@@ -7,20 +9,30 @@ pub struct Action {
     pub keys: &'static [&'static str],
     pub unavailable: Option<&'static str>,
 }
+impl Action {
+    /// Display-formatted default shortcut (`⌘` on macOS, `Ctrl+` elsewhere).
+    pub fn shortcut_label(&self) -> Cow<'static, str> {
+        #[cfg(target_os = "macos")]
+        if self.shortcut.contains("Ctrl+") {
+            return Cow::Owned(self.shortcut.replace("Ctrl+", "⌘"));
+        }
+        Cow::Borrowed(self.shortcut)
+    }
+}
 macro_rules! action {
     ($id:literal,$label:literal,$context:literal,$shortcut:literal,[$($key:literal),*]) => {
         Action {id:$id,label:$label,context:$context,shortcut:$shortcut,keys:&[$($key),*],unavailable:None}
     };
 }
 pub const INVENTORY: &[Action] = &[
-    action!("new", "New document…", "Document", "Ctrl+N", ["<Control>n"]),
-    action!("open", "Open…", "Document", "Ctrl+O", ["<Control>o"]),
+    action!("new", "New document…", "Document", "Ctrl+N", ["<Primary>n"]),
+    action!("open", "Open…", "Document", "Ctrl+O", ["<Primary>o"]),
     action!(
         "open-folder",
         "Open Folder…",
         "Browser",
         "Ctrl+Shift+O",
-        ["<Control><Shift>o"]
+        ["<Primary><Shift>o"]
     ),
     action!("browser", "Browser", "Browser", "BackSpace", []),
     action!("editor", "Viewer", "Browser", "", []),
@@ -29,7 +41,7 @@ pub const INVENTORY: &[Action] = &[
         "Edit folder location",
         "Browser",
         "Ctrl+L",
-        ["<Control>l"]
+        ["<Primary>l"]
     ),
     action!("folder-back", "Back", "Browser", "Alt+Left", []),
     action!("folder-forward", "Forward", "Browser", "Alt+Right", []),
@@ -56,28 +68,28 @@ pub const INVENTORY: &[Action] = &[
         "Select comparison pane 1",
         "Comparison",
         "Ctrl+1",
-        ["<Control>1"]
+        ["<Primary>1"]
     ),
     action!(
         "compare-pane-2",
         "Select comparison pane 2",
         "Comparison",
         "Ctrl+2",
-        ["<Control>2"]
+        ["<Primary>2"]
     ),
     action!(
         "compare-pane-3",
         "Select comparison pane 3",
         "Comparison",
         "Ctrl+3",
-        ["<Control>3"]
+        ["<Primary>3"]
     ),
     action!(
         "compare-pane-4",
         "Select comparison pane 4",
         "Comparison",
         "Ctrl+4",
-        ["<Control>4"]
+        ["<Primary>4"]
     ),
     action!("comparison", "Comparison workspace", "Browser", "", []),
     action!("filmstrip", "Show / hide filmstrip", "Browser", "", ["F9"]),
@@ -95,45 +107,45 @@ pub const INVENTORY: &[Action] = &[
         "Alt+Right",
         ["<Alt>Right"]
     ),
-    action!("save", "Save", "Document", "Ctrl+S", ["<Control>s"]),
+    action!("save", "Save", "Document", "Ctrl+S", ["<Primary>s"]),
     action!(
         "save-as",
         "Save project as…",
         "Document",
         "Ctrl+Shift+S",
-        ["<Control><Shift>s"]
+        ["<Primary><Shift>s"]
     ),
-    action!("export", "Export…", "Document", "Ctrl+E", ["<Control>e"]),
+    action!("export", "Export…", "Document", "Ctrl+E", ["<Primary>e"]),
     action!(
         "close",
         "Close document",
         "Document",
         "Ctrl+W",
-        ["<Control>w"]
+        ["<Primary>w"]
     ),
     action!(
         "quit",
         "Quit Visualysium",
         "Document",
         "Ctrl+Q",
-        ["<Control>q"]
+        ["<Primary>q"]
     ),
-    action!("undo", "Undo", "History", "Ctrl+Z", ["<Control>z"]),
+    action!("undo", "Undo", "History", "Ctrl+Z", ["<Primary>z"]),
     action!(
         "redo",
         "Redo",
         "History",
         "Ctrl+Shift+Z",
-        ["<Control><Shift>z"]
+        ["<Primary><Shift>z"]
     ),
     action!(
         "search",
         "Search actions…",
         "Workspace",
         "Ctrl+K",
-        ["<Control>k"]
+        ["<Primary>k"]
     ),
-    action!("fit", "Fit photograph", "View", "Ctrl+0", ["<Control>0"]),
+    action!("fit", "Fit photograph", "View", "Ctrl+0", ["<Primary>0"]),
     action!("actual", "Actual pixels · 100%", "View", "", []),
     action!("toggle-actual", "Toggle fit / actual", "View", "1", ["1"]),
     action!(
@@ -146,10 +158,10 @@ pub const INVENTORY: &[Action] = &[
             "equal",
             "<Shift>plus",
             "KP_Add",
-            "<Control>plus",
-            "<Control>equal",
-            "<Control><Shift>plus",
-            "<Control>KP_Add"
+            "<Primary>plus",
+            "<Primary>equal",
+            "<Primary><Shift>plus",
+            "<Primary>KP_Add"
         ]
     ),
     action!(
@@ -160,8 +172,8 @@ pub const INVENTORY: &[Action] = &[
         [
             "minus",
             "KP_Subtract",
-            "<Control>minus",
-            "<Control>KP_Subtract"
+            "<Primary>minus",
+            "<Primary>KP_Subtract"
         ]
     ),
     action!("zoom-200", "Zoom to 200%", "View", "2", ["2"]),
@@ -216,7 +228,7 @@ pub const INVENTORY: &[Action] = &[
         "Duplicate layer",
         "Layer",
         "Ctrl+J",
-        ["<Control>j"]
+        ["<Primary>j"]
     ),
     action!("delete-layer", "Delete layer", "Layer", "", []),
     action!("layer-up", "Move layer up", "Layer", "", []),
@@ -263,28 +275,28 @@ pub const INVENTORY: &[Action] = &[
         "Select All",
         "Selection",
         "Ctrl+A",
-        ["<Control>a"]
+        ["<Primary>a"]
     ),
     action!(
         "deselect",
         "Deselect",
         "Selection",
         "Ctrl+Shift+A",
-        ["<Control><Shift>a"]
+        ["<Primary><Shift>a"]
     ),
     action!(
         "selection-invert",
         "Invert selection",
         "Selection",
         "Ctrl+I",
-        ["<Control>i"]
+        ["<Primary>i"]
     ),
     action!(
         "selection-apply",
         "Apply selection preview",
         "Selection",
         "Ctrl+Return",
-        ["<Control>Return"]
+        ["<Primary>Return"]
     ),
     action!(
         "selection-cancel",
@@ -298,7 +310,7 @@ pub const INVENTORY: &[Action] = &[
         "Copy selection",
         "Selection",
         "Ctrl+C",
-        ["<Control>c"]
+        ["<Primary>c"]
     ),
     action!("marquee", "Marquee selection", "Tools", "M", ["m"]),
     action!("freehand", "Freehand / Polygon", "Tools", "L", ["l"]),
@@ -333,7 +345,7 @@ pub const INVENTORY: &[Action] = &[
         "Preferences…",
         "Workspace",
         "Ctrl+,",
-        ["<Control>comma"]
+        ["<Primary>comma"]
     ),
     action!("shortcuts", "Edit shortcuts…", "Workspace", "", []),
     action!("recovery", "Recover unsaved work…", "Workspace", "", []),
@@ -370,11 +382,11 @@ mod tests {
             ("zoom-200", "2"),
             ("zoom-300", "3"),
             ("zoom-400", "4"),
-            ("fit", "<Control>0"),
-            ("compare-pane-1", "<Control>1"),
-            ("compare-pane-2", "<Control>2"),
-            ("compare-pane-3", "<Control>3"),
-            ("compare-pane-4", "<Control>4"),
+            ("fit", "<Primary>0"),
+            ("compare-pane-1", "<Primary>1"),
+            ("compare-pane-2", "<Primary>2"),
+            ("compare-pane-3", "<Primary>3"),
+            ("compare-pane-4", "<Primary>4"),
             ("compare-selected", "p"),
         ] {
             assert!(get(id).keys.contains(&key));
@@ -405,8 +417,8 @@ mod tests {
             );
             assert!(!action.label.is_empty());
         }
-        assert_eq!(get("export").keys, ["<Control>e"]);
-        assert_eq!(get("preferences").keys, ["<Control>comma"]);
+        assert_eq!(get("export").keys, ["<Primary>e"]);
+        assert_eq!(get("preferences").keys, ["<Primary>comma"]);
     }
     #[test]
     fn editor_tool_keys_are_unique_and_available_as_navigation() {
