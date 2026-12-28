@@ -7175,8 +7175,8 @@ impl Workspace {
         let forward = self.navigation_forward.get();
         let previous = self.browser.adjacent_path(path, !forward);
         let mut next = self.browser.adjacent_path(path, forward);
-        let mut paths = Vec::with_capacity(5);
-        for _ in 0..4 {
+        let mut paths = Vec::with_capacity(3);
+        for _ in 0..2 {
             let Some(path) = next else { break };
             next = self.browser.adjacent_path(&path, forward);
             paths.push(path);

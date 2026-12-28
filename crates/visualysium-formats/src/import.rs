@@ -246,8 +246,13 @@ impl ViewingRaster {
     ) -> Result<Option<Srgb8Fit>, FormatError> {
         let source = match &self.pixels {
             ViewingPixels::Srgb8(raster) => raster.dimensions,
-            ViewingPixels::Integer(raster) if is_srgb8(raster) && raster.orientation == 1 => {
-                [raster.width, raster.height]
+            ViewingPixels::Integer(raster)
+                if raster.eight_bit
+                    && !raster.associated
+                    && !raster.other_colour
+                    && (1..=8).contains(&raster.orientation) =>
+            {
+                oriented_dimensions([raster.width, raster.height], raster.orientation)
             }
             ViewingPixels::Integer(_) => return Ok(None),
         };
@@ -257,7 +262,12 @@ impl ViewingRaster {
         let rgba = match &self.pixels {
             ViewingPixels::Srgb8(raster) => raster.pack_fit(dimensions, size, cancel)?,
             ViewingPixels::Integer(raster) => {
-                crate::raster::pack_srgb8_fit(raster, dimensions, size, cancel)?
+                let Some(rgba) =
+                    crate::raster::pack_srgb8_fit(raster, dimensions, size, limits, cancel)?
+                else {
+                    return Ok(None);
+                };
+                rgba
             }
         };
         Ok(Some(Srgb8Fit {

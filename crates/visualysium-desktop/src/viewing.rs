@@ -876,10 +876,10 @@ mod tests {
             ("grayalpha8.png", true),
             ("rgb8.tiff", true),
             ("rgba8.tiff", true),
-            ("orientation6.png", false),
+            ("orientation6.png", true),
             ("rgba16.png", false),
             ("associated16.tiff", false),
-            ("tagged.jpg", false),
+            ("tagged.jpg", true),
         ] {
             let mut file = File::open(fixtures.join(fixture)).unwrap();
             let source = decode_for_viewing(&mut file, None, &limits, &cancel)

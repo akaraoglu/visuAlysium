@@ -225,7 +225,23 @@ pub fn rgb_profile_in(
 }
 
 extern "C" {
-    fn vy_lcms_gray_float(
+    fn vy_lcms_float_cancel(
+        a: *const u8,
+        an: usize,
+        b: *const u8,
+        bn: usize,
+        p: *const u8,
+        pn: usize,
+        intent: u32,
+        proof: u32,
+        bpc: i32,
+        input: *const f32,
+        output: *mut f32,
+        n: u32,
+        cancel: extern "C" fn(*const std::ffi::c_void) -> i32,
+        cancel_ctx: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_lcms_gray_float_cancel(
         input_profile: *const u8,
         input_len: usize,
         output_profile: *const u8,
@@ -233,48 +249,172 @@ extern "C" {
         input: *const f32,
         output: *mut f32,
         pixels: u32,
+        cancel: extern "C" fn(*const std::ffi::c_void) -> i32,
+        cancel_ctx: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_lcms_rgba8_to_srgb(
+        input_profile: *const u8,
+        input_len: usize,
+        gray: i32,
+        rgba: *mut u8,
+        pixels: u32,
+        cancel: extern "C" fn(*const std::ffi::c_void) -> i32,
+        cancel_ctx: *const std::ffi::c_void,
     ) -> i32;
 }
-/// RGB profiles use the established RGB route; a true gray ICC is accepted only
-/// for a grayscale raster. Alpha always bypasses the colour transform.
-pub(crate) fn transform_raster_in(
+
+const VY_CANCELLED: i32 = -2_000_000_004;
+
+extern "C" fn lcms_cancelled(context: *const std::ffi::c_void) -> i32 {
+    // SAFETY: context points to the live CancelToken for the duration of the FFI call.
+    i32::from(
+        unsafe { &*context.cast::<visualysium_core::CancelToken>() }
+            .check()
+            .is_err(),
+    )
+}
+
+fn lcms_status(code: i32, cancel: &visualysium_core::CancelToken) -> Result<(), FormatError> {
+    if code == VY_CANCELLED {
+        cancel.check()?;
+        return Err(visualysium_core::CoreError::Cancelled.into());
+    }
+    status(NativeLibrary::LittleCms, code)
+}
+
+/// Compile one LittleCMS transform for the whole raster while still checking
+/// cancellation between 65,536-pixel chunks.
+pub(crate) fn transform_raster_cancel_in(
     spec: &ColourTransformSpec,
     input: &[[f32; 3]],
     gray: bool,
     resources: &visualysium_core::limits::Resources,
+    cancel: &visualysium_core::CancelToken,
 ) -> Result<visualysium_core::limits::OwnedBuffer<[f32; 3]>, FormatError> {
-    if spec.input.get(16..20) != Some(b"GRAY") {
-        return transform_float_in(spec, input, resources);
-    }
-    if !gray
-        || input.is_empty()
+    cancel.check()?;
+    if input.is_empty()
         || input.len() > u32::MAX as usize
         || input.iter().flatten().any(|v| !v.is_finite())
+        || spec.input.is_empty()
+        || spec.output.is_empty()
     {
+        return Err(FormatError::InvalidData("ICC transform inputs"));
+    }
+    let is_gray_icc = spec.input.get(16..20) == Some(b"GRAY");
+    if is_gray_icc && !gray {
         return Err(FormatError::InvalidData(
             "gray ICC requires grayscale samples",
         ));
     }
-    let charge = resources.cpu.reserve(input.len() * 12)?;
-    let _scratch = resources
-        .scratch
-        .reserve(input.len() * 24 + (spec.input.len() + spec.output.len()) * 4 + 4 * 1024 * 1024)?;
+    let output_charge = resources.cpu.reserve(
+        input
+            .len()
+            .checked_mul(12)
+            .ok_or(visualysium_core::CoreError::SizeOverflow)?,
+    )?;
+    let chunk_pixels = input.len().min(65536);
+    let _scratch = resources.scratch.reserve(
+        chunk_pixels
+            .checked_mul(24)
+            .and_then(|n| {
+                n.checked_add(
+                    spec.input
+                        .len()
+                        .checked_add(spec.output.len())?
+                        .checked_add(spec.proof.as_ref().map_or(0, |p| p.len()))?
+                        .checked_mul(4)?,
+                )
+            })
+            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+            .ok_or(visualysium_core::CoreError::SizeOverflow)?,
+    )?;
     let mut output = vec![[0.0f32; 3]; input.len()];
-    // SAFETY: packed RGB arrays have equal checked lengths. Native reads only
-    // the first gray channel of each input triplet and owns all LCMS handles.
-    status(NativeLibrary::LittleCms, unsafe {
-        vy_lcms_gray_float(
-            spec.input.as_ptr(),
-            spec.input.len(),
-            spec.output.as_ptr(),
-            spec.output.len(),
-            input.as_ptr().cast(),
-            output.as_mut_ptr().cast(),
-            input.len() as u32,
-        )
-    })?;
+    let code = if is_gray_icc {
+        // SAFETY: input/output slices and CancelToken stay live across the call.
+        unsafe {
+            vy_lcms_gray_float_cancel(
+                spec.input.as_ptr(),
+                spec.input.len(),
+                spec.output.as_ptr(),
+                spec.output.len(),
+                input.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                input.len() as u32,
+                lcms_cancelled,
+                std::ptr::from_ref(cancel).cast(),
+            )
+        }
+    } else {
+        let (p, pn) = spec
+            .proof
+            .as_ref()
+            .map(|p| (p.as_ptr(), p.len()))
+            .unwrap_or((std::ptr::null(), 0));
+        // SAFETY: input/output slices, profiles, and CancelToken stay live across the call.
+        unsafe {
+            vy_lcms_float_cancel(
+                spec.input.as_ptr(),
+                spec.input.len(),
+                spec.output.as_ptr(),
+                spec.output.len(),
+                p,
+                pn,
+                spec.intent as u32,
+                spec.proof_intent as u32,
+                i32::from(spec.black_point_compensation),
+                input.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                input.len() as u32,
+                lcms_cancelled,
+                std::ptr::from_ref(cancel).cast(),
+            )
+        }
+    };
+    lcms_status(code, cancel)?;
     if output.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(FormatError::InvalidData("gray ICC nonfinite output"));
+        return Err(FormatError::InvalidData("ICC nonfinite output"));
     }
-    Ok(visualysium_core::limits::OwnedBuffer::new(output, charge)?)
+    Ok(visualysium_core::limits::OwnedBuffer::new(
+        output,
+        output_charge,
+    )?)
+}
+
+/// Fast 8-bit viewing colour transform from an embedded RGB/GRAY ICC profile
+/// directly into display sRGB, preserving alpha in-place.
+pub(crate) fn transform_rgba8_to_srgb_in(
+    input_profile: &[u8],
+    gray: bool,
+    rgba: &mut [u8],
+    resources: &visualysium_core::limits::Resources,
+    cancel: &visualysium_core::CancelToken,
+) -> Result<(), FormatError> {
+    cancel.check()?;
+    if input_profile.is_empty() || rgba.is_empty() || !rgba.len().is_multiple_of(4) {
+        return Err(FormatError::InvalidData(
+            "ICC 8-bit viewing transform inputs",
+        ));
+    }
+    let pixels = u32::try_from(rgba.len() / 4)
+        .map_err(|_| FormatError::InvalidData("ICC 8-bit viewing pixel count"))?;
+    let _scratch = resources.scratch.reserve(
+        input_profile
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+            .ok_or(visualysium_core::CoreError::SizeOverflow)?,
+    )?;
+    // SAFETY: input_profile, rgba buffer, and CancelToken remain live across the call.
+    let code = unsafe {
+        vy_lcms_rgba8_to_srgb(
+            input_profile.as_ptr(),
+            input_profile.len(),
+            i32::from(gray),
+            rgba.as_mut_ptr(),
+            pixels,
+            lcms_cancelled,
+            std::ptr::from_ref(cancel).cast(),
+        )
+    };
+    lcms_status(code, cancel)
 }

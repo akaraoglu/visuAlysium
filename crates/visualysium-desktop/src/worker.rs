@@ -389,7 +389,7 @@ impl ViewPool {
                         .configure((warm_lanes - index).min(2))
                         .expect("WarmFit decode permits");
                 }
-                ResourceLimits::new(32_000_000, 512 << 20, 96 << 20)
+                ResourceLimits::new(100_000_000, 1600 << 20, 128 << 20)
                     .expect("warm decode limits")
                     .with_resources(warm.clone())
             })
@@ -403,7 +403,7 @@ impl ViewPool {
     fn new(wake: CompletionWake) -> Self {
         let count = thread::available_parallelism()
             .map_or(2, usize::from)
-            .clamp(2, 8);
+            .clamp(2, 4);
         Self::spawn(
             count,
             wake,
@@ -3542,5 +3542,17 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn warm_fit_limits_admit_50mp_and_pool_caps_warm_lanes() {
+        let resources = ViewPool::resources();
+        let (_fg, warm) = ViewPool::decode_limits(&resources, 2, 2);
+        assert_eq!(warm.len(), 2);
+        // 50 MP RGBA16 buffer (8 bytes/pixel = 384 MiB) must be admitted by WarmFit.
+        assert!(warm[0].image_bytes(8192, 6144, 4, 2).is_ok());
+        let mut pool = ViewPool::new(CompletionWake::default());
+        assert!((2..=4).contains(&pool.lanes.len()));
+        pool.shutdown();
     }
 }

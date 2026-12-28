@@ -9,6 +9,7 @@ constexpr int VY_INVALID = -2000000000;
 constexpr int VY_BUFFER_SMALL = -2000000001;
 constexpr int VY_ALLOCATION = -2000000002;
 constexpr int VY_EXCEPTION = -2000000003;
+constexpr int VY_CANCELLED = -2000000004;
 
 inline int vy_copy_text(const char* text, char* output, std::size_t capacity) noexcept {
     if (!text || !output) return VY_INVALID;

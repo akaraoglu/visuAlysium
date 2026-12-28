@@ -478,20 +478,13 @@ pub(crate) fn normalize(
             proof_intent: RenderingIntent::Relative,
             black_point_compensation: false,
         };
-        let charge = limits.resources().cpu.reserve(input.len() * 12)?;
-        let mut values = Vec::with_capacity(input.len());
-        // Keep the established native transform's scratch admission bounded and
-        // allow cancellation between float colour batches.
-        for batch in input.chunks(65536) {
-            cancel.check()?;
-            values.extend_from_slice(&crate::icc::transform_raster_in(
-                &spec,
-                batch,
-                raster.gray,
-                limits.resources(),
-            )?);
-        }
-        Some(owned(values, charge)?)
+        Some(crate::icc::transform_raster_cancel_in(
+            &spec,
+            &input,
+            raster.gray,
+            limits.resources(),
+            cancel,
+        )?)
     } else {
         None
     };
@@ -1794,7 +1787,7 @@ impl CompactSrgb8 {
             return Ok(bytes);
         }
         if self.channels == 3 {
-            pack_reduced_srgb8::<true>(
+            pack_reduced_srgb8::<true, false>(
                 self.dimensions,
                 dimensions,
                 size,
@@ -1802,7 +1795,7 @@ impl CompactSrgb8 {
                 cancel,
             )
         } else {
-            pack_reduced_srgb8::<false>(
+            pack_reduced_srgb8::<false, false>(
                 self.dimensions,
                 dimensions,
                 size,
@@ -1900,22 +1893,144 @@ impl CompactSrgb8 {
     }
 }
 
+fn unorient_xy(
+    dx: usize,
+    dy: usize,
+    width: usize,
+    height: usize,
+    orientation: u32,
+) -> (usize, usize) {
+    match orientation {
+        1 => (dx, dy),
+        2 => (width - 1 - dx, dy),
+        3 => (width - 1 - dx, height - 1 - dy),
+        4 => (dx, height - 1 - dy),
+        5 => (dy, dx),
+        6 => (dy, height - 1 - dx),
+        7 => (width - 1 - dy, height - 1 - dx),
+        8 => (width - 1 - dy, dx),
+        _ => (dx, dy),
+    }
+}
+
+fn oriented_srgb8_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4] + Sync + '_ {
+    let linear = srgb8_linear_table();
+    let width = raster.width as usize;
+    let height = raster.height as usize;
+    let orientation = raster.orientation;
+    move |dx, dy| {
+        let (sx, sy) = unorient_xy(dx, dy, width, height, orientation);
+        let at = (sy * width + sx) * 4;
+        let pixel = &raster.samples[at..at + 4];
+        let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|v| linear[usize::from(v >> 8)]);
+        [r, g, b, f32::from(pixel[3]) / 65535.0]
+    }
+}
+
+fn copy_srgb8_oriented(
+    raster: &Raster,
+    straight: bool,
+    bytes: &mut [u8],
+    cancel: &CancelToken,
+) -> Result<(), FormatError> {
+    if raster.orientation == 1 && !straight {
+        return copy_srgb8(raster, bytes, cancel);
+    }
+    if bytes.len() != raster.samples.len() {
+        return Err(CoreError::InvalidParameter("sRGB display buffer size").into());
+    }
+    let width = raster.width as usize;
+    let height = raster.height as usize;
+    let [out_w, out_h] =
+        crate::import::oriented_dimensions([raster.width, raster.height], raster.orientation)
+            .map(|n| n as usize);
+    let orientation = raster.orientation;
+    for (dy, dst_row) in bytes.chunks_exact_mut(out_w * 4).enumerate().take(out_h) {
+        cancel.check()?;
+        for (dx, pixel) in dst_row.chunks_exact_mut(4).enumerate() {
+            let (sx, sy) = unorient_xy(dx, dy, width, height, orientation);
+            let at = (sy * width + sx) * 4;
+            let sample = &raster.samples[at..at + 4];
+            let rgba = [sample[0], sample[1], sample[2], sample[3]].map(|v| (v >> 8) as u8);
+            pixel.copy_from_slice(&if straight {
+                rgba
+            } else {
+                premultiply_srgb8(rgba)
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pack_srgb8_fit(
     raster: &Raster,
     dimensions: [u32; 2],
     size: usize,
+    limits: &ResourceLimits,
     cancel: &CancelToken,
-) -> Result<Vec<u8>, FormatError> {
-    let source = [raster.width, raster.height];
-    if source == dimensions {
+) -> Result<Option<Vec<u8>>, FormatError> {
+    let source =
+        crate::import::oriented_dimensions([raster.width, raster.height], raster.orientation);
+    let has_icc = !raster.profile.is_empty();
+    let mut bytes = if source == dimensions {
         let mut bytes = vec![0; size];
-        copy_srgb8(raster, &mut bytes, cancel)?;
-        return Ok(bytes);
+        copy_srgb8_oriented(raster, has_icc, &mut bytes, cancel)?;
+        bytes
+    } else if has_icc {
+        if raster.orientation == 1 {
+            pack_reduced_srgb8::<false, true>(
+                source,
+                dimensions,
+                size,
+                srgb8_sampler(raster),
+                cancel,
+            )?
+        } else {
+            pack_reduced_srgb8::<false, true>(
+                source,
+                dimensions,
+                size,
+                oriented_srgb8_sampler(raster),
+                cancel,
+            )?
+        }
+    } else if raster.orientation == 1 {
+        pack_reduced_srgb8::<false, false>(source, dimensions, size, srgb8_sampler(raster), cancel)?
+    } else {
+        pack_reduced_srgb8::<false, false>(
+            source,
+            dimensions,
+            size,
+            oriented_srgb8_sampler(raster),
+            cancel,
+        )?
+    };
+    if has_icc {
+        match crate::icc::transform_rgba8_to_srgb_in(
+            &raster.profile,
+            raster.gray,
+            &mut bytes,
+            limits.resources(),
+            cancel,
+        ) {
+            Ok(()) => {}
+            Err(FormatError::Core(CoreError::Cancelled)) => {
+                return Err(FormatError::Core(CoreError::Cancelled));
+            }
+            // Fall back to canonical float normalization for unsupported or invalid ICC profiles.
+            Err(_) => return Ok(None),
+        }
+        for pixel in bytes.chunks_exact_mut(4) {
+            if pixel[3] != 255 {
+                let premul = premultiply_srgb8([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                pixel.copy_from_slice(&premul);
+            }
+        }
     }
-    pack_reduced_srgb8::<false>(source, dimensions, size, srgb8_sampler(raster), cancel)
+    Ok(Some(bytes))
 }
 
-fn pack_reduced_srgb8<const OPAQUE: bool>(
+fn pack_reduced_srgb8<const OPAQUE: bool, const STRAIGHT: bool>(
     source: [u32; 2],
     dimensions @ [width, height]: [u32; 2],
     size: usize,
@@ -1937,7 +2052,7 @@ fn pack_reduced_srgb8<const OPAQUE: bool>(
     let write_band = |start: usize, band: &mut [u8]| {
         let end = start + band.len() / stride;
         let mut pixels = band.chunks_exact_mut(4);
-        reduce_rows::<OPAQUE>(
+        reduce_rows::<OPAQUE, STRAIGHT>(
             source,
             dimensions,
             start as u32..end as u32,
@@ -2002,7 +2117,7 @@ impl Drop for FitHelpers {
     }
 }
 
-fn reduce_rows<const OPAQUE: bool>(
+fn reduce_rows<const OPAQUE: bool, const STRAIGHT: bool>(
     [width, height]: [u32; 2],
     [out_width, out_height]: [u32; 2],
     rows: std::ops::Range<u32>,
@@ -2087,7 +2202,14 @@ fn reduce_rows<const OPAQUE: bool>(
             } else {
                 [0.0; 3]
             };
-            write(display_srgb8(rgb, (sum[3] / count) as f32));
+            let alpha = (sum[3] / count) as f32;
+            let pixel = if STRAIGHT {
+                let [r, g, b, _] = display_srgb8(rgb, 1.0);
+                [r, g, b, (alpha * 255.0).round_ties_even() as u8]
+            } else {
+                display_srgb8(rgb, alpha)
+            };
+            write(pixel);
             left = right;
         }
     }
@@ -2420,14 +2542,14 @@ mod viewing_tests {
             )
             .unwrap();
             let actual = if opaque {
-                pack_reduced_srgb8::<true>(source, dimensions, size, sample, &cancel)
+                pack_reduced_srgb8::<true, false>(source, dimensions, size, sample, &cancel)
             } else {
-                pack_reduced_srgb8::<false>(source, dimensions, size, sample, &cancel)
+                pack_reduced_srgb8::<false, false>(source, dimensions, size, sample, &cancel)
             };
             assert_eq!(actual.unwrap(), expected);
         }
         let calls = std::cell::Cell::new(0);
-        let result = reduce_rows::<true>(
+        let result = reduce_rows::<true, false>(
             source,
             [1, 1],
             0..1,
@@ -2465,7 +2587,9 @@ mod viewing_tests {
                 let size = (dimensions[0] * dimensions[1] * 4) as usize;
                 assert_eq!(
                     actual.pack_fit(dimensions, size, &cancel).unwrap(),
-                    pack_srgb8_fit(&reference, dimensions, size, &cancel).unwrap()
+                    pack_srgb8_fit(&reference, dimensions, size, &limits, &cancel)
+                        .unwrap()
+                        .unwrap()
                 );
             }
             let roi = RectI {
@@ -2816,5 +2940,120 @@ mod viewing_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pack_srgb8_fit_handles_all_orientations_icc_and_invalid_profile() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let policy = ProfilePolicy::ExplicitDefaultSRgb;
+        let icc_profile = decode_jpeg(
+            include_bytes!("../tests/data/common-raster/tagged.jpg"),
+            &limits,
+            &cancel,
+        )
+        .unwrap()
+        .profile;
+        assert!(!icc_profile.is_empty());
+
+        for has_icc in [false, true] {
+            for orientation in 1..=8u32 {
+                let (w, h) = (6u32, 4u32);
+                let mut samples = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let r = ((x * 41 + y * 13) % 256) as u16 * 257;
+                        let g = ((x * 19 + y * 53 + 20) % 256) as u16 * 257;
+                        let b = ((x * 7 + y * 29 + 90) % 256) as u16 * 257;
+                        let a = if (x + y) % 3 == 0 {
+                            180 * 257
+                        } else {
+                            u16::MAX
+                        };
+                        samples.extend([r, g, b, a]);
+                    }
+                }
+                let charge = limits
+                    .resources()
+                    .cpu
+                    .reserve(samples.capacity() * 2)
+                    .unwrap();
+                let profile = if has_icc {
+                    copy_profile(&icc_profile, &limits).unwrap()
+                } else {
+                    copy_profile(&[], &limits).unwrap()
+                };
+                let raster = Raster {
+                    width: w,
+                    height: h,
+                    samples: owned(samples, charge).unwrap(),
+                    profile,
+                    eight_bit: true,
+                    gray: false,
+                    orientation,
+                    associated: false,
+                    declared_srgb: !has_icc,
+                    other_colour: false,
+                    detail: "fit_srgb8 fixture".into(),
+                };
+                let (full, _, _) =
+                    normalize(&raster, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
+                let oriented = [full.width(), full.height()];
+                for edge in [2, oriented[0].max(oriented[1])] {
+                    let dims = fit_dimensions(oriented, edge).unwrap();
+                    let size = (dims[0] * dims[1] * 4) as usize;
+                    let actual = pack_srgb8_fit(&raster, dims, size, &limits, &cancel)
+                        .unwrap()
+                        .expect("expected direct sRGB8 fit");
+                    let reduced = preview_frame(full.clone(), edge, &limits, &cancel).unwrap();
+                    let mut expected = Vec::with_capacity(size);
+                    for px in reduced.pixels().chunks_exact(4) {
+                        let a = px[3];
+                        let straight_srgb = visualysium_core::colour::from_working(
+                            [px[0], px[1], px[2]],
+                            visualysium_core::colour::RgbSpace::LinearRec709,
+                        );
+                        expected.extend(display_srgb8(straight_srgb, a));
+                    }
+                    assert_eq!(actual.len(), expected.len());
+                    let tol = if has_icc && edge < oriented[0].max(oriented[1]) {
+                        16
+                    } else {
+                        1
+                    };
+                    for (a, b) in actual.chunks_exact(4).zip(expected.chunks_exact(4)) {
+                        assert_eq!(
+                            a[3], b[3],
+                            "alpha mismatch has_icc={has_icc} o={orientation}"
+                        );
+                        for c in 0..3 {
+                            assert!(
+                                a[c].abs_diff(b[c]) <= tol,
+                                "channel {c} mismatch {a:?} vs {b:?} has_icc={has_icc} o={orientation} edge={edge}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Malformed ICC falls back safely to Ok(None) so canonical float normalize handles it.
+        let charge = limits.resources().cpu.reserve(4 * 2).unwrap();
+        let bad = Raster {
+            width: 1,
+            height: 1,
+            samples: owned(vec![u16::MAX; 4], charge).unwrap(),
+            profile: copy_profile(b"not-a-valid-icc-profile", &limits).unwrap(),
+            eight_bit: true,
+            gray: false,
+            orientation: 1,
+            associated: false,
+            declared_srgb: false,
+            other_colour: false,
+            detail: "bad icc".into(),
+        };
+        assert!(pack_srgb8_fit(&bad, [1, 1], 4, &limits, &cancel)
+            .unwrap()
+            .is_none());
     }
 }

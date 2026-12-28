@@ -102,15 +102,91 @@ extern "C" int vy_lcms_rgb_profile(int space,unsigned char* output,std::size_t c
  }catch(...){return VY_EXCEPTION;}
 }
 
-extern "C" int vy_lcms_gray_float(const unsigned char* input_profile,std::size_t input_len,
- const unsigned char* output_profile,std::size_t output_len,const float* input,float* output,unsigned int pixels) noexcept {
+extern "C" int vy_lcms_float_cancel(const unsigned char* input_profile,std::size_t input_len,
+ const unsigned char* output_profile,std::size_t output_len,const unsigned char* proof_profile,std::size_t proof_len,
+ unsigned int intent,unsigned int proof_intent,int bpc,const float* input,float* output,unsigned int pixels,
+ Cancel cancel,const void* cancel_ctx) noexcept {
+ if(!input_profile||!output_profile||!input||!output||!pixels||input_len>UINT32_MAX||output_len>UINT32_MAX||proof_len>UINT32_MAX||intent>3||proof_intent>3)return VY_INVALID;
+ try {
+    if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+    const Profile in{cmsOpenProfileFromMem(input_profile,input_len)},out{cmsOpenProfileFromMem(output_profile,output_len)},proof{proof_profile?cmsOpenProfileFromMem(proof_profile,proof_len):nullptr};
+    if(!in.value||!out.value||(proof_profile&&!proof.value))return -1;
+    if(cmsGetColorSpace(in.value)!=cmsSigRgbData||cmsGetColorSpace(out.value)!=cmsSigRgbData)return VY_INVALID;
+    const auto flags=cmsFLAGS_NOCACHE|cmsFLAGS_NOOPTIMIZE|(bpc?cmsFLAGS_BLACKPOINTCOMPENSATION:0);
+    const Transform transform{proof.value?cmsCreateProofingTransform(in.value,TYPE_RGB_FLT,out.value,TYPE_RGB_FLT,proof.value,intent,proof_intent,flags|cmsFLAGS_SOFTPROOFING):cmsCreateTransform(in.value,TYPE_RGB_FLT,out.value,TYPE_RGB_FLT,intent,flags)};
+    if(!transform.value)return -1;
+    constexpr unsigned int CHUNK=65536;
+    for(unsigned int offset=0;offset<pixels;offset+=CHUNK) {
+       if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+       const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
+       cmsDoTransform(transform.value,input+std::size_t(offset)*3,output+std::size_t(offset)*3,count);
+    }
+    return 0;
+ }catch(...){return VY_EXCEPTION;}
+}
+
+extern "C" int vy_lcms_gray_float_cancel(const unsigned char* input_profile,std::size_t input_len,
+ const unsigned char* output_profile,std::size_t output_len,const float* input,float* output,unsigned int pixels,
+ Cancel cancel,const void* cancel_ctx) noexcept {
  if(!input_profile||!output_profile||!input||!output||!pixels||input_len>UINT32_MAX||output_len>UINT32_MAX)return VY_INVALID;
  try {
+    if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
     const Profile in{cmsOpenProfileFromMem(input_profile,input_len)},out{cmsOpenProfileFromMem(output_profile,output_len)};
     if(!in.value||!out.value||cmsGetColorSpace(in.value)!=cmsSigGrayData||cmsGetColorSpace(out.value)!=cmsSigRgbData)return -1;
     const Transform transform{cmsCreateTransform(in.value,TYPE_GRAY_FLT,out.value,TYPE_RGB_FLT,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_NOCACHE|cmsFLAGS_NOOPTIMIZE)};
     if(!transform.value)return -1;
-    for(unsigned int i=0;i<pixels;i++)cmsDoTransform(transform.value,input+std::size_t(i)*3,output+std::size_t(i)*3,1);
+    constexpr unsigned int CHUNK=65536;
+    std::vector<float> gray_chunk;
+    gray_chunk.reserve(pixels<CHUNK?pixels:CHUNK);
+    for(unsigned int offset=0;offset<pixels;offset+=CHUNK) {
+       if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+       const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
+       gray_chunk.resize(count);
+       for(unsigned int i=0;i<count;i++)gray_chunk[i]=input[std::size_t(offset+i)*3];
+       cmsDoTransform(transform.value,gray_chunk.data(),output+std::size_t(offset)*3,count);
+    }
     return 0;
+ }catch(...){return VY_EXCEPTION;}
+}
+
+extern "C" int vy_lcms_rgba8_to_srgb(const unsigned char* input_profile,std::size_t input_len,
+ int gray,unsigned char* rgba,unsigned int pixels,Cancel cancel,const void* cancel_ctx) noexcept {
+ if(!input_profile||!rgba||!pixels||input_len>UINT32_MAX)return VY_INVALID;
+ try {
+    if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+    const Profile in{cmsOpenProfileFromMem(input_profile,input_len)},out{cmsCreate_sRGBProfile()};
+    if(!in.value||!out.value)return -1;
+    const cmsColorSpaceSignature space=cmsGetColorSpace(in.value);
+    constexpr unsigned int CHUNK=65536;
+    if(space==cmsSigRgbData) {
+       const Transform transform{cmsCreateTransform(in.value,TYPE_RGBA_8,out.value,TYPE_RGBA_8,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
+       if(!transform.value)return -1;
+       for(unsigned int offset=0;offset<pixels;offset+=CHUNK) {
+          if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+          const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
+          unsigned char* slice=rgba+std::size_t(offset)*4;
+          cmsDoTransform(transform.value,slice,slice,count);
+       }
+       return 0;
+    }
+    if(space==cmsSigGrayData&&gray) {
+       const Transform transform{cmsCreateTransform(in.value,TYPE_GRAYA_8,out.value,TYPE_RGBA_8,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
+       if(!transform.value)return -1;
+       std::vector<unsigned char> chunk;
+       chunk.reserve(std::size_t(pixels<CHUNK?pixels:CHUNK)*2);
+       for(unsigned int offset=0;offset<pixels;offset+=CHUNK) {
+          if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
+          const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
+          chunk.resize(std::size_t(count)*2);
+          unsigned char* slice=rgba+std::size_t(offset)*4;
+          for(unsigned int i=0;i<count;i++) {
+             chunk[std::size_t(i)*2]=slice[std::size_t(i)*4];
+             chunk[std::size_t(i)*2+1]=slice[std::size_t(i)*4+3];
+          }
+          cmsDoTransform(transform.value,chunk.data(),slice,count);
+       }
+       return 0;
+    }
+    return -1;
  }catch(...){return VY_EXCEPTION;}
 }
