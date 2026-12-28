@@ -1413,7 +1413,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
                         ui.schedule_browser_thumbnails();
                         break;
                     }
-                    let delay = if ui.browser.is_scrolling() { 8 } else { 2 };
+                    let delay = if ui.browser.is_scrolling() { 4 } else { 2 };
                     drop(ui);
                     glib::timeout_future_with_priority(
                         glib::Priority::DEFAULT_IDLE,

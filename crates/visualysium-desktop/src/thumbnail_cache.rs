@@ -193,10 +193,74 @@ fn create_cache_temp(temp: &Path) -> io::Result<File> {
     opts.open(temp)
 }
 
+#[derive(Clone)]
 pub(super) struct Cache {
     root: PathBuf,
     digest: [u8; 32],
     name: String,
+}
+
+enum WriterMsg {
+    Write {
+        cache: Cache,
+        stamp: Stamp,
+        edge: u32,
+        source_dimensions: [u32; 2],
+        dimensions: [u32; 2],
+        detail: String,
+        rgba: Vec<u8>,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+fn writer_channel() -> &'static std::sync::mpsc::SyncSender<WriterMsg> {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<WriterMsg>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(256);
+        let _ = std::thread::Builder::new()
+            .name("visualysium-thumb-writer".into())
+            .spawn(move || {
+                let limits = ResourceLimits::default();
+                let cancel = CancelToken::default();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WriterMsg::Write {
+                            cache,
+                            stamp,
+                            edge,
+                            source_dimensions,
+                            dimensions,
+                            detail,
+                            rgba,
+                        } => {
+                            cache.write_raw(
+                                stamp,
+                                edge,
+                                source_dimensions,
+                                dimensions,
+                                &detail,
+                                &rgba,
+                                &limits,
+                                &cancel,
+                                || true,
+                            );
+                        }
+                        WriterMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+pub(crate) fn flush_writes() {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    if writer_channel().send(WriterMsg::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(Duration::from_millis(500));
+    }
 }
 
 impl Cache {
@@ -355,6 +419,7 @@ impl Cache {
         })
     }
 
+    #[cfg(test)]
     pub fn write(
         &self,
         stamp: Stamp,
@@ -364,16 +429,62 @@ impl Cache {
         cancel: &CancelToken,
         valid: impl FnOnce() -> bool,
     ) {
-        let dimensions = image.pixels.dimensions;
-        if image.detail.len() > DETAIL
+        self.write_raw(
+            stamp,
+            edge,
+            image.source_dimensions,
+            image.pixels.dimensions,
+            &image.detail,
+            &image.pixels.rgba,
+            limits,
+            cancel,
+            valid,
+        );
+    }
+
+    pub fn write_async(
+        &self,
+        stamp: Stamp,
+        edge: u32,
+        source_dimensions: [u32; 2],
+        dimensions: [u32; 2],
+        detail: String,
+        rgba: Vec<u8>,
+    ) {
+        if detail.len() > DETAIL {
+            return;
+        }
+        let _ = writer_channel().try_send(WriterMsg::Write {
+            cache: self.clone(),
+            stamp,
+            edge,
+            source_dimensions,
+            dimensions,
+            detail,
+            rgba,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_raw(
+        &self,
+        stamp: Stamp,
+        edge: u32,
+        source_dimensions: [u32; 2],
+        dimensions: [u32; 2],
+        detail: &str,
+        rgba: &[u8],
+        limits: &ResourceLimits,
+        cancel: &CancelToken,
+        valid: impl FnOnce() -> bool,
+    ) {
+        if detail.len() > DETAIL
             || cancel.check().is_err()
-            || geometry(image.source_dimensions, dimensions, edge, limits)
-                != Some(image.pixels.rgba.len())
+            || geometry(source_dimensions, dimensions, edge, limits) != Some(rgba.len())
         {
             return;
         }
         let Some(dir) = self.shard(true) else { return };
-        let rgba = &image.pixels.rgba;
         let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
         let jpeg;
         let payload = if opaque {
@@ -383,17 +494,17 @@ impl Cache {
             jpeg = encoded;
             jpeg.as_ref()
         } else {
-            rgba.as_slice()
+            rgba
         };
-        let detail_len = image.detail.len();
+        let detail_len = detail.len();
         let mut header = [0; HEADER];
         header[..6].copy_from_slice(b"VYTH\x01\0");
         header[6] = if opaque { 1 } else { 2 };
         for (at, value) in [
             (8, PIPELINE),
             (12, edge),
-            (32, image.source_dimensions[0]),
-            (36, image.source_dimensions[1]),
+            (32, source_dimensions[0]),
+            (36, source_dimensions[1]),
             (40, dimensions[0]),
             (44, dimensions[1]),
             (48, detail_len as u32),
@@ -419,7 +530,7 @@ impl Cache {
         };
         let written = file
             .write_all(&header)
-            .and_then(|()| file.write_all(&image.detail.as_bytes()[..detail_len]))
+            .and_then(|()| file.write_all(&detail.as_bytes()[..detail_len]))
             .and_then(|()| file.write_all(payload));
         drop(file);
         if written.is_ok()

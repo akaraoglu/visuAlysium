@@ -713,8 +713,17 @@ impl Workspace {
                         ui.mouse_forward();
                         return glib::Propagation::Stop;
                     }
-                    gdk::Key::BackSpace if ui.back_to_browser() => {
-                        return glib::Propagation::Stop;
+                    gdk::Key::BackSpace => {
+                        if ui.back_to_browser() {
+                            return glib::Propagation::Stop;
+                        }
+                        let in_popover = gtk::prelude::GtkWindowExt::focus(&ui.window)
+                            .is_some_and(|w| w.ancestor(gtk::Popover::static_type()).is_some());
+                        if ui.is_browser() && !ui.browser.has_open_menu() && !in_popover {
+                            ui.back_forward_mode.set(None);
+                            ui.folder_back_or_up();
+                            return glib::Propagation::Stop;
+                        }
                     }
                     _ => {}
                 }

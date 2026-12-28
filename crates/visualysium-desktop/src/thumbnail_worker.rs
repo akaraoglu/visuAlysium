@@ -121,12 +121,13 @@ impl Tier {
 type Decoded = Result<(DisplayFrame, [u32; 2], String), String>;
 const CPU_BUDGET: usize = 1024 << 20;
 const SCRATCH_BUDGET: usize = 1024 << 20;
+const PENDING_MULT: usize = 8;
 
 type Observed = Option<(u64, Option<std::time::SystemTime>)>;
 
 enum Outcome {
     Complete(Decoded, Observed),
-    Promote,
+    Promote(Option<Tier>),
 }
 
 impl ThumbnailWorker {
@@ -134,13 +135,13 @@ impl ThumbnailWorker {
         let count = std::env::var("VISUALYSIUM_THUMB_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .filter(|count| (2..=12).contains(count))
+            .filter(|count| (2..=16).contains(count))
             .unwrap_or_else(|| {
                 thread::available_parallelism()
                     .map_or(2, |n| n.get())
-                    .clamp(2, 12)
+                    .clamp(2, 16)
             });
-        Self::spawn(count, Arc::new(decode))
+        Self::spawn(count, Arc::new(decode_with_pool))
     }
     fn spawn(count: usize, decoder: Arc<Decoder>) -> Self {
         let wake = super::CompletionWake::default();
@@ -148,26 +149,27 @@ impl ThumbnailWorker {
             Resources::new(CPU_BUDGET, SCRATCH_BUDGET, 1, 256 << 20).expect("thumbnail resources");
         let (send, jobs) = mpsc::sync_channel::<(Work, Resources, Reservation, Reservation)>(count);
         let jobs = Arc::new(Mutex::new(jobs));
-        let (finish, receive) = mpsc::sync_channel(count);
+        let (finish, receive) = mpsc::sync_channel(count * 2);
         let handles = (0..count)
             .map(|i| {
                 let wake = wake.clone();
                 let jobs = jobs.clone();
                 let finish = finish.clone();
                 let decoder = decoder.clone();
+                let pool = resources.clone();
                 thread::Builder::new()
                     .name(format!("visualysium-thumbnail-{i}"))
                     .spawn(move || loop {
-                        let (work, resources, cpu, scratch) =
+                        let (work, lane, cpu, scratch) =
                             match jobs.lock().expect("thumbnail receive").recv() {
                                 Ok(r) => r,
                                 Err(_) => break,
                             };
                         super::loading_stage("browse_queue_wait", work.queued);
                         let started = std::time::Instant::now();
-                        let result = decoder(&work.request, &resources, work.tier);
+                        let result = decoder(&work.request, &lane, &pool, work.tier);
                         super::loading_stage("browse_worker", started);
-                        drop((resources, cpu, scratch));
+                        drop((lane, cpu, scratch));
                         if finish.send((work, result)).is_err() {
                             break;
                         }
@@ -190,20 +192,58 @@ impl ThumbnailWorker {
     pub fn notification(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.wake.notification()
     }
+    fn max_speculative(&self) -> usize {
+        (self.count / 3).clamp(1, 4)
+    }
+    fn active_speculative(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|(_, token, speculative)| *speculative && token.check().is_ok())
+            .count()
+            + self
+                .pending
+                .iter()
+                .filter(|work| work.request.speculative && work.request.cancel.check().is_ok())
+                .count()
+    }
+    pub fn prune_cancelled(&mut self) -> Vec<Request> {
+        let mut removed = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.pending.len());
+        while let Some(work) = self.pending.pop_front() {
+            if work.request.cancel.check().is_err() {
+                removed.push(work.request);
+            } else {
+                kept.push_back(work);
+            }
+        }
+        self.pending = kept;
+        removed
+    }
+    pub fn promote_speculative(&mut self, serial: u64) {
+        for work in &mut self.pending {
+            if work.request.serial == serial {
+                work.request.speculative = false;
+                break;
+            }
+        }
+        for (id, _, speculative) in &mut self.active {
+            if *id == serial {
+                *speculative = false;
+                break;
+            }
+        }
+    }
     pub fn enqueue(&mut self, request: Request) -> bool {
         if self.handles.iter().all(|handle| handle.is_finished()) {
             self.send.take();
         }
         let tier = Tier::initial(&request);
         if self.send.is_none()
-            || self.pending.len() >= 4 * self.count
+            || self.pending.len() >= PENDING_MULT * self.count
             || (request.speculative
                 && (!self.can_speculate() || !self.has_speculative_capacity(tier, request.edge)))
         {
             return false;
-        }
-        if !request.speculative {
-            self.cancel_speculation();
         }
         self.pending.push_back(Work {
             request,
@@ -214,12 +254,15 @@ impl ThumbnailWorker {
         true
     }
     pub fn can_start_visible(&self) -> bool {
-        self.send.is_some() && self.pending.len() < 4 * self.count
+        self.send.is_some() && self.pending.len() < PENDING_MULT * self.count
     }
     pub fn can_speculate(&self) -> bool {
         self.send.is_some()
-            && self.pending.is_empty()
-            && !self.active.iter().any(|(_, _, speculative)| *speculative)
+            && !self
+                .pending
+                .iter()
+                .any(|work| !work.request.speculative && work.request.cancel.check().is_ok())
+            && self.active_speculative() < self.max_speculative()
             && self.has_speculative_capacity(Tier::CacheOnly, None)
     }
     fn has_speculative_capacity(&self, tier: Tier, edge: Option<u32>) -> bool {
@@ -230,18 +273,6 @@ impl ThumbnailWorker {
         let (visible_cpu, visible_scratch) = Tier::Normal.budget(None);
         self.resources.cpu.used() + cpu + visible_cpu <= CPU_BUDGET
             && self.resources.scratch.used() + scratch + visible_scratch <= SCRATCH_BUDGET
-    }
-    pub fn cancel_speculation(&mut self) {
-        for work in &self.pending {
-            if work.request.speculative {
-                work.request.cancel.cancel();
-            }
-        }
-        for (_, token, speculative) in &self.active {
-            if *speculative {
-                token.cancel();
-            }
-        }
     }
     fn dispatch(&mut self) {
         while self.active.len() < self.count {
@@ -334,18 +365,17 @@ impl ThumbnailWorker {
             self.active.retain(|(id, ..)| *id != work.request.serial);
             let (result, observed) = match outcome {
                 Outcome::Complete(result, observed) => (result, observed),
-                Outcome::Promote if work.request.cancel.check().is_err() => {
+                Outcome::Promote(_) if work.request.cancel.check().is_err() => {
                     (Err("Thumbnail cancelled".into()), None)
                 }
-                Outcome::Promote => match work
-                    .tier
-                    .next(&work.request)
+                Outcome::Promote(next_tier) => match next_tier
+                    .or_else(|| work.tier.next(&work.request))
                     .filter(|tier| !work.request.speculative || *tier != Tier::Large)
                 {
                     Some(tier) => {
                         work.tier = tier;
                         work.queued = std::time::Instant::now();
-                        let deferred = if self.pending.len() == 4 * self.count {
+                        let deferred = if self.pending.len() == PENDING_MULT * self.count {
                             self.pending.pop_back()
                         } else {
                             None
@@ -386,11 +416,15 @@ impl ThumbnailWorker {
         }
     }
     pub fn shutdown(&mut self) {
+        let was_open = self.send.is_some();
         self.cancel();
         self.send.take();
         let (_, empty) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.receive, empty));
         self.wake.signal();
+        if was_open {
+            crate::thumbnail_cache::flush_writes();
+        }
     }
     pub fn finished(&self) -> bool {
         self.handles.iter().all(|h| h.is_finished())
@@ -401,7 +435,7 @@ impl Drop for ThumbnailWorker {
         self.shutdown();
     }
 }
-type Decoder = dyn Fn(&Request, &Resources, Tier) -> Outcome + Send + Sync;
+type Decoder = dyn Fn(&Request, &Resources, &Resources, Tier) -> Outcome + Send + Sync;
 
 fn is_native(request: &Request) -> bool {
     request
@@ -411,10 +445,20 @@ fn is_native(request: &Request) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("vlys"))
 }
 
-fn decode(request: &Request, resources: &Resources, tier: Tier) -> Outcome {
-    match decode_image_observed(request, resources, tier) {
-        Ok(Some((result, observed))) => Outcome::Complete(Ok(result), Some(observed)),
-        Ok(None) => Outcome::Promote,
+enum DecodeStep {
+    Complete(DecodedThumbnail, ObservedFacts),
+    Promote(Option<Tier>),
+}
+
+fn decode_with_pool(
+    request: &Request,
+    resources: &Resources,
+    pool: &Resources,
+    tier: Tier,
+) -> Outcome {
+    match decode_image_observed(request, resources, Some(pool), tier) {
+        Ok(DecodeStep::Complete(result, observed)) => Outcome::Complete(Ok(result), Some(observed)),
+        Ok(DecodeStep::Promote(next)) => Outcome::Promote(next),
         Err(error) => Outcome::Complete(Err(error), None),
     }
 }
@@ -425,7 +469,10 @@ fn decode_image(
     resources: &Resources,
     tier: Tier,
 ) -> Result<Option<(DisplayFrame, [u32; 2], String)>, String> {
-    decode_image_observed(request, resources, tier).map(|opt| opt.map(|(result, _)| result))
+    match decode_image_observed(request, resources, None, tier)? {
+        DecodeStep::Complete(result, _) => Ok(Some(result)),
+        DecodeStep::Promote(_) => Ok(None),
+    }
 }
 
 type DecodedThumbnail = (DisplayFrame, [u32; 2], String);
@@ -434,8 +481,9 @@ type ObservedFacts = (u64, Option<std::time::SystemTime>);
 fn decode_image_observed(
     request: &Request,
     resources: &Resources,
+    pool: Option<&Resources>,
     tier: Tier,
-) -> Result<Option<(DecodedThumbnail, ObservedFacts)>, String> {
+) -> Result<DecodeStep, String> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::{
@@ -494,19 +542,32 @@ fn decode_image_observed(
         let file = file.as_ref().expect("native thumbnail opens file");
         let result = super::native_thumbnail(&canonical, &request.cancel, resources)?;
         return valid(file)
-            .then_some(Some((result, (observed_len, observed_modified))))
+            .then_some(DecodeStep::Complete(
+                result,
+                (observed_len, observed_modified),
+            ))
             .ok_or_else(|| CHANGED.into());
     }
     let edge = request.edge.unwrap_or(256);
     let stamp = observed_modified.and_then(|time| Stamp::new(time, observed_len));
     let cache = stamp.and_then(|stamp| Some((Cache::new(&canonical)?, stamp)));
-    let mut work = resources.clone();
-    work.ui = ResourcePool::bounded_by(edge as usize * edge as usize * 4, work.scratch.clone())
-        .map_err(|error| error.to_string())?;
-    let limits = ResourceLimits::new(40_000_000, 768_000_000, 128_000_000)
-        .map_err(|error| error.to_string())?
-        .with_resources(work);
-    let image = if tier == Tier::CacheOnly {
+    let make_limits = |lane: &Resources| -> Result<ResourceLimits, String> {
+        let mut work = lane.clone();
+        work.ui = ResourcePool::bounded_by(edge as usize * edge as usize * 4, work.scratch.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(ResourceLimits::new(40_000_000, 768_000_000, 128_000_000)
+            .map_err(|error| error.to_string())?
+            .with_resources(work))
+    };
+
+    // Track inline upgrade reservations so resource accounting stays exact.
+    let mut _inline_upgrade: Option<(Reservation, Reservation)> = None;
+    let mut active_tier = tier;
+    let mut active_lane = resources.clone();
+    let mut cache_hit = None;
+
+    if tier == Tier::CacheOnly {
+        let limits = make_limits(&active_lane)?;
         let started = std::time::Instant::now();
         let result = cache
             .as_ref()
@@ -519,11 +580,52 @@ fn decode_image_observed(
             },
             started,
         );
-        match result {
-            Some(image) => image,
-            None => return Ok(None),
+        if let Some(image) = result {
+            cache_hit = Some(image);
+        } else {
+            // Single-hop cold miss: reserve incremental decode budget inline on
+            // this worker thread to avoid bouncing back through GTK main thread.
+            let target = Tier::decode_start(request);
+            if request.speculative && target == Tier::Large {
+                return Ok(DecodeStep::Promote(None));
+            }
+            let Some(pool) = pool else {
+                return Ok(DecodeStep::Promote(Some(target)));
+            };
+            let (cur_cpu, cur_scratch) = Tier::CacheOnly.budget(request.edge);
+            let (need_cpu, need_scratch) = target.budget(request.edge);
+            let Ok(extra_cpu) = pool.cpu.reserve(need_cpu.saturating_sub(cur_cpu)) else {
+                return Ok(DecodeStep::Promote(Some(target)));
+            };
+            let Ok(extra_scratch) = pool
+                .scratch
+                .reserve(need_scratch.saturating_sub(cur_scratch))
+            else {
+                return Ok(DecodeStep::Promote(Some(target)));
+            };
+            let mut upgraded =
+                Resources::new(need_cpu, need_scratch, 1, 1).expect("inline decode lane");
+            upgraded.ui = resources.ui.clone();
+            upgraded
+                .decode
+                .configure(1)
+                .expect("one Browse decode permit");
+            let opened = fs::File::open(&canonical).map_err(|error| error.to_string())?;
+            if !valid(&opened) {
+                return Err(CHANGED.into());
+            }
+            _inline_upgrade = Some((extra_cpu, extra_scratch));
+            file = Some(opened);
+            active_tier = target;
+            active_lane = upgraded;
         }
+    }
+
+    let mut persist_cache = false;
+    let image = if let Some(image) = cache_hit {
+        image
     } else {
+        let limits = make_limits(&active_lane)?;
         let file = file.as_mut().expect("decode opens file");
         let mut prefix = [0; 1024];
         let prefix_len = file.read(&mut prefix).map_err(|error| error.to_string())?;
@@ -545,31 +647,30 @@ fn decode_image_observed(
                 let tiny_jpeg = format == visualysium_formats::FormatId::Jpeg
                     && observed_len <= 64 * 1024
                     && image.source_dimensions.into_iter().all(|side| side <= edge);
-                if let Some((cache, stamp)) = cache.as_ref().filter(|_| !tiny_jpeg) {
-                    cache.write(*stamp, edge, &image, &limits, &request.cancel, || {
-                        valid(file)
-                    });
-                }
+                persist_cache = !tiny_jpeg;
                 image
             }
             Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
-                if tier != Tier::Large && request.cancel.check().is_ok() =>
+                if active_tier != Tier::Large && request.cancel.check().is_ok() =>
             {
-                return Ok(None);
+                return Ok(DecodeStep::Promote(active_tier.next(request)));
             }
             Err(FormatError::Unsupported("no bounded thumbnail route")) if edge <= 256 => {
                 file.rewind().map_err(|error| error.to_string())?;
-                let fallback_limits = limits.clone().with_resources(resources.clone());
+                let fallback_limits = limits.clone().with_resources(active_lane.clone());
                 match super::legacy_thumbnail(file, &fallback_limits, edge, &request.cancel) {
                     Ok(fallback) => {
                         return valid(file)
-                            .then_some(Some((fallback, (observed_len, observed_modified))))
+                            .then_some(DecodeStep::Complete(
+                                fallback,
+                                (observed_len, observed_modified),
+                            ))
                             .ok_or_else(|| CHANGED.into())
                     }
                     Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
-                        if tier != Tier::Large && request.cancel.check().is_ok() =>
+                        if active_tier != Tier::Large && request.cancel.check().is_ok() =>
                     {
-                        return Ok(None);
+                        return Ok(DecodeStep::Promote(active_tier.next(request)));
                     }
                     Err(error) => return Err(format!("Thumbnail unavailable: {error}")),
                 }
@@ -587,18 +688,31 @@ fn decode_image_observed(
         .reserve(rgba.len())
         .map_err(|_| UI_FULL.to_string())?;
     drop(reservation);
-    let frame = DisplayFrame::reserved(width, height, width as usize * 4, rgba, display)?;
-    if !(if tier == Tier::CacheOnly {
-        path_valid()
+    let still_valid = if let Some(file) = file.as_ref() {
+        valid(file)
     } else {
-        valid(file.as_ref().expect("decode opens file"))
-    }) {
+        path_valid()
+    };
+    if !still_valid {
         return Err(CHANGED.into());
     }
-    Ok(Some((
+    if persist_cache {
+        if let Some((cache, stamp)) = cache {
+            cache.write_async(
+                stamp,
+                edge,
+                image.source_dimensions,
+                [width, height],
+                image.detail.clone(),
+                rgba.clone(),
+            );
+        }
+    }
+    let frame = DisplayFrame::reserved(width, height, width as usize * 4, rgba, display)?;
+    Ok(DecodeStep::Complete(
         (frame, image.source_dimensions, image.detail),
         (observed_len, observed_modified),
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -611,7 +725,7 @@ mod tests {
         fn with_decoder(decoder: Arc<TestDecoder>) -> Self {
             Self::spawn(
                 2,
-                Arc::new(move |request, resources, _| {
+                Arc::new(move |request, resources, _, _| {
                     Outcome::Complete(decoder(request, resources), None)
                 }),
             )
@@ -730,6 +844,7 @@ mod tests {
             let (_, dimensions, _) = decode_image(&request, &Resources::default(), Tier::Light)
                 .unwrap()
                 .unwrap();
+            crate::thumbnail_cache::flush_writes();
             assert_eq!(dimensions, [width as u32, 64]);
             assert_eq!(
                 cache
@@ -768,9 +883,9 @@ mod tests {
         let (started, starts) = mpsc::channel();
         let mut worker = ThumbnailWorker::spawn(
             2,
-            Arc::new(move |request, resources, tier| {
+            Arc::new(move |request, resources, pool, tier| {
                 started.send(tier).unwrap();
-                decode(request, resources, tier)
+                decode_with_pool(request, resources, pool, tier)
             }),
         );
         for serial in 0..2 {
@@ -791,7 +906,9 @@ mod tests {
             assert_eq!(frame.rgba_rows().next().unwrap().len(), 256 * 4);
             let tiers: Vec<_> = starts.try_iter().collect();
             if serial == 0 {
-                assert_eq!(tiers, [Tier::CacheOnly, Tier::Normal]);
+                // Single-hop cold miss upgrades inline without returning through GTK.
+                assert_eq!(tiers, [Tier::CacheOnly]);
+                crate::thumbnail_cache::flush_writes();
             } else {
                 assert_eq!(tiers, [Tier::CacheOnly]);
                 assert_eq!(tiers[0].budget(None), (4 << 20, 8 << 20));
@@ -940,9 +1057,9 @@ mod tests {
             let gate = Mutex::new(gate);
             let mut pool = ThumbnailWorker::spawn(
                 2,
-                Arc::new(move |request, resources, tier| {
+                Arc::new(move |request, resources, pool, tier| {
                     if matches!(tier, Tier::CacheOnly | Tier::Light) {
-                        return Outcome::Promote;
+                        return Outcome::Promote(None);
                     }
                     if tier == Tier::Normal {
                         started.send(()).unwrap();
@@ -951,7 +1068,7 @@ mod tests {
                             .recv_timeout(Duration::from_secs(5))
                             .unwrap();
                     }
-                    let outcome = decode(request, resources, tier);
+                    let outcome = decode_with_pool(request, resources, pool, tier);
                     if tier == Tier::Normal && matches!(codec, "jpeg" | "png") {
                         assert!(matches!(outcome, Outcome::Complete(Ok(_), _)));
                     }
@@ -1016,7 +1133,7 @@ mod tests {
             8,
             Arc::new({
                 let gate = gate.clone();
-                move |request, _, tier| {
+                move |request, _, _, tier| {
                     started.send(request.serial).unwrap();
                     if tier == Tier::CacheOnly {
                         return Outcome::Complete(Err("test cache completion".into()), None);
@@ -1087,9 +1204,9 @@ mod tests {
         let gate = Mutex::new(gate);
         let mut worker = ThumbnailWorker::spawn(
             2,
-            Arc::new(move |request, _, tier| {
+            Arc::new(move |request, _, _, tier| {
                 if tier == Tier::Light {
-                    return Outcome::Promote;
+                    return Outcome::Promote(None);
                 }
                 started.send(request.serial).unwrap();
                 if request.serial == 1 {
@@ -1138,7 +1255,9 @@ mod tests {
             request.cancel.check().unwrap();
             Err("test completion".into())
         }));
-        let mut visible: VecDeque<_> = (0..(5 * worker.count as u64 + 1)).map(request).collect();
+        let mut visible: VecDeque<_> = (0..((PENDING_MULT + 1) * worker.count) as u64 + 1)
+            .map(request)
+            .collect();
         let mut finished = std::collections::HashSet::new();
         let expected = visible.len();
         while finished.len() != expected {
@@ -1194,11 +1313,11 @@ mod tests {
             thumbnails.resources.cpu.used(),
             thumbnails.count * (32 << 20)
         );
-        for serial in 10..10 + 4 * thumbnails.count as u64 {
+        for serial in 10..10 + (PENDING_MULT * thumbnails.count) as u64 {
             assert!(thumbnails.enqueue(request(serial)));
         }
         assert!(!thumbnails.enqueue(request(99)));
-        assert_eq!(thumbnails.pending.len(), 4 * thumbnails.count);
+        assert_eq!(thumbnails.pending.len(), PENDING_MULT * thumbnails.count);
         let mut browser = bw::BrowserWorker::new();
         let root =
             std::env::temp_dir().join(format!("vlys-t041-independent-{}", std::process::id()));
@@ -1312,9 +1431,9 @@ mod tests {
         let (started, starts) = mpsc::channel();
         let mut worker = ThumbnailWorker::spawn(
             2,
-            Arc::new(move |request, resources, tier| {
+            Arc::new(move |request, resources, pool, tier| {
                 started.send(tier).unwrap();
-                decode(request, resources, tier)
+                decode_with_pool(request, resources, pool, tier)
             }),
         );
         for serial in 0..2 {
@@ -1337,10 +1456,52 @@ mod tests {
             assert_eq!(obs_mod, meta.modified().ok());
             let tiers: Vec<_> = starts.try_iter().collect();
             if serial == 0 {
-                assert_eq!(tiers, [Tier::CacheOnly, Tier::Light]);
+                assert_eq!(tiers, [Tier::CacheOnly]);
+                crate::thumbnail_cache::flush_writes();
             } else {
                 assert_eq!(tiers, [Tier::CacheOnly]);
             }
+        }
+    }
+
+    #[test]
+    fn prune_cancelled_frees_queue_slots_and_promotes_speculative() {
+        let (started, starts) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let mut worker = ThumbnailWorker::with_decoder(Arc::new(move |request, _| {
+            started.send(request.serial).unwrap();
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Err("test completion".into())
+        }));
+        for serial in 0..worker.count as u64 {
+            assert!(worker.enqueue(request(serial)));
+            starts.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let mut tokens = Vec::new();
+        for serial in 10..10 + (PENDING_MULT * worker.count) as u64 {
+            let req = request(serial);
+            tokens.push(req.cancel.clone());
+            assert!(worker.enqueue(req));
+        }
+        assert!(!worker.can_start_visible());
+        for token in &tokens {
+            token.cancel();
+        }
+        let pruned = worker.prune_cancelled();
+        assert_eq!(pruned.len(), PENDING_MULT * worker.count);
+        assert!(worker.can_start_visible());
+        let mut spec = request(200);
+        spec.speculative = true;
+        worker.pending.push_back(Work {
+            request: spec,
+            tier: Tier::Light,
+            queued: Instant::now(),
+        });
+        worker.promote_speculative(200);
+        assert!(!worker.pending.back().unwrap().request.speculative);
+        for _ in 0..worker.count {
+            let _ = release.send(());
         }
     }
 }

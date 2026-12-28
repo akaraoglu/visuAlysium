@@ -3132,10 +3132,14 @@ fn native_keyboard_mouse_navigation_quick_overlay_and_panning_isolated() {
     until("two 1600x1200 images listed", || {
         location.text().as_str() == directory.to_str().unwrap() && selection.n_items() == 2
     });
+    assert!(
+        selection.is_selected(0),
+        "opening a new folder genuinely selects the first item"
+    );
 
-    // Open first image in Viewer and verify Ctrl+Direction zoom-only panning + clamping.
-    selection.select_item(0, true);
-    activate(&window, "open-selected");
+    // Open the auto-selected first image directly via Enter and verify Ctrl+Direction zoom-only panning + clamping.
+    grid.grab_focus();
+    xdotool(&["key", "Return"]);
     let editor = named(&window, "editor-canvas")
         .downcast::<Canvas>()
         .unwrap();
@@ -3296,6 +3300,12 @@ fn native_keyboard_mouse_navigation_quick_overlay_and_panning_isolated() {
 
     activate(&window, "browser");
     until("return to Browser before closing", || grid.is_mapped());
+    grid.grab_focus();
+    xdotool(&["key", "BackSpace"]);
+    until(
+        "BackSpace in Browser navigates back in browse history",
+        || location.text().as_str() != directory.to_str().unwrap(),
+    );
     window.close();
     until("cleanup", || {
         if let Some(dialog) = gtk::Window::list_toplevels()

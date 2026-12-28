@@ -18,11 +18,15 @@ impl Directory {
         })
     }
 }
+const RAM_THUMB_MAX_SLOTS: usize = 2_048;
+const RAM_THUMB_MAX_BYTES: usize = 224 << 20;
+
 struct Thumbnail {
     path: PathBuf,
     size: u64,
     modified: Option<std::time::SystemTime>,
     edge: Option<u32>,
+    bytes: usize,
     pixels: Result<(gdk::Texture, [u32; 2], String), String>,
 }
 type ThumbnailVariant = (u64, Option<std::time::SystemTime>, Option<u32>);
@@ -35,6 +39,7 @@ struct ThumbnailCache {
     free: Vec<usize>,
     oldest: ThumbnailLink,
     newest: ThumbnailLink,
+    total_bytes: usize,
 }
 
 struct ThumbnailNode {
@@ -121,6 +126,7 @@ impl ThumbnailCache {
             .take()
             .expect("thumbnail LRU slot")
             .thumbnail;
+        self.total_bytes = self.total_bytes.saturating_sub(thumbnail.bytes);
         let variants = self.paths.get_mut(&thumbnail.path).expect("thumbnail path");
         variants.remove(&(thumbnail.size, thumbnail.modified, thumbnail.edge));
         if variants.is_empty() {
@@ -145,13 +151,19 @@ impl ThumbnailCache {
             .and_then(|variants| variants.get(&variant))
         {
             self.remove(index);
-        } else if self.slots.len() == 512 && self.free.is_empty() {
-            self.evict_oldest();
+        }
+        while (self.slots.len() >= RAM_THUMB_MAX_SLOTS && self.free.is_empty())
+            || (self.total_bytes + thumbnail.bytes > RAM_THUMB_MAX_BYTES && self.oldest.is_some())
+        {
+            if !self.evict_oldest() {
+                break;
+            }
         }
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(None);
             self.slots.len() - 1
         });
+        self.total_bytes += thumbnail.bytes;
         self.paths
             .entry(thumbnail.path.clone())
             .or_default()
@@ -424,8 +436,15 @@ fn scroll_ring(
     forward: bool,
     len: usize,
 ) -> impl Iterator<Item = usize> {
-    let before = (first.saturating_sub(columns * 2)..first).rev();
-    let after = last + 1..(last + 1 + columns * 2).min(len);
+    let ahead_rows = 4;
+    let behind_rows = 1;
+    let (before_count, after_count) = if forward {
+        (columns * behind_rows, columns * ahead_rows)
+    } else {
+        (columns * ahead_rows, columns * behind_rows)
+    };
+    let before = (first.saturating_sub(before_count)..first).rev();
+    let after = last + 1..(last + 1 + after_count).min(len);
     let (before_first, before_last) = if forward {
         (None, Some(before))
     } else {
@@ -453,7 +472,7 @@ struct Folder {
     failed: bw::Failures,
     generation: u64,
     cancel: CancelToken,
-    thumb_pending: HashMap<FileSignature, (CancelToken, bool)>,
+    thumb_pending: HashMap<FileSignature, (u64, CancelToken, bool)>,
     cache: ThumbnailCache,
     prefetch_view: Option<(usize, usize, usize, bool)>,
     prefetch_failed: HashSet<PathBuf>,
@@ -480,11 +499,15 @@ impl Folder {
         pixels: PreviewPixels,
     ) {
         let (size, modified) = observed.unwrap_or((request.entry.size, request.entry.modified));
+        let bytes = (pixels.0.width().max(0) as usize)
+            .saturating_mul(pixels.0.height().max(0) as usize)
+            .saturating_mul(4);
         self.cache.insert(Thumbnail {
             path: request.entry.path.clone(),
             size,
             modified,
             edge: request.edge,
+            bytes,
             pixels: Ok(pixels),
         });
     }
@@ -958,11 +981,13 @@ pub(super) struct Browser {
 }
 
 const SCROLL_SETTLE_MS: u64 = 80;
+const SCROLL_SCHEDULE_MIN_MS: u64 = 12;
 
 #[derive(Default)]
 struct ScrollState {
     active_until: Cell<Option<Instant>>,
     last_value: Cell<f64>,
+    last_schedule: Cell<Option<Instant>>,
     tooltips_dirty: Cell<bool>,
     tiles_dirty: Cell<bool>,
     settle_source: RefCell<Option<glib::SourceId>>,
@@ -980,6 +1005,16 @@ impl ScrollState {
         }
         self.active_until
             .set(Some(now + Duration::from_millis(SCROLL_SETTLE_MS)));
+        true
+    }
+
+    fn should_schedule_now(&self, now: Instant) -> bool {
+        if self.last_schedule.get().is_some_and(|last| {
+            now.saturating_duration_since(last) < Duration::from_millis(SCROLL_SCHEDULE_MIN_MS)
+        }) {
+            return false;
+        }
+        self.last_schedule.set(Some(now));
         true
     }
 }
@@ -2125,6 +2160,11 @@ impl Browser {
             false
         }
     }
+    pub(super) fn has_open_menu(&self) -> bool {
+        [&self.sort_menu, &self.folder_menu]
+            .into_iter()
+            .any(|menu| menu.popover().is_some_and(|popover| popover.is_mapped()))
+    }
     pub(super) fn close_menus(&self) -> bool {
         let mut dismissed = false;
         for menu in [&self.sort_menu, &self.folder_menu] {
@@ -2757,6 +2797,14 @@ impl Workspace {
         }
     }
 
+    pub(super) fn folder_back_or_up(self: &Rc<Self>) {
+        if self.browser.history.borrow().target(-1).is_some() {
+            self.folder_history(-1);
+        } else {
+            self.folder_up();
+        }
+    }
+
     fn refresh_breadcrumbs(self: &Rc<Self>) {
         let width = self.browser.crumb_viewport.width();
         self.browser.crumb_width.set(width);
@@ -3243,6 +3291,16 @@ impl Workspace {
             arrow_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = Rc::downgrade(self);
             arrow_keys.connect_key_pressed(move |_, key, _, modifiers| {
+                let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) && mods.is_empty() {
+                    if let Some(ui) = weak.upgrade() {
+                        if let Some(at) = ui.selected_browser_activation_index() {
+                            ui.activate_browser_item(at);
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    return glib::Propagation::Proceed;
+                }
                 let norm = normalize_nav_key(key);
                 let is_page = matches!(norm, gdk::Key::Page_Up | gdk::Key::Page_Down);
                 let is_arrow = matches!(
@@ -3252,7 +3310,6 @@ impl Workspace {
                 if !is_page && !is_arrow {
                     return glib::Propagation::Proceed;
                 }
-                let mods = modifiers & gtk::accelerator_get_default_mod_mask();
                 let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 if !(mods - gdk::ModifierType::SHIFT_MASK).is_empty() {
                     return glib::Propagation::Proceed;
@@ -4100,6 +4157,7 @@ impl Workspace {
             placeholder.set_halign(gtk::Align::Center);
             placeholder.set_valign(gtk::Align::Center);
             image.add_overlay(&placeholder);
+            image.set_measure_overlay(&placeholder, false);
             let warning = gtk::Image::from_icon_name("dialog-warning-symbolic");
             warning.set_widget_name("browser-thumbnail-warning");
             warning.set_halign(gtk::Align::End);
@@ -4108,6 +4166,7 @@ impl Workspace {
             warning.set_margin_end(4);
             warning.set_visible(false);
             image.add_overlay(&warning);
+            image.set_measure_overlay(&warning, false);
             if film {
                 image.set_halign(gtk::Align::Center);
                 image.set_valign(gtk::Align::Center);
@@ -4134,6 +4193,7 @@ impl Workspace {
                 pending.set_valign(gtk::Align::Start);
                 pending.set_visible(false);
                 image.add_overlay(&pending);
+                image.set_measure_overlay(&pending, false);
             }
             tile.append(&image);
             tile.append(&label);
@@ -4650,7 +4710,7 @@ impl Workspace {
         state.visible = Default::default();
         state.snapshot = None;
         state.cancel.cancel();
-        for (cancel, _) in state.thumb_pending.values() {
+        for (_, cancel, _) in state.thumb_pending.values() {
             cancel.cancel();
         }
         for (_, object) in self.browser.tree_requests.borrow_mut().drain() {
@@ -4805,10 +4865,12 @@ impl Workspace {
     }
 
     fn mark_browser_scrolling(self: &Rc<Self>) {
-        self.browser.scroll_state.active_until.set(Some(
-            Instant::now() + Duration::from_millis(SCROLL_SETTLE_MS),
-        ));
-        self.thumbnail_worker.borrow_mut().cancel_speculation();
+        let now = Instant::now();
+        self.browser
+            .scroll_state
+            .active_until
+            .set(Some(now + Duration::from_millis(SCROLL_SETTLE_MS)));
+        self.schedule_browser_thumbnails();
         if let Some(source) = self.browser.scroll_state.settle_source.borrow_mut().take() {
             source.remove();
         }
@@ -4818,6 +4880,7 @@ impl Workspace {
                 let Some(ui) = weak.upgrade() else { return };
                 ui.browser.scroll_state.settle_source.borrow_mut().take();
                 ui.browser.scroll_state.active_until.set(None);
+                ui.browser.scroll_state.last_schedule.set(None);
                 if ui.closed.get() {
                     return;
                 }
@@ -4826,6 +4889,7 @@ impl Workspace {
                 if tiles_dirty || tooltips_dirty {
                     ui.paint_tiles();
                     ui.refresh_row_tooltips();
+                    ui.browser_metadata();
                 }
                 let more = ui.drain_thumbnails();
                 if !more {
@@ -4853,10 +4917,11 @@ impl Workspace {
 
     pub(super) fn drain_thumbnails(self: &Rc<Self>) -> bool {
         let started = Instant::now();
-        let (limit, budget) = if self.browser.is_scrolling() {
-            (16, Duration::from_millis(4))
+        let scrolling = self.browser.is_scrolling();
+        let (limit, budget) = if scrolling {
+            (20, Duration::from_millis(3))
         } else {
-            (48, Duration::from_millis(8))
+            (64, Duration::from_millis(8))
         };
         let mut updated_paths = HashSet::new();
         let mut more = true;
@@ -4938,8 +5003,19 @@ impl Workspace {
             updated_paths.insert(path);
         }
         if !updated_paths.is_empty() {
-            if self.browser.is_scrolling() {
-                self.browser.scroll_state.tiles_dirty.set(true);
+            if scrolling {
+                // Paint arriving textures immediately on their single bound tile
+                // without relayout, deferring tooltips & selection metadata until settle.
+                self.browser.scroll_state.tooltips_dirty.set(true);
+                for item in self.browser.bound_tiles() {
+                    if let Some(entry) = self
+                        .browser
+                        .item_entry(&item)
+                        .filter(|e| updated_paths.contains(&e.path))
+                    {
+                        self.paint_tile_arrival(&item, &entry);
+                    }
+                }
             } else {
                 for item in self.browser.bound_tiles() {
                     if self
@@ -5135,10 +5211,27 @@ impl Workspace {
         let model = IndexListModel::contiguous(total);
         self.browser.selection.set_model(Some(&model));
         self.browser.listing_hidden.set(false);
+        let mut focus_pos: Option<u32> = None;
         if total > 0 && !bits.is_empty() {
             self.browser
                 .selection
                 .set_selection(&bits, &gtk::Bitset::new_range(0, total));
+            let primary_pos = self
+                .browser
+                .primary
+                .borrow()
+                .as_ref()
+                .and_then(|path| snapshot.positions.get(path).copied())
+                .filter(|at| bits.contains(*at));
+            focus_pos = primary_pos
+                .or_else(|| Some(bits.minimum()))
+                .filter(|at| *at < total);
+        } else if total > 0 && changed {
+            self.browser.selection.select_item(0, true);
+            *self.browser.primary.borrow_mut() = Some(snapshot.visible[0].path.clone());
+            self.browser.browse_cursor.set(Some(0));
+            self.browser.page_anchor.set(Some(0));
+            focus_pos = Some(0);
         }
         let anchor_pos = anchor
             .as_ref()
@@ -5245,6 +5338,26 @@ impl Workspace {
         if open_recent && self.stack.visible_child_name().as_deref() == Some("welcome") {
             self.set_mode("browser");
         }
+        if let Some(at) = focus_pos.filter(|_| changed && self.is_browser()) {
+            let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+            let keep_other_focus = from_location_entry
+                || focus.as_ref().is_some_and(|w| {
+                    let tree = self.browser.tree_scroll.upcast_ref::<gtk::Widget>();
+                    let search = self.browser.search.upcast_ref::<gtk::Widget>();
+                    let location = self.browser.location.upcast_ref::<gtk::Widget>();
+                    *w == *tree
+                        || w.is_ancestor(tree)
+                        || *w == *search
+                        || w.is_ancestor(search)
+                        || *w == *location
+                        || w.is_ancestor(location)
+                });
+            if !keep_other_focus {
+                self.browser.focus_files();
+                self.browser
+                    .scroll_to_with_flags(at, gtk::ListScrollFlags::FOCUS);
+            }
+        }
         if !self.is_browser() {
             self.warm_adjacent_photos();
         }
@@ -5298,9 +5411,10 @@ impl Workspace {
                 break;
             }
             state.serial += 1;
+            let serial = state.serial;
             let cancel = CancelToken::default();
             let request = tw::Request {
-                serial: state.serial,
+                serial,
                 folder: state.published_folder_epoch,
                 entry: entry.clone(),
                 edge: None,
@@ -5312,7 +5426,7 @@ impl Workspace {
             }
             state
                 .thumb_pending
-                .insert(signature(&entry), (cancel, false));
+                .insert(signature(&entry), (serial, cancel, false));
         }
     }
 
@@ -6312,6 +6426,56 @@ impl Workspace {
             }
         }
     }
+    /// Lightweight scroll-time texture bind: updates only the picture and non-measuring
+    /// placeholder/warning overlays, avoiding label/tooltip/accessibility churn while scrolling.
+    fn paint_tile_arrival(&self, item: &gtk::ListItem, entry: &Entry) {
+        let Some(tile) = item.child() else { return };
+        let Some(image) = tile.first_child().and_downcast::<gtk::Overlay>() else {
+            return;
+        };
+        let Some(picture) = image.child().and_downcast::<gtk::Picture>() else {
+            return;
+        };
+        let mut state = self.browser.state.borrow_mut();
+        let has_texture = match state.cache.touch(entry, None).map(|t| &t.pixels) {
+            Some(Ok((texture, _, _))) => {
+                if picture
+                    .paintable()
+                    .as_ref()
+                    .is_none_or(|current| current.as_ptr() != texture.as_ptr() as *mut _)
+                {
+                    picture.set_paintable(Some(texture));
+                }
+                true
+            }
+            _ => false,
+        };
+        if let Some(placeholder) = picture.next_sibling().and_downcast::<gtk::Image>() {
+            let show_placeholder = !has_texture;
+            if placeholder.is_visible() != show_placeholder {
+                placeholder.set_visible(show_placeholder);
+            }
+        }
+        if !has_texture {
+            let unavailable = browser::image_candidate(entry)
+                && (browser::thumbnail_route(&entry.path).is_err()
+                    || state
+                        .failed
+                        .lock()
+                        .expect("preview failures")
+                        .contains_key(&entry.path));
+            if let Some(warning) = image.last_child().and_downcast::<gtk::Image>() {
+                if warning.is_visible() != unavailable {
+                    warning.set_visible(unavailable);
+                }
+            }
+        } else if let Some(warning) = image.last_child().and_downcast::<gtk::Image>() {
+            if warning.is_visible() {
+                warning.set_visible(false);
+            }
+        }
+    }
+
     fn paint_tiles(&self) {
         for item in self.browser.bound_tiles() {
             self.paint_tile(&item);
@@ -6467,14 +6631,21 @@ impl Workspace {
         if self.browser.partial_rows.get() || self.browser.thumb_frame_pending.get().is_some() {
             return;
         }
-        if self.is_browser() && self.browser.is_scrolling() {
+        let scrolling = self.is_browser() && self.browser.is_scrolling();
+        if scrolling
+            && !self
+                .browser
+                .scroll_state
+                .should_schedule_now(Instant::now())
+        {
             return;
         }
-        let preview = if self.is_browser() && self.browser.metadata_preview.is_mapped() {
-            self.browser.preview_entry()
-        } else {
-            None
-        };
+        let preview =
+            if !scrolling && self.is_browser() && self.browser.metadata_preview.is_mapped() {
+                self.browser.preview_entry()
+            } else {
+                None
+            };
         let mut state = self.browser.state.borrow_mut();
         if state.requested.is_some() || state.published_generation != state.generation {
             return;
@@ -6482,6 +6653,7 @@ impl Workspace {
         let mut candidates = Vec::new();
         let mut pinned = HashSet::new();
         let mut grid_positions = Vec::new();
+        let mut promote_serials = Vec::new();
         for item in self.browser.bound_tiles() {
             let Some(tile) = item.child() else {
                 continue;
@@ -6506,23 +6678,36 @@ impl Workspace {
             {
                 continue;
             }
-            let entry = item_index(item.item()).and_then(|at| state.visible.get(at));
+            let entry = item_index(item.item()).and_then(|at| state.visible.get(at).cloned());
             if let Some(entry) = entry {
                 if tile.has_css_class("browser-tile") {
                     grid_positions.push((item.position() as usize, bounds.y()));
                 }
                 pinned.insert(entry.path.clone());
-                if state.cache.get(entry, None).is_none()
+                let sig = signature(&entry);
+                if let Some((serial, _, speculative)) = state.thumb_pending.get_mut(&sig) {
+                    if *speculative {
+                        *speculative = false;
+                        promote_serials.push(*serial);
+                    }
+                    continue;
+                }
+                if state.cache.get(&entry, None).is_none()
                     && !state
                         .failed
                         .lock()
                         .expect("preview failures")
                         .contains_key(&entry.path)
-                    && !state.thumb_pending.contains_key(&signature(entry))
                     && !entry.directory
                     && browser::thumbnail_route(&entry.path).is_ok()
                 {
-                    candidates.push((item.position() as u64 + 1, entry.clone()));
+                    // Prioritize tiles nearest the vertical viewport center so
+                    // the focal band fills first during rapid scrolling.
+                    let center_y = viewport.height() as f32 * 0.5;
+                    let tile_center_y = bounds.y() + bounds.height() * 0.5;
+                    let dist = (tile_center_y - center_y).abs().round() as u64;
+                    let priority = (dist << 20) | (item.position() as u64 + 1);
+                    candidates.push((priority, entry));
                 }
             }
         }
@@ -6563,24 +6748,47 @@ impl Workspace {
                     (first, last, columns, forward)
                 });
         if view != state.prefetch_view {
-            self.thumbnail_worker.borrow_mut().cancel_speculation();
             state.prefetch_view = view;
             state.prefetch_failed.clear();
         }
-        for ((path, ..), (cancel, speculative)) in &state.thumb_pending {
-            if !*speculative && !pinned.contains(path) {
+        let lookahead: HashSet<PathBuf> = view
+            .map(|(first, last, columns, forward)| {
+                scroll_ring(first, last, columns, forward, state.visible.len())
+                    .map(|at| state.visible[at].path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut worker = self.thumbnail_worker.borrow_mut();
+            for serial in promote_serials {
+                worker.promote_speculative(serial);
+            }
+        }
+        for ((path, ..), (_, cancel, speculative)) in &state.thumb_pending {
+            let keep = if *speculative {
+                pinned.contains(path) || lookahead.contains(path)
+            } else {
+                pinned.contains(path)
+            };
+            if !keep {
                 cancel.cancel();
             }
         }
-        let had_visible = !candidates.is_empty();
+        // Immediately evict cancelled offscreen jobs from the worker's pending
+        // queue so new viewport tiles are never starved during rapid scrolling.
+        let pruned = self.thumbnail_worker.borrow_mut().prune_cancelled();
+        for req in pruned {
+            state.thumb_pending.remove(&signature(&req.entry));
+        }
         for entry in tw::visible_candidates(candidates) {
             if !self.thumbnail_worker.borrow().can_start_visible() {
                 break;
             }
             state.serial += 1;
+            let serial = state.serial;
             let cancel = CancelToken::default();
             let request = tw::Request {
-                serial: state.serial,
+                serial,
                 folder: state.published_folder_epoch,
                 entry: entry.clone(),
                 edge: None,
@@ -6592,11 +6800,13 @@ impl Workspace {
             }
             state
                 .thumb_pending
-                .insert(signature(&entry), (cancel, false));
+                .insert(signature(&entry), (serial, cancel, false));
         }
         drop(state);
-        self.update_preview_decode(preview.as_ref());
-        if had_visible || !self.thumbnail_worker.borrow().can_speculate() {
+        if !scrolling {
+            self.update_preview_decode(preview.as_ref());
+        }
+        if !self.thumbnail_worker.borrow().can_speculate() {
             return;
         }
         let Some((first, last, columns, forward)) = view else {
@@ -6604,6 +6814,9 @@ impl Workspace {
         };
         let mut state = self.browser.state.borrow_mut();
         for at in scroll_ring(first, last, columns, forward, state.visible.len()) {
+            if !self.thumbnail_worker.borrow().can_speculate() {
+                break;
+            }
             let entry = state.visible[at].clone();
             if entry.directory
                 || pinned.contains(&entry.path)
@@ -6620,9 +6833,10 @@ impl Workspace {
                 continue;
             }
             state.serial += 1;
+            let serial = state.serial;
             let cancel = CancelToken::default();
             if self.thumbnail_worker.borrow_mut().enqueue(tw::Request {
-                serial: state.serial,
+                serial,
                 folder: state.published_folder_epoch,
                 entry: entry.clone(),
                 edge: None,
@@ -6631,9 +6845,8 @@ impl Workspace {
             }) {
                 state
                     .thumb_pending
-                    .insert(signature(&entry), (cancel, true));
+                    .insert(signature(&entry), (serial, cancel, true));
             }
-            break;
         }
     }
     fn update_preview_decode(self: &Rc<Self>, entry: Option<&std::sync::Arc<Entry>>) {
@@ -6839,6 +7052,36 @@ impl Workspace {
         self.browser.preview_empty.set_text(&placeholder);
         self.browser.preview_empty.set_visible(true);
     }
+    fn selected_browser_activation_index(&self) -> Option<u32> {
+        let bits = self.browser.selection.selection();
+        if bits.is_empty() {
+            return None;
+        }
+        let total = self.browser.selection.n_items();
+        if let Some(primary) = self.browser.primary.borrow().as_ref() {
+            let pos = self
+                .browser
+                .state
+                .borrow()
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.positions.get(primary).copied())
+                .filter(|&at| at < total && bits.contains(at));
+            if pos.is_some() {
+                return pos;
+            }
+        }
+        if let Some(cursor) = self
+            .browser
+            .browse_cursor
+            .get()
+            .filter(|&at| at < total && bits.contains(at))
+        {
+            return Some(cursor);
+        }
+        Some(bits.minimum()).filter(|&at| at < total)
+    }
+
     fn activate_browser_item(self: &Rc<Self>, at: u32) {
         self.browser.close_menus();
         let entry = self
@@ -7682,6 +7925,7 @@ mod tests {
                 size: e.size,
                 modified: e.modified,
                 edge: None,
+                bytes: 0,
                 pixels: Err("controlled cache entry; no GTK required".into()),
             });
         }
@@ -7714,9 +7958,10 @@ mod tests {
             size: 1,
             modified: None,
             edge,
+            bytes: 0,
             pixels: Err("no texture required".into()),
         };
-        for index in 0..512 {
+        for index in 0..RAM_THUMB_MAX_SLOTS {
             state.cache.insert(thumb(index, None));
         }
         assert!(state.cache.touch(&entry(0), None).is_some());
@@ -7857,14 +8102,14 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_ring_is_directional_and_limited_to_two_rows() {
+    fn prefetch_ring_is_directional_with_four_rows_ahead_and_one_behind() {
         assert_eq!(
-            scroll_ring(9, 14, 3, true, 20).collect::<Vec<_>>(),
-            [15, 16, 17, 18, 19, 8, 7, 6, 5, 4, 3]
+            scroll_ring(9, 14, 3, true, 30).collect::<Vec<_>>(),
+            [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 8, 7, 6]
         );
         assert_eq!(
-            scroll_ring(3, 8, 3, false, 20).collect::<Vec<_>>(),
-            [2, 1, 0, 9, 10, 11, 12, 13, 14]
+            scroll_ring(12, 17, 3, false, 30).collect::<Vec<_>>(),
+            [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 18, 19, 20]
         );
     }
     #[test]
@@ -7984,10 +8229,44 @@ mod tests {
             size: 4096,
             modified: mtime,
             edge: None,
+            bytes: 0,
             pixels: Err("synthetic".into()),
         });
         assert!(state.cache.get(&partial_entry, None).is_some());
         assert!(state.cache.get(&enriched_entry, None).is_some());
         assert!(state.cache.get(&changed_entry, None).is_none());
+    }
+
+    #[test]
+    fn ram_thumbnail_cache_respects_byte_budget_and_scroll_throttle() {
+        let mut cache = ThumbnailCache::default();
+        let entry = |i: usize| Entry {
+            path: format!("{i}.jpg").into(),
+            name: format!("{i}.jpg"),
+            kind: "JPG".into(),
+            directory: false,
+            size: 1,
+            modified: None,
+        };
+        let chunk = 64 << 20;
+        for i in 0..5 {
+            cache.insert(Thumbnail {
+                path: entry(i).path,
+                size: 1,
+                modified: None,
+                edge: None,
+                bytes: chunk,
+                pixels: Err("byte budget".into()),
+            });
+        }
+        assert!(cache.total_bytes <= RAM_THUMB_MAX_BYTES);
+        assert!(cache.get(&entry(0), None).is_none());
+        assert!(cache.get(&entry(4), None).is_some());
+
+        let scroll = ScrollState::default();
+        let t0 = Instant::now();
+        assert!(scroll.should_schedule_now(t0));
+        assert!(!scroll.should_schedule_now(t0 + Duration::from_millis(SCROLL_SCHEDULE_MIN_MS - 1)));
+        assert!(scroll.should_schedule_now(t0 + Duration::from_millis(SCROLL_SCHEDULE_MIN_MS)));
     }
 }
