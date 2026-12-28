@@ -36,6 +36,11 @@ impl Workspace {
         if let Some(root) = self.window.content().and_downcast::<gtk::Box>() {
             self.apply_theme_to(&root);
         }
+        let use_slate = matches!(self.theme.get(), 1 | 2)
+            || (self.theme.get() == 3 && !adw::StyleManager::default().is_dark());
+        if self.welcome_logo_slate.replace(use_slate) != use_slate {
+            self.welcome_logo.queue_draw();
+        }
     }
     fn set_theme(&self, theme: u32) {
         self.theme.set(theme);

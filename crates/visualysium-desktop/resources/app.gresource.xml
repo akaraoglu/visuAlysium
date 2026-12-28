@@ -2,5 +2,8 @@
 <gresources>
   <gresource prefix="/io/github/visualysium/Visualysium">
     <file>style.css</file>
+    <file>icons/512x512/apps/io.github.visualysium.Visualysium.png</file>
+    <file>brand/main_logo_black.png</file>
+    <file>brand/main_logo.png</file>
   </gresource>
 </gresources>

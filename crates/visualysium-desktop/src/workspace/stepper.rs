@@ -757,10 +757,115 @@ impl CenteredStepper {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliderTrack {
+    Neutral,
+    Temperature,
+    Tint,
+    Hue,
+    Saturation,
+    Vibrance,
+    RedGain,
+    GreenGain,
+    BlueGain,
+}
+
+impl SliderTrack {
+    fn is_spectrum(self) -> bool {
+        !matches!(self, Self::Neutral)
+    }
+
+    fn stops(self, neutral_t: f64) -> Vec<(f64, [f64; 3])> {
+        let n = neutral_t.clamp(0.12, 0.88);
+        match self {
+            Self::Neutral => Vec::new(),
+            Self::Temperature => vec![
+                (0.0, [0.15, 0.48, 0.90]),
+                (n * 0.55, [0.40, 0.64, 0.88]),
+                (n, [0.58, 0.60, 0.63]),
+                (n + (1.0 - n) * 0.48, [0.85, 0.74, 0.36]),
+                (1.0, [0.92, 0.69, 0.14]),
+            ],
+            Self::Tint => vec![
+                (0.0, [0.16, 0.74, 0.36]),
+                (n * 0.55, [0.43, 0.72, 0.52]),
+                (n, [0.58, 0.60, 0.63]),
+                (n + (1.0 - n) * 0.48, [0.78, 0.46, 0.72]),
+                (1.0, [0.87, 0.22, 0.72]),
+            ],
+            Self::Hue => vec![
+                (0.0, [0.08, 0.78, 0.80]),
+                (1.0 / 6.0, [0.26, 0.48, 0.95]),
+                (2.0 / 6.0, [0.66, 0.32, 0.92]),
+                (3.0 / 6.0, [0.90, 0.28, 0.46]),
+                (4.0 / 6.0, [0.92, 0.54, 0.18]),
+                (5.0 / 6.0, [0.82, 0.78, 0.20]),
+                (1.0, [0.18, 0.78, 0.42]),
+            ],
+            Self::Saturation => vec![
+                (0.0, [0.34, 0.36, 0.39]),
+                (n, [0.52, 0.53, 0.56]),
+                (n + (1.0 - n) * 0.35, [0.74, 0.56, 0.33]),
+                (n + (1.0 - n) * 0.70, [0.86, 0.38, 0.31]),
+                (1.0, [0.88, 0.26, 0.56]),
+            ],
+            Self::Vibrance => vec![
+                (0.0, [0.36, 0.38, 0.42]),
+                (n, [0.54, 0.56, 0.58]),
+                (n + (1.0 - n) * 0.42, [0.66, 0.65, 0.46]),
+                (n + (1.0 - n) * 0.75, [0.81, 0.58, 0.31]),
+                (1.0, [0.85, 0.42, 0.28]),
+            ],
+            Self::RedGain => vec![
+                (0.0, [0.18, 0.48, 0.52]),
+                (n, [0.54, 0.56, 0.58]),
+                (n + (1.0 - n) * 0.50, [0.76, 0.38, 0.36]),
+                (1.0, [0.88, 0.24, 0.24]),
+            ],
+            Self::GreenGain => vec![
+                (0.0, [0.49, 0.24, 0.46]),
+                (n, [0.54, 0.56, 0.58]),
+                (n + (1.0 - n) * 0.50, [0.36, 0.68, 0.44]),
+                (1.0, [0.20, 0.76, 0.36]),
+            ],
+            Self::BlueGain => vec![
+                (0.0, [0.54, 0.45, 0.18]),
+                (n, [0.54, 0.56, 0.58]),
+                (n + (1.0 - n) * 0.50, [0.38, 0.54, 0.80]),
+                (1.0, [0.22, 0.50, 0.94]),
+            ],
+        }
+    }
+}
+
+fn rounded_pill(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.min(w * 0.5).min(h * 0.5);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
+    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
+    cr.arc(x + r, y + r, r, pi, pi * 1.5);
+    cr.close_path();
+}
+
 /// Build a zero-warning `.studio-scale` overlay with a custom-drawn hairline track
 /// growing cleanly from its neutral value (0, 1, 6504K mired, or lower bound).
 pub(super) fn wrap_studio_scale(scale: &gtk::Scale, neutral_scale_value: f64) -> gtk::Overlay {
+    wrap_studio_scale_with_track(scale, neutral_scale_value, SliderTrack::Neutral)
+}
+
+/// Build a zero-warning `.studio-scale` overlay with either a neutral bipolar
+/// darkroom track or a Lightroom-style color-spectrum gradient bar.
+pub(super) fn wrap_studio_scale_with_track(
+    scale: &gtk::Scale,
+    neutral_scale_value: f64,
+    track_style: SliderTrack,
+) -> gtk::Overlay {
     scale.add_css_class("studio-scale");
+    if track_style.is_spectrum() {
+        scale.add_css_class("color-track");
+    }
     scale.set_draw_value(false);
     scale.set_has_origin(false);
     scale.set_hexpand(true);
@@ -790,7 +895,7 @@ pub(super) fn wrap_studio_scale(scale: &gtk::Scale, neutral_scale_value: f64) ->
             return;
         }
         let rtl = scale.direction() == gtk::TextDirection::Rtl;
-        let pad = 6.0_f64;
+        let pad = 7.0_f64;
         let left = pad;
         let right = (f64::from(width) - pad).max(left + 1.);
         let track_w = right - left;
@@ -811,13 +916,61 @@ pub(super) fn wrap_studio_scale(scale: &gtk::Scale, neutral_scale_value: f64) ->
             w.has_css_class("high-contrast") || w.has_css_class("legacy-high-contrast")
         });
 
-        // Base hairline track.
-        let line_c = role(if high_contrast { "v_ink" } else { "v_line" });
+        let has_interior_neutral =
+            neutral_scale_value > lower + span * 0.01 && neutral_scale_value < upper - span * 0.01;
+        let origin_x = map_x(neutral_scale_value.clamp(lower, upper));
+        let sensitive = scale.is_sensitive();
+
+        if track_style.is_spectrum() && !high_contrast {
+            let bar_h = 4.5_f64;
+            let bar_y = cy - bar_h * 0.5;
+            let neutral_t = ((neutral_scale_value - lower) / span).clamp(0., 1.);
+            let grad = if rtl {
+                gtk::cairo::LinearGradient::new(right, cy, left, cy)
+            } else {
+                gtk::cairo::LinearGradient::new(left, cy, right, cy)
+            };
+            let alpha = if sensitive { 0.94 } else { 0.36 };
+            for (stop, [r, g, b]) in track_style.stops(neutral_t) {
+                grad.add_color_stop_rgba(stop, r, g, b, alpha);
+            }
+            rounded_pill(cr, left, bar_y, track_w, bar_h, bar_h * 0.5);
+            let _ = cr.set_source(&grad);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(0.0, 0.0, 0.0, if sensitive { 0.24 } else { 0.12 });
+            cr.set_line_width(0.75);
+            let _ = cr.stroke();
+
+            if has_interior_neutral {
+                let tick_c = role("v_ink");
+                cr.set_source_rgba(
+                    tick_c.red().into(),
+                    tick_c.green().into(),
+                    tick_c.blue().into(),
+                    if sensitive { 0.65 } else { 0.3 },
+                );
+                cr.set_line_width(1.0);
+                let tx = origin_x.floor() + 0.5;
+                cr.move_to(tx, bar_y - 2.0);
+                cr.line_to(tx, bar_y + bar_h + 2.0);
+                let _ = cr.stroke();
+            }
+            return;
+        }
+
+        // Neutral darkroom hairline track.
+        let line_c = role(if high_contrast { "v_ink" } else { "v_edge" });
         cr.set_source_rgba(
             line_c.red().into(),
             line_c.green().into(),
             line_c.blue().into(),
-            if high_contrast { 1.0 } else { 0.85 },
+            if high_contrast {
+                1.0
+            } else if sensitive {
+                0.42
+            } else {
+                0.22
+            },
         );
         cr.set_line_cap(gtk::cairo::LineCap::Round);
         cr.set_line_width(if high_contrast { 1.5 } else { 3.0 });
@@ -826,37 +979,30 @@ pub(super) fn wrap_studio_scale(scale: &gtk::Scale, neutral_scale_value: f64) ->
         let _ = cr.stroke();
 
         // Neutral tick mark when neutral sits strictly inside the range.
-        let has_interior_neutral =
-            neutral_scale_value > lower + span * 0.01 && neutral_scale_value < upper - span * 0.01;
-        let origin_x = map_x(neutral_scale_value.clamp(lower, upper));
         if has_interior_neutral {
             let tick_c = role("v_edge");
             cr.set_source_rgba(
                 tick_c.red().into(),
                 tick_c.green().into(),
                 tick_c.blue().into(),
-                if high_contrast { 1.0 } else { 0.7 },
+                if high_contrast { 1.0 } else { 0.72 },
             );
             cr.set_line_width(1.0);
             let tx = origin_x.floor() + 0.5;
-            cr.move_to(tx, cy - 4.0);
-            cr.line_to(tx, cy + 4.0);
+            cr.move_to(tx, cy - 3.5);
+            cr.line_to(tx, cy + 3.5);
             let _ = cr.stroke();
         }
 
         // Active bipolar fill segment from neutral to current value.
         let cur_x = map_x(adj.value());
         if (cur_x - origin_x).abs() >= 1.0 {
-            let fill_c = role(if scale.is_sensitive() {
-                "v_rule"
-            } else {
-                "v_edge"
-            });
+            let fill_c = role(if sensitive { "v_rule" } else { "v_edge" });
             cr.set_source_rgba(
                 fill_c.red().into(),
                 fill_c.green().into(),
                 fill_c.blue().into(),
-                fill_c.alpha().into(),
+                if sensitive { 0.92 } else { 0.45 },
             );
             cr.set_line_width(if high_contrast { 4.0 } else { 3.0 });
             cr.move_to(origin_x, cy);
@@ -890,4 +1036,56 @@ pub(super) fn wrap_studio_scale(scale: &gtk::Scale, neutral_scale_value: f64) ->
     overlay.add_overlay(scale);
     overlay.set_measure_overlay(scale, true);
     overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SliderTrack;
+
+    #[test]
+    fn spectrum_slider_tracks_have_monotonic_stops_aligned_to_neutral() {
+        let tracks = [
+            SliderTrack::Temperature,
+            SliderTrack::Tint,
+            SliderTrack::Hue,
+            SliderTrack::Saturation,
+            SliderTrack::Vibrance,
+            SliderTrack::RedGain,
+            SliderTrack::GreenGain,
+            SliderTrack::BlueGain,
+        ];
+        assert!(!SliderTrack::Neutral.is_spectrum());
+        assert!(SliderTrack::Neutral.stops(0.5).is_empty());
+
+        for track in tracks {
+            assert!(track.is_spectrum());
+            for neutral in [0.0, 0.25, 0.5, 0.55, 1.0] {
+                let stops = track.stops(neutral);
+                assert!(stops.len() >= 4, "{track:?} should have >= 4 stops");
+                assert_eq!(stops.first().unwrap().0, 0.0);
+                assert_eq!(stops.last().unwrap().0, 1.0);
+                for pair in stops.windows(2) {
+                    assert!(
+                        pair[0].0 < pair[1].0,
+                        "{track:?} stops must strictly increase at neutral={neutral}: {stops:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify Lightroom color physics: Temp goes cool blue -> warm amber, Tint goes green -> magenta.
+        let temp = SliderTrack::Temperature.stops(0.55);
+        assert!(temp[0].1[2] > temp[0].1[0], "Temp left should be cool blue");
+        assert!(
+            temp.last().unwrap().1[0] > temp.last().unwrap().1[2],
+            "Temp right should be warm amber"
+        );
+        let tint = SliderTrack::Tint.stops(0.5);
+        assert!(tint[0].1[1] > tint[0].1[0], "Tint left should be green");
+        assert!(
+            tint.last().unwrap().1[0] > tint.last().unwrap().1[1]
+                && tint.last().unwrap().1[2] > tint.last().unwrap().1[1],
+            "Tint right should be magenta"
+        );
+    }
 }

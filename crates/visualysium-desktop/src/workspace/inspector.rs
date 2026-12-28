@@ -668,10 +668,61 @@ pub(super) fn connect_local_spin_text(
 fn short_photo_label(label: &str) -> &str {
     match label {
         "Exposure (EV)" => "Exposure",
-        "Temperature (K)" | "Temperature (Kelvin)" => "Temperature",
+        "Temperature (K)" | "Temperature (Kelvin)" => "Temp",
+        "Black (linear)" => "Blacks",
+        "White (linear)" => "Whites",
+        "Red gain" => "Red",
+        "Green gain" => "Green",
+        "Blue gain" => "Blue",
         "Spatial sigma" | "Spatial σ" => "Spatial σ",
         "Range sigma" | "Range σ" => "Range σ",
         _ => label.split(" (").next().unwrap_or(label),
+    }
+}
+
+fn photo_slider_track(target: NumericTarget) -> stepper::SliderTrack {
+    match target {
+        NumericTarget::Photo {
+            family: 8,
+            parameter: 0,
+            ..
+        } => stepper::SliderTrack::Temperature,
+        NumericTarget::Photo {
+            family: 8,
+            parameter: 1,
+            ..
+        } => stepper::SliderTrack::Tint,
+        NumericTarget::Photo {
+            family: 9,
+            parameter: 0,
+            ..
+        } => stepper::SliderTrack::Hue,
+        NumericTarget::Photo {
+            family: 9,
+            parameter: 1,
+            ..
+        } => stepper::SliderTrack::Saturation,
+        NumericTarget::Photo {
+            family: 10,
+            parameter: 0,
+            ..
+        } => stepper::SliderTrack::Vibrance,
+        NumericTarget::Photo {
+            family: 4,
+            parameter: 0,
+            ..
+        } => stepper::SliderTrack::RedGain,
+        NumericTarget::Photo {
+            family: 4,
+            parameter: 1,
+            ..
+        } => stepper::SliderTrack::GreenGain,
+        NumericTarget::Photo {
+            family: 4,
+            parameter: 2,
+            ..
+        } => stepper::SliderTrack::BlueGain,
+        _ => stepper::SliderTrack::Neutral,
     }
 }
 
@@ -2758,7 +2809,7 @@ impl Workspace {
         spin.set_max_width_chars(7);
         if photo {
             spin.root().set_hexpand(false);
-            spin.root().set_width_request(132);
+            spin.root().set_width_request(108);
         }
         spin.set_value(p.value);
         spin.set_sensitive(editable);
@@ -2968,7 +3019,8 @@ impl Workspace {
             });
             scale.add_controller(keys);
             let neutral = neutral_photo_value(target, to_scale(lo), to_scale(hi));
-            let wrapped = stepper::wrap_studio_scale(&scale, neutral);
+            let wrapped =
+                stepper::wrap_studio_scale_with_track(&scale, neutral, photo_slider_track(target));
             box_.append(&wrapped);
             box_.append(&range_hint);
             scale

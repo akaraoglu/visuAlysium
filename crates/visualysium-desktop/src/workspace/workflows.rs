@@ -829,13 +829,24 @@ impl Workspace {
     }
     pub(super) fn about_workflow(self: &Rc<Self>) {
         let (dialog, content, _) = self.workflow_window("About Visualysium", 760, 640);
-        content.append(&heading(&format!(
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        header.add_css_class("about-brand-header");
+        header.set_valign(gtk::Align::Center);
+        let icon = gtk::Image::from_resource(crate::app::APP_ICON_RESOURCE);
+        icon.set_widget_name("about-brand-icon");
+        icon.set_pixel_size(56);
+        header.append(&icon);
+        let meta = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        meta.set_valign(gtk::Align::Center);
+        meta.append(&heading(&format!(
             "Visualysium {}",
             env!("CARGO_PKG_VERSION")
         )));
-        content.append(&body(
+        meta.append(&body(
             "A desktop editor for photographs. Project license: GPL-3.0-only.",
         ));
+        header.append(&meta);
+        content.append(&header);
         let disclosure = gtk::Expander::new(Some("Diagnostics"));
         let diagnostics = gtk::Box::new(gtk::Orientation::Vertical, 8);
         disclosure.set_child(Some(&diagnostics));

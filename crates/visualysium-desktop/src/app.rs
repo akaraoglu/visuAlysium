@@ -3,6 +3,13 @@ use gtk::{gio, glib};
 
 pub const APPLICATION_ID: &str = "io.github.visualysium.Visualysium";
 pub const STYLE_RESOURCE: &str = "/io/github/visualysium/Visualysium/style.css";
+pub const ICON_THEME_RESOURCE_PATH: &str = "/io/github/visualysium/Visualysium/icons";
+pub const APP_ICON_RESOURCE: &str =
+    "/io/github/visualysium/Visualysium/icons/512x512/apps/io.github.visualysium.Visualysium.png";
+pub const WELCOME_LOGO_DARK_RESOURCE: &str =
+    "/io/github/visualysium/Visualysium/brand/main_logo_black.png";
+pub const WELCOME_LOGO_SLATE_RESOURCE: &str =
+    "/io/github/visualysium/Visualysium/brand/main_logo.png";
 
 pub(crate) const THEME_CLASSES: [&str; 4] =
     ["theme-dark", "theme-gray", "theme-light", "theme-system"];
@@ -326,6 +333,8 @@ pub fn application() -> adw::Application {
         gio::resources_register_include!("visualysium.gresource")
             .expect("compiled application resources");
         let display = gtk::gdk::Display::default().expect("GTK display");
+        gtk::IconTheme::for_display(&display).add_resource_path(ICON_THEME_RESOURCE_PATH);
+        gtk::Window::set_default_icon_name(APPLICATION_ID);
         let css = gtk::CssProvider::new();
         css.load_from_resource(STYLE_RESOURCE);
         gtk::style_context_add_provider_for_display(
@@ -539,5 +548,26 @@ mod tests {
             color_scheme(0, legacy_contrast(Some("HighContrast:dark"))),
             adw::ColorScheme::ForceLight
         );
+    }
+
+    #[test]
+    fn bundled_brand_and_icon_resources_resolve_as_pngs() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            gio::resources_register_include!("visualysium.gresource")
+                .expect("compiled application resources");
+        });
+        for path in [
+            APP_ICON_RESOURCE,
+            WELCOME_LOGO_DARK_RESOURCE,
+            WELCOME_LOGO_SLATE_RESOURCE,
+        ] {
+            let bytes = gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE)
+                .unwrap_or_else(|err| panic!("missing bundled resource {path}: {err}"));
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "resource {path} is not a PNG"
+            );
+        }
     }
 }

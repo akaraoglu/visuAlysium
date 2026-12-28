@@ -204,6 +204,8 @@ struct Workspace {
     browser: browser::Browser,
     comparison: comparison::Comparison,
     welcome: adw::StatusPage,
+    welcome_logo: gtk::DrawingArea,
+    welcome_logo_slate: Rc<Cell<bool>>,
     inspector: gtk::Box,
     rebuilding_inspector: Cell<bool>,
     histogram: RefCell<instruments::HistogramState>,
@@ -418,45 +420,50 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     welcome_actions.append(&create);
     let browser = browser::Browser::new();
     let welcome_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let mat = gtk::DrawingArea::new();
-    mat.set_widget_name("welcome-registration-mat");
-    mat.set_halign(gtk::Align::Center);
-    mat.set_content_width(128);
-    mat.set_content_height(68);
-    mat.set_draw_func(|area, context, width, height| {
-        let ink = area.color();
-        let (width, height) = (f64::from(width), f64::from(height));
-        context.set_source_rgba(
-            ink.red().into(),
-            ink.green().into(),
-            ink.blue().into(),
-            0.38,
-        );
-        context.set_line_width(1.);
-        context.rectangle(4.5, 4.5, width - 9., height - 9.);
-        let _ = context.stroke();
-        context.set_source_rgba(
-            ink.red().into(),
-            ink.green().into(),
-            ink.blue().into(),
-            0.68,
-        );
-        for (x, direction_x) in [(11.5, 1.), (width - 11.5, -1.)] {
-            for (y, direction_y) in [(11.5, 1.), (height - 11.5, -1.)] {
-                context.move_to(x + 8. * direction_x, y);
-                context.line_to(x, y);
-                context.line_to(x, y + 8. * direction_y);
-            }
+    let welcome_logo_slate = Rc::new(Cell::new(false));
+    let dark_logo = gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::WELCOME_LOGO_DARK_RESOURCE)
+        .expect("bundled dark welcome logo");
+    let slate_logo =
+        gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::WELCOME_LOGO_SLATE_RESOURCE)
+            .expect("bundled slate welcome logo");
+    let welcome_logo = gtk::DrawingArea::new();
+    welcome_logo.set_widget_name("welcome-logo");
+    welcome_logo.add_css_class("welcome-logo-frame");
+    welcome_logo.set_halign(gtk::Align::Center);
+    welcome_logo.set_content_width(224);
+    welcome_logo.set_content_height(128);
+    welcome_logo.update_property(&[gtk::accessible::Property::Label("Visualysium")]);
+    let slate_flag = welcome_logo_slate.clone();
+    welcome_logo.set_draw_func(move |_, cr, width, height| {
+        if width <= 0 || height <= 0 {
+            return;
         }
-        let cx = (width * 0.5).floor() + 0.5;
-        let cy = (height * 0.5).floor() + 0.5;
-        context.move_to(cx - 5., cy);
-        context.line_to(cx + 5., cy);
-        context.move_to(cx, cy - 5.);
-        context.line_to(cx, cy + 5.);
-        let _ = context.stroke();
+        let pixbuf = if slate_flag.get() {
+            &slate_logo
+        } else {
+            &dark_logo
+        };
+        let (w, h) = (f64::from(width), f64::from(height));
+        let (pw, ph) = (f64::from(pixbuf.width()), f64::from(pixbuf.height()));
+        let scale = (w / pw).max(h / ph);
+        let dx = (w - pw * scale) * 0.5;
+        let dy = (h - ph * scale) * 0.5;
+        let r = 10.0_f64;
+        let pi = std::f64::consts::PI;
+        cr.new_sub_path();
+        cr.arc(w - r, r, r, -pi * 0.5, 0.0);
+        cr.arc(w - r, h - r, r, 0.0, pi * 0.5);
+        cr.arc(r, h - r, r, pi * 0.5, pi);
+        cr.arc(r, r, r, pi, pi * 1.5);
+        cr.close_path();
+        cr.clip();
+        cr.translate(dx, dy);
+        cr.scale(scale, scale);
+        cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+        cr.source().set_filter(gtk::cairo::Filter::Best);
+        let _ = cr.paint();
     });
-    welcome_content.append(&mat);
+    welcome_content.append(&welcome_logo);
     open.set_halign(gtk::Align::Center);
     welcome_content.append(&open);
     welcome_content.append(&welcome_actions);
@@ -527,7 +534,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     edit_image.set_action_name(Some("win.edit-image"));
     edit_image.set_visible(false);
     header.pack_end(&edit_image);
-    let inspector = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let inspector = gtk::Box::new(gtk::Orientation::Vertical, 6);
     inspector.add_css_class("inspector");
     let layers = gtk::Box::new(gtk::Orientation::Vertical, 12);
     layers.add_css_class("inspector");
@@ -804,6 +811,8 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         browser,
         comparison,
         welcome,
+        welcome_logo,
+        welcome_logo_slate,
         histogram: RefCell::new(instruments::HistogramState::default()),
         image_smoothing,
         preview_smoothing: Cell::new(true),
@@ -1182,6 +1191,12 @@ impl Workspace {
         }
     }
     fn populate_chrome(self: &Rc<Self>) {
+        let brand = gtk::Image::from_resource(crate::app::APP_ICON_RESOURCE);
+        brand.set_widget_name("workspace-brand-icon");
+        brand.add_css_class("workspace-brand-icon");
+        brand.set_pixel_size(20);
+        brand.set_tooltip_text(Some("Visualysium"));
+        self.header.pack_start(&brand);
         let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         modes.add_css_class("workspace-modes");
         modes.append(&self.button("browser", None));

@@ -123,13 +123,13 @@ impl Workspace {
         for (key, title, families) in [
             (
                 PhotoDisclosure::Section(0),
-                "Light",
+                "LIGHT",
                 &[0, 1, 2, 3, 6, 7, 5][..],
             ),
-            (PhotoDisclosure::Curves, "Curves", &[11][..]),
-            (PhotoDisclosure::Section(1), "Colour", &[8, 4, 9, 10][..]),
-            (PhotoDisclosure::Section(2), "Detail", &[12, 13, 14][..]),
-            (PhotoDisclosure::Section(3), "Effects", &[15][..]),
+            (PhotoDisclosure::Curves, "CURVES", &[11][..]),
+            (PhotoDisclosure::Section(1), "COLOR", &[8, 10, 9, 4][..]),
+            (PhotoDisclosure::Section(2), "DETAIL", &[12, 13, 14][..]),
+            (PhotoDisclosure::Section(3), "EFFECTS", &[15][..]),
         ] {
             let section = self.photo_disclosure(key, title);
             let name = match key {
@@ -138,10 +138,38 @@ impl Workspace {
             };
             section.set_widget_name(&name);
             section.add_css_class("photo-section");
+            let section_head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            section_head.add_css_class("photo-section-header");
+            section_head.set_hexpand(true);
+            let section_title = gtk::Label::new(Some(title));
+            section_title.add_css_class("photo-section-title");
+            section_title.set_xalign(0.);
+            section_title.set_hexpand(true);
+            let section_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            section_dot.add_css_class("photo-section-dot");
+            section_dot.set_valign(gtk::Align::Center);
+            section_dot.set_visible(false);
+            section_head.append(&section_title);
+            section_head.append(&section_dot);
+            section.set_label_widget(Some(&section_head));
             let mut section_modified = false;
-            let fields = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let fields = gtk::Box::new(gtk::Orientation::Vertical, 3);
             fields.add_css_class("direct-photo");
             for &family in families {
+                if let Some(subgroup) = match family {
+                    6 => Some("TONE RANGE"),
+                    8 => Some("WHITE BALANCE"),
+                    10 => Some("PRESENCE"),
+                    _ => None,
+                } {
+                    let sub = gtk::Label::new(Some(subgroup));
+                    sub.add_css_class("photo-subgroup-label");
+                    sub.set_xalign(0.);
+                    if family != 8 {
+                        sub.add_css_class("photo-subgroup-separated");
+                    }
+                    fields.append(&sub);
+                }
                 let tag = editor::default_operation(family).tag();
                 let instances = ops
                     .iter()
@@ -263,6 +291,13 @@ impl Workspace {
                 });
                 let grouped = matches!(family, 4 | 5 | 11 | 12 | 14 | 15);
                 if grouped {
+                    line.add_css_class("photo-family-head");
+                    title.remove_css_class("heading");
+                    title.add_css_class("photo-subgroup-label");
+                    title.set_text(&editor::ADJUSTMENTS[family as usize].to_uppercase());
+                    if family == 4 || family == 5 {
+                        line.add_css_class("photo-subgroup-separated");
+                    }
                     line.append(&reset);
                     control.append(&line);
                 }
@@ -340,6 +375,7 @@ impl Workspace {
             }
             if section_modified {
                 section.add_css_class("section-modified");
+                section_dot.set_visible(true);
             }
             section.set_child(Some(&fields));
             self.inspector.append(&section);
@@ -385,6 +421,7 @@ pub(super) fn set_photo_reset(
         }
     });
     button.set_sensitive(editable && modified);
+    button.set_opacity(if modified { 1.0 } else { 0.0 });
     if modified {
         button.add_css_class("photo-modified");
     } else {
