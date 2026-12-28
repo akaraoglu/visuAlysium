@@ -190,7 +190,8 @@ struct Workspace {
     fullscreen_rail: Cell<bool>,
     actual_tabs: RefCell<std::collections::HashSet<TabId>>,
     edit_image: gtk::Button,
-    window_title: adw::WindowTitle,
+    window_title: gtk::Stack,
+    header_document_title: gtk::Label,
     local: RefCell<instruments::LocalDraft>,
     local_drag: Cell<Option<[f64; 2]>>,
     local_handle: Cell<Option<usize>>,
@@ -203,9 +204,17 @@ struct Workspace {
     back_forward_mode: Cell<Option<&'static str>>,
     browser: browser::Browser,
     comparison: comparison::Comparison,
-    welcome: adw::StatusPage,
+    welcome_backdrop: gtk::DrawingArea,
+    welcome_hero_slot: gtk::Box,
     welcome_logo: gtk::DrawingArea,
-    welcome_logo_slate: Rc<Cell<bool>>,
+    welcome_wordmark: gtk::Label,
+    welcome_status_box: gtk::Box,
+    welcome_status_title: gtk::Label,
+    welcome_status_desc: gtk::Label,
+    welcome_status_active: Rc<Cell<bool>>,
+    welcome_drag_state: Rc<Cell<u8>>,
+    welcome_drop_cue: gtk::Label,
+    welcome_theme_cell: Rc<Cell<u32>>,
     inspector: gtk::Box,
     rebuilding_inspector: Cell<bool>,
     histogram: RefCell<instruments::HistogramState>,
@@ -311,13 +320,30 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         .default_width(1280)
         .default_height(800)
         .build();
+    crate::app::apply_window_identity(&window);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("editor");
     let header = adw::HeaderBar::new();
     header.add_css_class("workspace-header");
     header.set_show_title(true);
-    let window_title = adw::WindowTitle::new("Visualysium", "");
+    let window_title = gtk::Stack::new();
     window_title.add_css_class("workspace-document-title");
+    window_title.set_transition_type(gtk::StackTransitionType::None);
+    window_title.set_hhomogeneous(false);
+    window_title.set_vhomogeneous(false);
+    let header_brand = gtk::Label::new(Some("VISUALYSIUM"));
+    header_brand.add_css_class("brand-wordmark");
+    header_brand.add_css_class("header-brand-wordmark");
+    header_brand.set_single_line_mode(true);
+    header_brand.update_property(&[gtk::accessible::Property::Label("Visualysium")]);
+    let header_document_title = gtk::Label::new(None);
+    header_document_title.add_css_class("header-document-title");
+    header_document_title.set_single_line_mode(true);
+    header_document_title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    header_document_title.set_max_width_chars(48);
+    window_title.add_named(&header_brand, Some("brand"));
+    window_title.add_named(&header_document_title, Some("document"));
+    window_title.set_visible_child_name("brand");
     header.set_title_widget(Some(&window_title));
     let header_overlay = gtk::Overlay::new();
     let header_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -396,79 +422,137 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     canvas.set_vexpand(true);
     canvas.set_focusable(true);
     canvas.update_property(&[gtk::accessible::Property::Label("Photograph canvas")]);
-    let welcome = adw::StatusPage::builder()
-        .title("Open a photo…")
-        .description("Choose a photo or browse a folder.")
-        .hexpand(true)
-        .vexpand(true)
-        .build();
+    let welcome = gtk::Overlay::new();
+    welcome.set_hexpand(true);
+    welcome.set_vexpand(true);
     welcome.add_css_class("workspace-welcome");
-    let welcome_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    welcome_actions.set_widget_name("welcome-actions");
-    welcome_actions.set_halign(gtk::Align::Center);
-    let open = gtk::Button::with_label("Open Photo…");
-    open.set_widget_name("welcome-open-photo");
-    open.add_css_class("suggested-action");
-    open.set_action_name(Some("win.open"));
-    let create = gtk::Button::with_label("New Canvas");
-    create.set_action_name(Some("win.new"));
-    let pictures = gtk::Button::with_label("Browse Pictures");
-    welcome_actions.append(&pictures);
-    let open_folder = gtk::Button::with_label("Open Folder…");
-    open_folder.set_action_name(Some("win.open-folder"));
-    welcome_actions.append(&open_folder);
-    welcome_actions.append(&create);
-    let browser = browser::Browser::new();
-    let welcome_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let welcome_logo_slate = Rc::new(Cell::new(false));
-    let dark_logo = gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::WELCOME_LOGO_DARK_RESOURCE)
-        .expect("bundled dark welcome logo");
-    let slate_logo =
-        gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::WELCOME_LOGO_SLATE_RESOURCE)
-            .expect("bundled slate welcome logo");
+    welcome.add_css_class("welcome-standard");
+    let welcome_backdrop = gtk::DrawingArea::new();
+    welcome_backdrop.set_hexpand(true);
+    welcome_backdrop.set_vexpand(true);
+    welcome_backdrop.set_can_target(false);
+    welcome_backdrop.set_focusable(false);
+    welcome_backdrop.set_accessible_role(gtk::AccessibleRole::Presentation);
+    welcome.set_child(Some(&welcome_backdrop));
+
+    let welcome_status_active = Rc::new(Cell::new(false));
+    let welcome_drag_state = Rc::new(Cell::new(0u8));
+    let welcome_theme_cell = Rc::new(Cell::new(crate::app::DEFAULT_THEME as u32));
+
+    let welcome_plate = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    welcome_plate.add_css_class("welcome-plate");
+    welcome_plate.set_halign(gtk::Align::Center);
+    welcome_plate.set_valign(gtk::Align::Start);
+
+    let welcome_hero_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    welcome_hero_slot.set_halign(gtk::Align::Center);
+
+    let app_emblem = gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::APP_ICON_RESOURCE)
+        .expect("bundled visuAlysium emblem");
     let welcome_logo = gtk::DrawingArea::new();
     welcome_logo.set_widget_name("welcome-logo");
-    welcome_logo.add_css_class("welcome-logo-frame");
+    welcome_logo.add_css_class("welcome-emblem");
     welcome_logo.set_halign(gtk::Align::Center);
-    welcome_logo.set_content_width(224);
-    welcome_logo.set_content_height(128);
-    welcome_logo.update_property(&[gtk::accessible::Property::Label("Visualysium")]);
-    let slate_flag = welcome_logo_slate.clone();
+    welcome_logo.set_content_width(152);
+    welcome_logo.set_content_height(152);
+    welcome_logo.set_can_target(false);
+    welcome_logo.set_focusable(false);
+    welcome_logo.set_accessible_role(gtk::AccessibleRole::Presentation);
     welcome_logo.set_draw_func(move |_, cr, width, height| {
         if width <= 0 || height <= 0 {
             return;
         }
-        let pixbuf = if slate_flag.get() {
-            &slate_logo
-        } else {
-            &dark_logo
-        };
         let (w, h) = (f64::from(width), f64::from(height));
-        let (pw, ph) = (f64::from(pixbuf.width()), f64::from(pixbuf.height()));
-        let scale = (w / pw).max(h / ph);
+        let (pw, ph) = (
+            f64::from(app_emblem.width()),
+            f64::from(app_emblem.height()),
+        );
+        let scale = (w / pw).min(h / ph);
         let dx = (w - pw * scale) * 0.5;
         let dy = (h - ph * scale) * 0.5;
-        let r = 10.0_f64;
-        let pi = std::f64::consts::PI;
-        cr.new_sub_path();
-        cr.arc(w - r, r, r, -pi * 0.5, 0.0);
-        cr.arc(w - r, h - r, r, 0.0, pi * 0.5);
-        cr.arc(r, h - r, r, pi * 0.5, pi);
-        cr.arc(r, r, r, pi, pi * 1.5);
-        cr.close_path();
-        cr.clip();
         cr.translate(dx, dy);
         cr.scale(scale, scale);
-        cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+        cr.set_source_pixbuf(&app_emblem, 0.0, 0.0);
         cr.source().set_filter(gtk::cairo::Filter::Best);
         let _ = cr.paint();
     });
-    welcome_content.append(&welcome_logo);
+
+    let welcome_wordmark = gtk::Label::new(Some("VISUALYSIUM"));
+    welcome_wordmark.add_css_class("brand-wordmark");
+    welcome_wordmark.add_css_class("welcome-wordmark");
+    welcome_wordmark.set_halign(gtk::Align::Center);
+    welcome_wordmark.set_valign(gtk::Align::Center);
+    welcome_wordmark.set_height_request(66);
+    welcome_wordmark.set_single_line_mode(true);
+    welcome_wordmark.update_property(&[gtk::accessible::Property::Label("Visualysium")]);
+
+    let welcome_status_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    welcome_status_box.add_css_class("welcome-status-box");
+    welcome_status_box.set_halign(gtk::Align::Center);
+    welcome_status_box.set_valign(gtk::Align::Center);
+    welcome_status_box.set_visible(false);
+    let welcome_status_title = gtk::Label::new(None);
+    welcome_status_title.add_css_class("welcome-status-title");
+    welcome_status_title.set_halign(gtk::Align::Center);
+    welcome_status_title.set_wrap(true);
+    welcome_status_title.set_justify(gtk::Justification::Center);
+    let welcome_status_desc = gtk::Label::new(None);
+    welcome_status_desc.add_css_class("welcome-status-desc");
+    welcome_status_desc.set_halign(gtk::Align::Center);
+    welcome_status_desc.set_wrap(true);
+    welcome_status_desc.set_justify(gtk::Justification::Center);
+    welcome_status_desc.set_max_width_chars(46);
+    welcome_status_box.append(&welcome_status_title);
+    welcome_status_box.append(&welcome_status_desc);
+
+    welcome_hero_slot.append(&welcome_logo);
+    welcome_hero_slot.append(&welcome_wordmark);
+    welcome_hero_slot.append(&welcome_status_box);
+    welcome_plate.append(&welcome_hero_slot);
+
+    let open = gtk::Button::with_label("Open Photo…");
+    open.set_widget_name("welcome-open-photo");
+    open.add_css_class("suggested-action");
+    open.add_css_class("welcome-primary");
+    open.set_action_name(Some("win.open"));
+    open.set_tooltip_text(Some("Open Photo… · Ctrl+O"));
     open.set_halign(gtk::Align::Center);
-    welcome_content.append(&open);
-    welcome_content.append(&welcome_actions);
+    open.set_size_request(224, 44);
+    open.set_margin_top(22);
+    welcome_plate.append(&open);
+
+    let welcome_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    welcome_actions.set_widget_name("welcome-actions");
+    welcome_actions.add_css_class("welcome-secondary-row");
+    welcome_actions.set_halign(gtk::Align::Center);
+    welcome_actions.set_margin_top(12);
+    let pictures = gtk::Button::with_label("Browse Pictures");
+    pictures.set_size_request(160, 36);
+    pictures.set_tooltip_text(Some("Browse Pictures"));
+    let open_folder = gtk::Button::with_label("Open Folder…");
+    open_folder.set_action_name(Some("win.open-folder"));
+    open_folder.set_size_request(152, 36);
+    open_folder.set_tooltip_text(Some("Open Folder… · Ctrl+Shift+O"));
+    let create = gtk::Button::with_label("New Canvas");
+    create.set_action_name(Some("win.new"));
+    create.set_size_request(136, 36);
+    create.set_tooltip_text(Some("New Canvas · Ctrl+N"));
+    welcome_actions.append(&pictures);
+    welcome_actions.append(&open_folder);
+    welcome_actions.append(&create);
+    welcome_plate.append(&welcome_actions);
+
+    let welcome_drop_cue = gtk::Label::new(Some("Drop a photo or folder anywhere in this window"));
+    welcome_drop_cue.add_css_class("welcome-drop-cue");
+    welcome_drop_cue.set_halign(gtk::Align::Center);
+    welcome_drop_cue.set_height_request(20);
+    welcome_drop_cue.set_margin_top(12);
+    welcome_plate.append(&welcome_drop_cue);
+
+    let browser = browser::Browser::new();
     let recents_heading = gtk::Label::new(Some("Recent Locations"));
     recents_heading.set_xalign(0.);
+    recents_heading.set_height_request(20);
     recents_heading.add_css_class("recents-heading");
     let recent_viewport = gtk::Viewport::builder()
         .child(&browser.welcome_recents)
@@ -482,18 +566,217 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         .propagate_natural_height(true)
         .build();
     recent_scroll.add_css_class("recents-card");
-    let recents = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let recents = gtk::Box::new(gtk::Orientation::Vertical, 8);
     recents.append(&recents_heading);
     recents.append(&recent_scroll);
     let recents_group = adw::Clamp::builder()
         .maximum_size(464)
         .tightening_threshold(464)
-        .margin_start(16)
-        .margin_end(16)
+        .margin_start(0)
+        .margin_end(0)
+        .margin_top(24)
         .child(&recents)
         .build();
-    welcome_content.append(&recents_group);
-    welcome.set_child(Some(&welcome_content));
+    welcome_plate.append(&recents_group);
+
+    welcome.add_overlay(&welcome_plate);
+    welcome.set_measure_overlay(&welcome_plate, false);
+
+    // Draw ambient darkroom wash, photographic registration ticks, and active drag corner marks.
+    {
+        let logo_weak = welcome_logo.downgrade();
+        let status_flag = welcome_status_active.clone();
+        let drag_flag = welcome_drag_state.clone();
+        let theme_flag = welcome_theme_cell.clone();
+        #[allow(deprecated)]
+        welcome_backdrop.set_draw_func(move |area, cr, width, height| {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let (w, h) = (f64::from(width), f64::from(height));
+            let hc = crate::app::effective_high_contrast();
+            let drag = drag_flag.get();
+            let status_mode = status_flag.get();
+            let style_ctx = area.style_context();
+
+            if drag == 1 {
+                let rule = style_ctx
+                    .lookup_color("v_rule")
+                    .unwrap_or_else(|| gtk::gdk::RGBA::new(0.59, 0.71, 0.82, 1.0));
+                cr.set_source_rgba(
+                    f64::from(rule.red()),
+                    f64::from(rule.green()),
+                    f64::from(rule.blue()),
+                    if hc { 1.0 } else { f64::from(rule.alpha()) },
+                );
+                cr.set_line_width(2.0);
+                let inset = 14.0;
+                let arm = 18.0;
+                for (x0, y0, dx, dy) in [
+                    (inset, inset, arm, arm),
+                    (w - inset, inset, -arm, arm),
+                    (inset, h - inset, arm, -arm),
+                    (w - inset, h - inset, -arm, -arm),
+                ] {
+                    cr.move_to(x0 + dx, y0);
+                    cr.line_to(x0, y0);
+                    cr.line_to(x0, y0 + dy);
+                    let _ = cr.stroke();
+                }
+                return;
+            }
+
+            if status_mode || hc {
+                return;
+            }
+
+            let Some(logo) = logo_weak.upgrade() else {
+                return;
+            };
+            let Some(bounds) = logo.compute_bounds(area) else {
+                return;
+            };
+            let side = f64::from(bounds.width()).max(96.0);
+            let cx = f64::from(bounds.x()) + f64::from(bounds.width()) * 0.5;
+            let cy = f64::from(bounds.y()) + f64::from(bounds.height()) * 0.5;
+
+            let wash = match theme_flag.get() {
+                0 => Some((245.0 / 255.0, 121.0 / 255.0, 59.0 / 255.0, 0.09)),
+                1 => Some((245.0 / 255.0, 121.0 / 255.0, 59.0 / 255.0, 0.06)),
+                2 => Some((1.0, 1.0, 1.0, 0.32)),
+                _ => None,
+            };
+            if let Some((r, g, b, peak)) = wash {
+                let rx = 1.55 * side;
+                let ry = 0.50 * side;
+                let _ = cr.save();
+                cr.translate(cx, cy);
+                cr.scale(rx, ry);
+                let pat = gtk::cairo::RadialGradient::new(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+                pat.add_color_stop_rgba(0.0, r, g, b, peak);
+                pat.add_color_stop_rgba(0.55, r, g, b, peak * 0.40);
+                pat.add_color_stop_rgba(1.0, r, g, b, 0.0);
+                let _ = cr.set_source(&pat);
+                cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                let _ = cr.restore();
+            }
+
+            if w >= side + 192.0 {
+                let line = style_ctx
+                    .lookup_color("v_line")
+                    .unwrap_or_else(|| gtk::gdk::RGBA::new(0.35, 0.38, 0.42, 1.0));
+                cr.set_source_rgba(
+                    f64::from(line.red()),
+                    f64::from(line.green()),
+                    f64::from(line.blue()),
+                    f64::from(line.alpha()) * 0.55,
+                );
+                cr.set_line_width(1.0);
+                let y = cy.floor() + 0.5;
+                let half = side * 0.5;
+                let inner_gap = 24.0;
+                let len = 48.0;
+                let lx_inner = (cx - half - inner_gap).floor() + 0.5;
+                let lx_outer = (lx_inner - len).floor() + 0.5;
+                let rx_inner = (cx + half + inner_gap).floor() + 0.5;
+                let rx_outer = (rx_inner + len).floor() + 0.5;
+                cr.move_to(lx_inner, y);
+                cr.line_to(lx_outer, y);
+                cr.move_to(lx_outer, y - 2.5);
+                cr.line_to(lx_outer, y + 2.5);
+                cr.move_to(rx_inner, y);
+                cr.line_to(rx_outer, y);
+                cr.move_to(rx_outer, y - 2.5);
+                cr.line_to(rx_outer, y + 2.5);
+                let _ = cr.stroke();
+            }
+        });
+    }
+
+    // Adapt Compact / Standard / Wide landing proportions & optical vertical centering live.
+    {
+        let plate = welcome_plate.clone();
+        let logo = welcome_logo.clone();
+        let wordmark = welcome_wordmark.clone();
+        let status_box = welcome_status_box.clone();
+        let open_btn = open.clone();
+        let actions_row = welcome_actions.clone();
+        let cue = welcome_drop_cue.clone();
+        let recents_clamp = recents_group.clone();
+        let recents_box = browser.welcome_recents.clone();
+        let backdrop = welcome_backdrop.clone();
+        let status_flag = welcome_status_active.clone();
+        let last_layout = Cell::new((0i32, 0i32, 0u32, false, 255u8));
+        welcome.add_tick_callback(move |overlay, _| {
+            let sw = overlay.width();
+            let sh = overlay.height();
+            if sw <= 0 || sh <= 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let recents_count = if recents_clamp.is_visible() {
+                recents_box.observe_children().n_items()
+            } else {
+                0
+            };
+            let status_mode = status_flag.get();
+            let preset: u8 = if sw >= 1520 && sh >= 880 {
+                2 // Wide
+            } else if sw >= 1040 && sh >= 680 {
+                1 // Standard
+            } else {
+                0 // Compact
+            };
+            let key = (sw, sh, recents_count, status_mode, preset);
+            if last_layout.get() != key {
+                last_layout.set(key);
+                for (idx, cls) in [
+                    (0u8, "welcome-compact"),
+                    (1u8, "welcome-standard"),
+                    (2u8, "welcome-wide"),
+                ] {
+                    if preset == idx {
+                        overlay.add_css_class(cls);
+                    } else {
+                        overlay.remove_css_class(cls);
+                    }
+                }
+                let (emblem_side, wordmark_h, gap_open, open_w, open_h, gap_sec, gap_cue, gap_rec) =
+                    match preset {
+                        2 => (176, 76, 28, 240, 46, 12, 14, 32),
+                        1 => (152, 66, 22, 224, 44, 12, 12, 24),
+                        _ => (128, 58, 18, 208, 42, 10, 12, 20),
+                    };
+                logo.set_content_width(emblem_side);
+                logo.set_content_height(emblem_side);
+                status_box.set_height_request(emblem_side);
+                wordmark.set_height_request(wordmark_h);
+                open_btn.set_size_request(open_w, open_h);
+                open_btn.set_margin_top(gap_open);
+                actions_row.set_margin_top(gap_sec);
+                cue.set_margin_top(gap_cue);
+                recents_clamp.set_margin_top(gap_rec);
+                let recents_h = if recents_count > 0 {
+                    gap_rec + 20 + 8 + 36 * (recents_count.min(5) as i32)
+                } else {
+                    0
+                };
+                let block_h = emblem_side
+                    + wordmark_h
+                    + gap_open
+                    + open_h
+                    + gap_sec
+                    + 36
+                    + gap_cue
+                    + 20
+                    + recents_h;
+                let top = ((sh - block_h) / 2 - 8).max(16);
+                plate.set_margin_top(top);
+                backdrop.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     let stack = gtk::Stack::new();
     stack.set_hexpand(true);
     stack.set_vexpand(true);
@@ -798,6 +1081,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         actual_tabs: RefCell::new(Default::default()),
         edit_image,
         window_title,
+        header_document_title,
         local: RefCell::new(Default::default()),
         local_drag: Cell::new(None),
         local_handle: Cell::new(None),
@@ -810,9 +1094,17 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         back_forward_mode: Cell::new(None),
         browser,
         comparison,
-        welcome,
+        welcome_backdrop,
+        welcome_hero_slot,
         welcome_logo,
-        welcome_logo_slate,
+        welcome_wordmark,
+        welcome_status_box,
+        welcome_status_title,
+        welcome_status_desc,
+        welcome_status_active,
+        welcome_drag_state,
+        welcome_drop_cue,
+        welcome_theme_cell,
         histogram: RefCell::new(instruments::HistogramState::default()),
         image_smoothing,
         preview_smoothing: Cell::new(true),
@@ -1195,6 +1487,7 @@ impl Workspace {
         brand.set_widget_name("workspace-brand-icon");
         brand.add_css_class("workspace-brand-icon");
         brand.set_pixel_size(20);
+        brand.set_accessible_role(gtk::AccessibleRole::Presentation);
         brand.set_tooltip_text(Some("Visualysium"));
         self.header.pack_start(&brand);
         let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1646,22 +1939,70 @@ impl Workspace {
                 self.update_comparison_overlay();
                 return;
             }
-            self.welcome.set_title(if tab.opening {
-                "Opening your photograph…"
-            } else {
-                "The document could not be opened"
-            });
-            self.welcome.set_description(Some(if tab.opening{"Decode and metadata run in the background. You can open another document while this one loads."}else{tab.error.as_deref().unwrap_or("Retry Open or choose another local file.")}));
+            self.set_welcome_status(Some((
+                if tab.opening {
+                    "Opening your photograph…"
+                } else {
+                    "The document could not be opened"
+                },
+                if tab.opening {
+                    "Decode and metadata run in the background. You can open another document while this one loads."
+                } else {
+                    tab.error
+                        .as_deref()
+                        .unwrap_or("Retry Open or choose another local file.")
+                },
+            )));
         } else {
             self.canvas.clear_editor();
-            self.welcome.set_title("Open a photo…");
-            self.welcome
-                .set_description(Some("Choose a photo or browse a folder."));
+            self.set_welcome_status(None);
         }
         self.stack.set_visible_child_name("welcome");
         self.comparison_grip.set_visible(false);
         self.before_chip.set_visible(false);
         self.after_chip.set_visible(false);
+    }
+
+    fn set_welcome_status(&self, status: Option<(&str, &str)>) {
+        let active = status.is_some();
+        if self.welcome_status_active.replace(active) != active {
+            self.welcome_logo.set_visible(!active);
+            self.welcome_status_box.set_visible(active);
+            if active {
+                self.welcome_hero_slot
+                    .reorder_child_after(&self.welcome_status_box, Some(&self.welcome_wordmark));
+            } else {
+                self.welcome_hero_slot
+                    .reorder_child_after(&self.welcome_wordmark, Some(&self.welcome_logo));
+            }
+            self.welcome_backdrop.queue_draw();
+        }
+        if let Some((title, desc)) = status {
+            self.welcome_status_title.set_text(title);
+            self.welcome_status_desc.set_text(desc);
+        }
+    }
+
+    pub(super) fn set_welcome_drag_state(&self, state: u8) {
+        if self.welcome_drag_state.replace(state) != state {
+            match state {
+                1 => {
+                    self.welcome_drop_cue.set_text("Release to open");
+                    self.welcome_drop_cue.add_css_class("drag-valid");
+                }
+                2 => {
+                    self.welcome_drop_cue
+                        .set_text("Choose a local photo or folder");
+                    self.welcome_drop_cue.remove_css_class("drag-valid");
+                }
+                _ => {
+                    self.welcome_drop_cue
+                        .set_text("Drop a photo or folder anywhere in this window");
+                    self.welcome_drop_cue.remove_css_class("drag-valid");
+                }
+            }
+            self.welcome_backdrop.queue_draw();
+        }
     }
 
     fn photo_is_opening(&self, tab: &Tab) -> bool {
@@ -1818,9 +2159,21 @@ impl Workspace {
                 && tabs.active().is_some_and(|tab| tab.dimensions().is_some()),
         );
         if let Some(tab) = tabs.active() {
-            self.window_title.set_title(&tab.title);
+            if self.header_document_title.text() != tab.title {
+                self.header_document_title.set_text(&tab.title);
+                self.header_document_title
+                    .set_tooltip_text(Some(&tab.title));
+                self.header_document_title
+                    .update_property(&[gtk::accessible::Property::Label(&tab.title)]);
+            }
+            if self.window_title.visible_child_name().as_deref() != Some("document") {
+                self.window_title.set_visible_child_name("document");
+            }
         } else {
-            self.window_title.set_title("Visualysium");
+            if self.window_title.visible_child_name().as_deref() != Some("brand") {
+                self.window_title.set_visible_child_name("brand");
+                self.header_document_title.set_tooltip_text(None);
+            }
         }
         let opening = self.opening_photo.get().is_some() && self.replacement_load.get().is_some()
             || tabs.active().is_some_and(|tab| self.photo_is_opening(tab));

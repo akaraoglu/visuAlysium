@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=visuAlysium
+GenericName=Photo Editor
+Comment=Browse, view and edit photographs
+Exec=visualysium %F
+Icon=io.github.visualysium.Visualysium
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=io.github.visualysium.Visualysium
+DBusActivatable=false

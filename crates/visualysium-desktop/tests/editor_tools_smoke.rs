@@ -1417,12 +1417,24 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let title = descendants(window.upcast_ref())
+    let title_stack = descendants(window.upcast_ref())
         .into_iter()
-        .find_map(|widget| widget.downcast::<adw::WindowTitle>().ok())
+        .find_map(|widget| {
+            widget
+                .has_css_class("workspace-document-title")
+                .then(|| widget.downcast::<gtk::Stack>().ok())
+                .flatten()
+        })
         .unwrap();
+    let active_title = || {
+        title_stack
+            .visible_child()
+            .and_downcast::<gtk::Label>()
+            .map(|label| label.text().to_string())
+            .unwrap_or_default()
+    };
     until("replacement opens in Viewer", || {
-        title.title() == replacement_name
+        active_title() == replacement_name
             && edit_image.action_name().as_deref() == Some("win.edit-image")
             && window.lookup_action("edit-image").unwrap().is_enabled()
             && !rail.is_mapped()

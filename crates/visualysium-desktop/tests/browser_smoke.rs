@@ -1943,7 +1943,8 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         tabs(&window) == 0
             && !window.lookup_action("close").unwrap().is_enabled()
             && !activated.is_mapped()
-            && labels(&window).iter().any(|label| label == "Open a photo…")
+            && named(&window, "welcome-open-photo").is_mapped()
+            && labels(&window).iter().any(|label| label == "VISUALYSIUM")
     });
     activate(&window, "browser");
     // Import support determines the named activation target, even when that

@@ -514,34 +514,141 @@ scale.thumb-zoom-scale slider {
   border-radius: 3px;
 }
 
-/* 10. Welcome Stage, Official Brand Marks & Compact Recent Locations */
+/* 10. Brand Serif Typography, Elite Landing Plate, Header Identity & Recent Locations */
+.brand-wordmark {
+  font-family: "Noto Serif Display", "Didot", "Palatino Linotype", "Palatino", "Georgia", "Noto Serif", "Liberation Serif", "DejaVu Serif", serif;
+  font-style: normal;
+  font-variant: normal;
+  font-feature-settings: "kern" 1;
+  text-shadow: none;
+}
+.header-brand-wordmark {
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 1px;
+  color: @v_dock_ink;
+}
+.header-document-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: @v_dock_ink;
+}
 .workspace-brand-icon {
-  margin-left: 4px;
-  margin-right: 2px;
+  margin-left: 0;
+  margin-right: 10px;
 }
-.welcome-logo-frame {
-  border-radius: 12px;
-  border: 1px solid alpha(@v_line, 0.75);
-  box-shadow: 0 10px 26px alpha(black, 0.34);
-  margin-bottom: 4px;
-}
-.theme-light .welcome-logo-frame {
-  box-shadow: 0 8px 22px alpha(black, 0.14);
+.workspace-brand-icon:dir(rtl) {
+  margin-right: 0;
+  margin-left: 10px;
 }
 .about-brand-header {
   padding-bottom: 4px;
 }
-#editor-canvas, .workspace-welcome { background: @v_stage; color: @v_stage_ink; }
-.workspace-welcome .title { font-size: 1.45em; font-weight: 600; }
-.workspace-welcome button.suggested-action { background: @v_primary; color: @v_primary_ink; }
-.workspace-welcome button {
-  min-width: 32px;
-  min-height: 30px;
-  padding: 0 12px;
-  border-radius: 6px;
-  font-size: 12.5px;
+.about-brand-wordmark {
+  font-size: 26px;
+  font-weight: 400;
+  letter-spacing: 1.5px;
+  color: @v_ink;
 }
-.recents-heading { min-height: 16px; font-size: 11.5px; font-weight: 600; color: @v_quiet; }
+.about-version {
+  font-size: 13px;
+  font-weight: 600;
+  color: @v_ink;
+}
+#editor-canvas, .workspace-welcome { background: @v_stage; color: @v_stage_ink; }
+.welcome-wordmark {
+  color: @v_stage_ink;
+  font-weight: 400;
+}
+.welcome-compact .welcome-wordmark {
+  font-size: 40px;
+  letter-spacing: 2px;
+}
+.welcome-standard .welcome-wordmark {
+  font-size: 46px;
+  letter-spacing: 2.5px;
+}
+.welcome-wide .welcome-wordmark {
+  font-size: 52px;
+  letter-spacing: 3px;
+}
+.welcome-status-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: @v_stage_ink;
+}
+.welcome-status-desc {
+  font-size: 13px;
+  font-weight: 400;
+  color: @v_stage_ink;
+}
+.workspace-welcome button.welcome-primary {
+  background: @v_primary;
+  color: @v_primary_ink;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 18px;
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: none;
+  transition: box-shadow 90ms ease-out;
+}
+.workspace-welcome button.welcome-primary:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px @v_primary_ink;
+}
+.workspace-welcome button.welcome-primary:not(:disabled):active {
+  box-shadow: inset 0 0 0 2px @v_primary_ink;
+}
+.workspace-welcome .welcome-secondary-row button {
+  background: @v_card;
+  color: @v_ink;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px @v_edge;
+  transition: box-shadow 90ms ease-out;
+}
+.workspace-welcome .welcome-secondary-row button:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px @v_rule;
+}
+.workspace-welcome .welcome-secondary-row button:not(:disabled):active {
+  background: @v_selected;
+  color: @v_selected_ink;
+  box-shadow: inset 0 0 0 2px @v_selected_rule;
+}
+.workspace-welcome button:focus-visible {
+  outline: 2px solid @v_focus;
+  outline-offset: -4px;
+}
+.workspace-welcome button.welcome-primary:focus-visible {
+  outline: 2px solid @v_primary_ink;
+  outline-offset: -4px;
+}
+.workspace-welcome button:disabled {
+  background: transparent;
+  color: @v_quiet;
+  opacity: 1;
+  box-shadow: none;
+  border: 1px dashed @v_edge;
+}
+.welcome-drop-cue {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: @v_quiet;
+}
+.welcome-drop-cue.drag-valid {
+  font-weight: 600;
+  color: @v_stage_ink;
+}
+.recents-heading {
+  min-height: 20px;
+  font-size: 13px;
+  font-weight: 600;
+  color: @v_stage_ink;
+}
 .recents-card {
   box-shadow: inset 0 0 0 1px @v_line;
   border-radius: 8px;
@@ -549,17 +656,63 @@ scale.thumb-zoom-scale slider {
   color: @v_ink;
 }
 .recent-location { min-height: 36px; padding: 0 8px; }
+.recent-location:not(:last-child) {
+  box-shadow: inset 0 -1px @v_line;
+}
 .editor .recent-locations button {
   min-height: 28px;
   min-width: 28px;
-  padding: 0;
+  padding: 0 4px;
   border: 0;
   border-radius: 6px;
+  background: transparent;
+  color: @v_ink;
   box-shadow: none;
+  transition: box-shadow 90ms ease-out;
+}
+.editor .recent-locations button:not(:disabled):hover {
+  background: @v_card;
+  color: @v_ink;
+  box-shadow: inset 0 0 0 1px @v_rule;
+}
+.editor .recent-locations button:not(:disabled):active {
+  background: @v_selected;
+  color: @v_selected_ink;
+  box-shadow: inset 0 0 0 2px @v_selected_rule;
+}
+.editor .recent-locations button:not(:disabled):active .recent-parent {
+  color: @v_selected_ink;
 }
 .recent-leaf { font-size: 12.5px; font-weight: 600; }
 .recent-parent { font-size: 11.5px; color: @v_quiet; }
 .recents-card scrollbar.vertical slider { min-width: 4px; }
+/* Scoped AAA 7:1 contrast adjustments for landing plate & header */
+.editor.theme-gray:not(.high-contrast) .workspace-welcome .welcome-drop-cue,
+.editor.theme-gray:not(.high-contrast) .workspace-welcome .recent-parent {
+  color: #E0E3E6;
+}
+.editor.theme-gray:not(.high-contrast) .workspace-welcome button:not(:disabled):active,
+.editor.theme-gray:not(.high-contrast) .workspace-header .workspace-modes button.active {
+  color: #FFFFFF;
+}
+.editor.theme-light:not(.high-contrast) .workspace-welcome .welcome-drop-cue,
+.editor.theme-light:not(.high-contrast) .workspace-welcome .recent-parent {
+  color: #394653;
+}
+.editor.theme-light:not(.high-contrast) .workspace-welcome button.welcome-primary {
+  background: #335B7E;
+  color: #FFFFFF;
+}
+.editor.high-contrast .workspace-welcome button,
+.editor.high-contrast .recent-locations button {
+  transition: none;
+}
+.editor.high-contrast .workspace-welcome .welcome-secondary-row button {
+  box-shadow: inset 0 0 0 1px @v_ink;
+}
+.editor.high-contrast .recents-card {
+  box-shadow: inset 0 0 0 1px @v_ink;
+}
 .numeric { font-feature-settings: "tnum"; }
 .heading { font-size: 1.05em; font-weight: 600; }
 

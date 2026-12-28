@@ -51,6 +51,7 @@ impl Workspace {
             .default_width(width.min(self.window.width().max(420)))
             .default_height(height.min(self.window.height().max(420)))
             .build();
+        crate::app::apply_window_identity(&dialog);
         dialog.set_widget_name(&format!(
             "workflow-{}",
             title.split(' ').next().unwrap_or("window").to_lowercase()
@@ -835,13 +836,21 @@ impl Workspace {
         let icon = gtk::Image::from_resource(crate::app::APP_ICON_RESOURCE);
         icon.set_widget_name("about-brand-icon");
         icon.set_pixel_size(56);
+        icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+        icon.set_valign(gtk::Align::Center);
         header.append(&icon);
         let meta = gtk::Box::new(gtk::Orientation::Vertical, 4);
         meta.set_valign(gtk::Align::Center);
-        meta.append(&heading(&format!(
-            "Visualysium {}",
-            env!("CARGO_PKG_VERSION")
-        )));
+        let wordmark = gtk::Label::new(Some("VISUALYSIUM"));
+        wordmark.set_xalign(0.);
+        wordmark.add_css_class("brand-wordmark");
+        wordmark.add_css_class("about-brand-wordmark");
+        wordmark.update_property(&[gtk::accessible::Property::Label("Visualysium")]);
+        meta.append(&wordmark);
+        let version = gtk::Label::new(Some(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
+        version.set_xalign(0.);
+        version.add_css_class("about-version");
+        meta.append(&version);
         meta.append(&body(
             "A desktop editor for photographs. Project license: GPL-3.0-only.",
         ));

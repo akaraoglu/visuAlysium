@@ -42,7 +42,17 @@ fn initializes_resources_and_presents_native_window() {
     }
     assert!(window.is_mapped(), "native window must be mapped");
     assert_eq!(window.title().as_deref(), Some("Visualysium"));
+    assert_eq!(
+        glib::prgname().as_deref(),
+        Some(visualysium_desktop::app::APPLICATION_ID)
+    );
+    assert_eq!(
+        window.icon_name().as_deref(),
+        Some(visualysium_desktop::app::APPLICATION_ID)
+    );
     assert!(window.content().is_some());
+    assert!(find_widget(window.upcast_ref(), "welcome-logo").is_some());
+    assert!(find_widget(window.upcast_ref(), "workspace-brand-icon").is_some());
     assert_eq!(
         visualysium_desktop::app::resource_bytes()
             .expect("registered stylesheet")
@@ -60,6 +70,10 @@ fn initializes_resources_and_presents_native_window() {
         .filter_map(|widget| widget.downcast::<adw::Window>().ok())
         .find(|utility| utility.widget_name() == "workflow-preferences")
         .unwrap();
+    assert_eq!(
+        preferences.icon_name().as_deref(),
+        Some(visualysium_desktop::app::APPLICATION_ID)
+    );
     let root = window.content().unwrap();
     let utility = preferences.content().unwrap();
     let theme = find_widget(&utility, "preferences-theme")

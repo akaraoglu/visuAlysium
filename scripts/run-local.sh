@@ -3,7 +3,6 @@
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$script_dir/.."
-export CARGO_BUILD_JOBS=1
 if [[ -d /tmp/visualysium-cargo-cache && -z ${CARGO_HOME:-} ]]; then
     export CARGO_HOME=/tmp/visualysium-cargo-cache
 fi
@@ -23,14 +22,40 @@ if [[ -d "$plugins" && -z ${LIBHEIF_PLUGIN_PATH:-} ]]; then
 fi
 profile=debug
 cargo_profile=()
-if [[ ${1:-} == --release ]]; then
-    profile=release
-    cargo_profile=(--release)
-    shift
-fi
-if [[ ${1:-} == -- ]]; then
-    shift
-fi
-nice -n 15 cargo +1.96.0 build --locked --offline --jobs 1 -p visualysium-desktop --bin visualysium "${cargo_profile[@]}"
+identity_flags=()
+skip_build=0
+skip_identity_sync=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --release)
+            profile=release
+            cargo_profile=(--release)
+            identity_flags=(--release)
+            shift
+            ;;
+        --no-build)
+            skip_build=1
+            shift
+            ;;
+        --no-identity-sync)
+            skip_identity_sync=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 target_dir="${CARGO_TARGET_DIR:-target}"
-exec "$target_dir/$profile/visualysium" "$@"
+binary="$target_dir/$profile/visualysium"
+if [[ $skip_build -eq 0 || ! -x "$binary" ]]; then
+    cargo build --locked --offline -p visualysium-desktop --bin visualysium "${cargo_profile[@]}"
+fi
+if [[ $skip_identity_sync -eq 0 && ${VISUALYSIUM_PRIVATE_DISPLAY:-0} != "1" && -x "$script_dir/sync-local-identity.py" ]]; then
+    "$script_dir/sync-local-identity.py" "${identity_flags[@]}" || true
+fi
+exec "$binary" "$@"

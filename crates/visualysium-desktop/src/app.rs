@@ -325,6 +325,8 @@ fn resolved_palette_css(
 }
 
 pub fn application() -> adw::Application {
+    glib::set_prgname(Some(APPLICATION_ID));
+    glib::set_application_name("Visualysium");
     let application = adw::Application::builder()
         .application_id(APPLICATION_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -369,6 +371,33 @@ pub fn application() -> adw::Application {
 
 pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     crate::workspace::create_window(application)
+}
+
+pub(crate) fn apply_window_identity(window: &impl IsA<gtk::Window>) {
+    let window = window.as_ref();
+    window.set_icon_name(Some(APPLICATION_ID));
+    window.connect_realize(|window| {
+        let Some(toplevel) = window
+            .surface()
+            .and_then(|surface| surface.downcast::<gtk::gdk::Toplevel>().ok())
+        else {
+            return;
+        };
+        let Ok(master) = gtk::gdk_pixbuf::Pixbuf::from_resource(APP_ICON_RESOURCE) else {
+            return;
+        };
+        let textures: Vec<gtk::gdk::Texture> = [32, 48, 64, 128, 256]
+            .into_iter()
+            .filter_map(|size| {
+                master
+                    .scale_simple(size, size, gtk::gdk_pixbuf::InterpType::Hyper)
+                    .map(|scaled| gtk::gdk::Texture::for_pixbuf(&scaled))
+            })
+            .collect();
+        if !textures.is_empty() {
+            toplevel.set_icon_list(&textures);
+        }
+    });
 }
 
 /// Versions linked by GTK at runtime, useful to the native smoke test.

@@ -1064,8 +1064,25 @@ impl Workspace {
         self.canvas.add_controller(pinch);
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let weak = Rc::downgrade(self);
+        drop.connect_enter(move |_, _, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_welcome_drag_state(1);
+            }
+            gdk::DragAction::COPY
+        });
+        let weak = Rc::downgrade(self);
+        drop.connect_leave(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_welcome_drag_state(0);
+            }
+        });
+        let weak = Rc::downgrade(self);
         drop.connect_drop(move |_, value, _, _| {
-            let (Some(ui), Ok(files)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            ui.set_welcome_drag_state(0);
+            let Ok(files) = value.get::<gdk::FileList>() else {
                 return false;
             };
             if ui.is_compare() {

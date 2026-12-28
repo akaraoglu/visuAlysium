@@ -403,10 +403,22 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
     ));
     std::fs::copy(&path, &other).unwrap();
     button(&contiguous, "Preview modification").emit_clicked();
-    let title = descendants(window.upcast_ref())
+    let title_stack = descendants(window.upcast_ref())
         .into_iter()
-        .find_map(|widget| widget.downcast::<adw::WindowTitle>().ok())
+        .find_map(|widget| {
+            widget
+                .has_css_class("workspace-document-title")
+                .then(|| widget.downcast::<gtk::Stack>().ok())
+                .flatten()
+        })
         .unwrap();
+    let active_title = || {
+        title_stack
+            .visible_child()
+            .and_downcast::<gtk::Label>()
+            .map(|label| label.text().to_string())
+            .unwrap_or_default()
+    };
     let open = |source: &Path| {
         gtk::prelude::WidgetExt::activate_action(
             &window,
@@ -416,7 +428,8 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
         .unwrap();
         let filename = source.file_name().unwrap().to_string_lossy();
         until(&format!("replacement {filename} ready"), || {
-            title.title().as_str() == filename && window.lookup_action("save").unwrap().is_enabled()
+            active_title().as_str() == filename
+                && window.lookup_action("save").unwrap().is_enabled()
         });
     };
     open(&other);
