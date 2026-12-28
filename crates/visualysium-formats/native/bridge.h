@@ -22,6 +22,9 @@ inline int vy_copy_text(const char* text, char* output, std::size_t capacity) no
 extern "C" {
 int vy_jpeg_read_rgb8(const unsigned char*, std::size_t, unsigned int, unsigned int,
     unsigned int, unsigned char*, std::size_t, Cancel, const void*) noexcept;
+int vy_jpeg_read_region_rgb8(const unsigned char*, std::size_t, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+    unsigned char*, std::size_t, Cancel, const void*) noexcept;
 int vy_jpeg_write_thumb(const unsigned char*, std::size_t, unsigned int, unsigned int,
     unsigned char*, std::size_t, std::size_t*, Cancel, const void*) noexcept;
 int vy_raw_thumbnail(const unsigned char*, std::size_t, unsigned int, std::size_t,

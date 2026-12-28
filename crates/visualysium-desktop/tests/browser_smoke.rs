@@ -128,6 +128,7 @@ fn native_individual_image_loading_probe() {
                     path: Path::new(&folder).join(name),
                     edge,
                     use_warm_fit: false,
+                    detail: None,
                 },
             })
             .unwrap();
@@ -2841,6 +2842,14 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         },
     );
     // Filmstrip multi-selection in Viewer smoothly enters Comparison in place with A/B badges.
+    let keep_view = named(&window, "image-keep-view")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert!(
+        keep_view.is_mapped() && !keep_view.is_active(),
+        "Viewer exposes Keep zoom & pan unchecked by default"
+    );
+    assert!(window.lookup_action("keep-view").unwrap().is_enabled());
     let film_selection = film.model().unwrap();
     assert!(film_selection.select_range(0, 2, true));
     let compare_overlay = named(&window, "comparison-overlay-right");
@@ -2848,6 +2857,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         "Filmstrip 2-photo multi-selection transitions seamlessly into Comparison",
         || {
             compare_overlay.is_mapped()
+                && !keep_view.is_mapped()
                 && strip.is_mapped()
                 && descendants(film.upcast_ref()).iter().any(|w| {
                     w.widget_name() == "film-compare-badge"
@@ -2917,11 +2927,44 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     move_pointer(&window, &native, &grid);
     xdotool(&["click", "9"]);
     until("Mouse Forward restores Viewer", || editor.is_mapped());
-    let edit_stamp = editor.published_stamp();
+    assert!(
+        keep_view.is_mapped() && !keep_view.is_active(),
+        "Keep zoom & pan is visible in Viewer"
+    );
     activate(&window, "edit-image");
     until("photograph is prepared for editing", || {
         window.lookup_action("add-adjustment").unwrap().is_enabled()
     });
+    assert!(
+        !window.lookup_action("keep-view").unwrap().is_enabled(),
+        "Keep zoom & pan action is disabled in Edit mode"
+    );
+    until("Keep zoom & pan hides after Edit bar crossfade", || {
+        !keep_view.is_mapped()
+    });
+    // Selecting another photo in the Filmstrip while in Edit mode stays in Edit mode.
+    assert!(film_selection.select_item(1, true));
+    until(
+        "Filmstrip selection switches photo while remaining in Edit mode",
+        || {
+            editor.texture().is_some()
+                && labels(&window).iter().any(|s| s == "b.png")
+                && window.lookup_action("add-adjustment").unwrap().is_enabled()
+                && named(&window, "inspector-pane").is_mapped()
+                && !keep_view.is_mapped()
+        },
+    );
+    assert!(film_selection.select_item(0, true));
+    until(
+        "Filmstrip returns to first photo while remaining in Edit mode",
+        || {
+            editor.texture().is_some()
+                && labels(&window).iter().any(|s| s == "a.jpg")
+                && window.lookup_action("add-adjustment").unwrap().is_enabled()
+                && named(&window, "inspector-pane").is_mapped()
+        },
+    );
+    let edit_stamp = editor.published_stamp();
     assert!(
         strip.is_mapped() && tab.has_css_class("expanded"),
         "Edit shares the Viewer request"
@@ -3201,6 +3244,61 @@ fn native_keyboard_mouse_navigation_quick_overlay_and_panning_isolated() {
         "BackSpace inside editable entry must not leave Viewer"
     );
     zoom_entry.set_text(&zoom_text_before);
+    editor.grab_focus();
+
+    // Viewer Keep zoom & pan: OFF resets to Fit; ON preserves exact zoom & pan across switches.
+    let keep_view = named(&window, "image-keep-view")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert!(keep_view.is_mapped() && !keep_view.is_active());
+    activate(&window, "next-image");
+    until(
+        "next photo resets to Fit when Keep zoom & pan is OFF",
+        || {
+            labels(&window).iter().any(|s| s == "b.png")
+                && editor.texture().is_some()
+                && editor.inspection_view().fit
+                && editor.inspection_view().pan == [0., 0.]
+        },
+    );
+    keep_view.emit_clicked();
+    assert!(keep_view.is_active());
+    activate(&window, "zoom-200");
+    until("Viewer zoomed to 200% on b.png", || {
+        !editor.inspection_view().fit && (editor.inspection_view().zoom - 2.).abs() < 1e-6
+    });
+    editor.grab_focus();
+    xdotool(&["key", "ctrl+Right", "ctrl+Down"]);
+    until("Viewer panned off-center on b.png", || {
+        let pan = editor.inspection_view().pan;
+        pan[0] < 0. && pan[1] < 0.
+    });
+    let saved_view = editor.inspection_view();
+    activate(&window, "previous-image");
+    until(
+        "previous photo preserves zoom & pan when Keep zoom & pan is ON",
+        || {
+            labels(&window).iter().any(|s| s == "a.png")
+                && editor.texture().is_some()
+                && !editor.inspection_view().fit
+        },
+    );
+    let restored_view = editor.inspection_view();
+    assert!(
+        (restored_view.zoom - saved_view.zoom).abs() < 1e-6,
+        "expected zoom {} to be preserved, got {}",
+        saved_view.zoom,
+        restored_view.zoom
+    );
+    assert!(
+        (restored_view.pan[0] - saved_view.pan[0]).abs() < 1e-6
+            && (restored_view.pan[1] - saved_view.pan[1]).abs() < 1e-6,
+        "expected pan {:?} to be preserved, got {:?}",
+        saved_view.pan,
+        restored_view.pan
+    );
+    keep_view.emit_clicked();
+    assert!(!keep_view.is_active());
     editor.grab_focus();
 
     // Enter Edit with Crop tool active: Ctrl+Direction still pans zoomed image.

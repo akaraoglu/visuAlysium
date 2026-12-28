@@ -35,6 +35,66 @@ impl DisplayFrame {
             .chunks_exact(self.stride)
             .map(|row| &row[..self.width as usize * 4])
     }
+    /// Box-downscale an already-decoded premultiplied SDR frame to fit within `edge`.
+    pub(crate) fn downscale_box(&self, edge: u32) -> Option<Self> {
+        let edge = edge.max(1);
+        let sw = self.width;
+        let sh = self.height;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let (dw, dh) = if sw.max(sh) <= edge {
+            (sw, sh)
+        } else if sw >= sh {
+            (
+                edge,
+                ((u64::from(sh) * u64::from(edge) + u64::from(sw) / 2) / u64::from(sw)).max(1)
+                    as u32,
+            )
+        } else {
+            (
+                ((u64::from(sw) * u64::from(edge) + u64::from(sh) / 2) / u64::from(sh)).max(1)
+                    as u32,
+                edge,
+            )
+        };
+        let size = (dw as usize).checked_mul(dh as usize)?.checked_mul(4)?;
+        let reservation = limits::Resources::default().ui.reserve(size).ok()?;
+        let src = self.bytes.as_ref();
+        let mut out = vec![0u8; size];
+        for dy in 0..dh as usize {
+            let y0 = dy * sh as usize / dh as usize;
+            let y1 = ((dy + 1) * sh as usize / dh as usize)
+                .max(y0 + 1)
+                .min(sh as usize);
+            let dst_row = &mut out[dy * dw as usize * 4..(dy + 1) * dw as usize * 4];
+            for dx in 0..dw as usize {
+                let x0 = dx * sw as usize / dw as usize;
+                let x1 = ((dx + 1) * sw as usize / dw as usize)
+                    .max(x0 + 1)
+                    .min(sw as usize);
+                let mut sum = [0u32; 4];
+                let count = ((y1 - y0) * (x1 - x0)) as u32;
+                for sy in y0..y1 {
+                    let row = &src[sy * self.stride..sy * self.stride + sw as usize * 4];
+                    for sx in x0..x1 {
+                        let p = &row[sx * 4..sx * 4 + 4];
+                        sum[0] += u32::from(p[0]);
+                        sum[1] += u32::from(p[1]);
+                        sum[2] += u32::from(p[2]);
+                        sum[3] += u32::from(p[3]);
+                    }
+                }
+                let half = count / 2;
+                let a = ((sum[3] + half) / count).min(255) as u8;
+                let r = (((sum[0] + half) / count).min(u32::from(a))) as u8;
+                let g = (((sum[1] + half) / count).min(u32::from(a))) as u8;
+                let b = (((sum[2] + half) / count).min(u32::from(a))) as u8;
+                dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+        Self::reserved_premultiplied(dw, dh, dw as usize * 4, out, reservation).ok()
+    }
     pub(crate) fn duplicate(&self) -> Result<Self, String> {
         let reservation = limits::Resources::default()
             .ui
@@ -56,6 +116,35 @@ impl DisplayFrame {
             .reserve(bytes.len())
             .map_err(|e| e.to_string())?;
         Self::reserved(width, height, stride, bytes, reservation)
+    }
+    pub(crate) fn reserved_premultiplied(
+        width: u32,
+        height: u32,
+        stride: usize,
+        bytes: Vec<u8>,
+        reservation: limits::Reservation,
+    ) -> Result<Self, String> {
+        let row = (width as usize).checked_mul(4).ok_or("row overflow")?;
+        let size = stride.checked_mul(height as usize).ok_or("size overflow")?;
+        if width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || stride != row
+            || size != bytes.len()
+            || size > MAX_DISPLAY_BYTES
+        {
+            return Err("invalid or over-budget display frame".into());
+        }
+        Ok(Self {
+            width,
+            height,
+            stride,
+            bytes: glib::Bytes::from_owned(DisplayBytes {
+                _reservation: reservation,
+                bytes,
+            }),
+        })
     }
     pub(crate) fn reserved(
         width: u32,

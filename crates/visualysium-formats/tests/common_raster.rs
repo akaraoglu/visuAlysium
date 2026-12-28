@@ -1156,3 +1156,67 @@ fn common_tiff_large_single_strip_uses_admitted_pixel_budget_not_metadata_cap() 
     drop(samples);
     assert_eq!(resources.cpu.used(), 0);
 }
+
+#[test]
+fn embedded_icc_import_streams_row_strips_under_tight_scratch_budget() {
+    // Build a 2048x2048 PNG with an embedded LinearRec2020 ICC profile.
+    // PNG decode peaks at ~45 MiB scratch (2 * 16 MiB metadata + 1 MiB + 12 MiB RGB8),
+    // whereas whole-frame float32 ICC normalization would require ~54 MiB scratch
+    // (48 MiB float32 RGB input + 5.5 MiB LCMS chunk/native). Row-strip streaming
+    // stays well inside a 48 MiB scratch budget.
+    let (width, height) = (2048u32, 2048u32);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[
+                (x as f32) / (width as f32),
+                (y as f32) / (height as f32),
+                0.35,
+                1.0,
+            ]);
+        }
+    }
+    let store = MemoryBlobStore::default();
+    let frame_in = LinearFrame::new(width, height, pixels, &ResourceLimits::default()).unwrap();
+    let source = stage_frame(
+        &frame_in,
+        None,
+        "icc-stream".into(),
+        &store,
+        &CancelToken::default(),
+    )
+    .unwrap();
+    let source_id = source.id();
+    let sources = std::sync::Arc::new(SourceStore::new(vec![source], store.shared()).unwrap());
+    let state = DocumentState::from_source(source_id, &sources).unwrap();
+    let doc = Document::new(state, sources, HistoryLimits::default()).unwrap();
+    let (encoded, _) = export_bytes(
+        &doc.snapshot(),
+        ExportFormat::Png {
+            space: RgbSpace::LinearRec2020,
+            depth: RasterDepth::Eight,
+            alpha: false,
+        },
+    );
+
+    let full = frame(&load(&encoded, ProfilePolicy::HonorEmbedded));
+
+    // 48 MiB scratch fits PNG decode (~45 MiB) and row-strip ICC normalization,
+    // while remaining strictly below whole-frame float32 ICC scratch (~54 MiB).
+    let resources = limits::Resources::new(512 << 20, 48 << 20, 1, 1).unwrap();
+    let tight_store =
+        MemoryBlobStore::with_resources(resources.clone(), 256 << 20, 0, None).unwrap();
+    let mut opt = options(ProfilePolicy::HonorEmbedded);
+    opt.limits = ResourceLimits::default().with_resources(resources.clone());
+    let streamed = import(
+        &mut Cursor::new(&encoded),
+        &opt,
+        &tight_store,
+        &CancelToken::default(),
+    )
+    .expect("row-strip ICC normalization must succeed under tight scratch");
+    let got = frame(&streamed);
+    assert_eq!((got.width(), got.height()), (width, height));
+    assert_eq!(got.pixels(), full.pixels());
+    assert_eq!(resources.scratch.used(), 0);
+}

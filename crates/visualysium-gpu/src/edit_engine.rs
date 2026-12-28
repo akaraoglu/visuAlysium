@@ -25,8 +25,8 @@ use visualysium_core::{
 
 const RGBA_TILE_BYTES: u64 = 256 * 256 * 4 * 4; // 1 MiB
 const MASK_TILE_BYTES: u64 = 256 * 256 * 4; // 256 KiB
-const DEFAULT_VRAM_CACHE_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB (fits full 50 MP source in VRAM)
-const MAX_POOLED_BUFFERS: usize = 256;
+const DEFAULT_VRAM_CACHE_BYTES: usize = 512 * 1024 * 1024; // 512 MiB working tile cache
+const MAX_POOLED_BUFFERS: usize = 32;
 const WORKGROUP: u32 = 16;
 
 #[repr(C)]
@@ -2033,6 +2033,10 @@ impl RenderBackend for VulkanEditEngine {
             })),
             Err(_) => Some(Err(RenderError::DeviceLost)),
         }
+    }
+
+    fn clear_cache(&self) {
+        VulkanEditEngine::clear_cache(self);
     }
 }
 

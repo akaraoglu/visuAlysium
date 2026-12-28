@@ -12,7 +12,9 @@ use std::{
     time::Instant,
 };
 use visualysium_core::{limits, CancelToken, CoreError, LimitKind, LinearFrame, ResourceLimits};
-use visualysium_formats::{decode_for_viewing, FormatError, ViewingRaster};
+use visualysium_formats::{
+    decode_for_viewing, decode_jpeg_detail_srgb8, decode_jpeg_fit_srgb8, FormatError, ViewingRaster,
+};
 
 pub(super) const VIEW_UI_BYTES: usize = 320 << 20;
 
@@ -68,20 +70,25 @@ impl FileStamp {
         metadata.is_file().then(|| Self::from(metadata))
     }
 
-    pub(crate) fn matches_listing(
-        self,
-        bytes: u64,
-        modified: Option<std::time::SystemTime>,
-    ) -> bool {
+    pub(crate) fn size_and_modified(self) -> (u64, Option<std::time::SystemTime>) {
         use std::time::{Duration, UNIX_EPOCH};
         let (seconds, nanos) = (self.times[0], self.times[1] as u64);
-        let stamp = if seconds >= 0 {
+        let modified = if seconds >= 0 {
             UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
         } else {
             UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))
         }
         .and_then(|time| time.checked_add(Duration::from_nanos(nanos)));
-        bytes == self.identity[2] && modified.is_some() && modified == stamp
+        (self.identity[2], modified)
+    }
+
+    pub(crate) fn matches_listing(
+        self,
+        bytes: u64,
+        modified: Option<std::time::SystemTime>,
+    ) -> bool {
+        let (size, stamp) = self.size_and_modified();
+        bytes == size && modified.is_some() && modified == stamp
     }
 
     pub(crate) fn validate(self, path: &Path, file: &File) -> Result<(), String> {
@@ -161,6 +168,7 @@ pub struct ViewedPhoto {
     pub source: ViewSource,
     pub fit: DisplayFrame,
     pub decoded: Option<Arc<ViewingRaster>>,
+    pub initial_detail: Option<(RenderRegion, DisplayFrame)>,
 }
 
 pub(crate) struct FitRenderer {
@@ -220,7 +228,7 @@ impl FitRenderer {
                         eprintln!("open_probe stage={stage} us={}", elapsed.as_micros());
                     }
                 }
-                DisplayFrame::reserved(
+                DisplayFrame::reserved_premultiplied(
                     frame.width(),
                     frame.height(),
                     frame.width() as usize * 4,
@@ -386,6 +394,7 @@ impl WarmFits {
                 source,
                 fit,
                 decoded: None,
+                initial_detail: None,
             },
         ));
     }
@@ -409,11 +418,90 @@ impl WarmFits {
         self.take_stamp(path, edge, FileStamp::read(path))
     }
 
+    pub(crate) fn clear(&mut self) -> bool {
+        let had = !self.0.is_empty();
+        self.0.clear();
+        had
+    }
+
     #[cfg(test)]
     fn warm(&mut self, path: &Path, edge: u32, cancel: &CancelToken) {
         if let Ok(Some(photo)) = open(path, edge, cancel) {
             self.remember(edge, photo.source, photo.fit);
         }
+    }
+}
+
+struct CachedDetail {
+    path: PathBuf,
+    stamp: FileStamp,
+    region: RenderRegion,
+    frame: DisplayFrame,
+}
+
+#[derive(Default)]
+pub(crate) struct DetailCache(VecDeque<CachedDetail>);
+
+impl DetailCache {
+    const CACHE_BYTES: usize = 64 << 20;
+    const CACHE_ENTRIES: usize = 16;
+
+    pub(crate) fn get(
+        &mut self,
+        source: &ViewSource,
+        region: RenderRegion,
+    ) -> Option<DisplayFrame> {
+        let index = self.0.iter().position(|entry| {
+            entry.path == source.path && entry.stamp == source.stamp && entry.region == region
+        })?;
+        let entry = self.0.remove(index)?;
+        let frame = entry.frame.clone();
+        self.0.push_back(entry);
+        Some(frame)
+    }
+
+    pub(crate) fn remember(
+        &mut self,
+        source: &ViewSource,
+        region: RenderRegion,
+        frame: DisplayFrame,
+        ui: &limits::ResourcePool,
+    ) {
+        let bytes = frame.as_ref().len();
+        if bytes > Self::CACHE_BYTES {
+            return;
+        }
+        self.0
+            .retain(|entry| entry.path != source.path || entry.region != region);
+        while !self.0.is_empty()
+            && (self.total_bytes() + bytes > Self::CACHE_BYTES
+                || VIEW_UI_BYTES.saturating_sub(ui.used()) < bytes)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= Self::CACHE_ENTRIES {
+            self.0.pop_front();
+        }
+        self.0.push_back(CachedDetail {
+            path: source.path.clone(),
+            stamp: source.stamp,
+            region,
+            frame,
+        });
+    }
+
+    pub(crate) fn retain_folder(&mut self, path: &Path) {
+        self.0.retain(|entry| entry.path.parent() == path.parent());
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        let had = !self.0.is_empty();
+        self.0.clear();
+        had
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.0.iter().map(|entry| entry.frame.as_ref().len()).sum()
     }
 }
 
@@ -486,6 +574,35 @@ fn open_with_limits(
     cancel.check()?;
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let stamp = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
+    if renderer.is_none() {
+        let started = Instant::now();
+        if let Some((packed, dimensions)) = decode_jpeg_fit_srgb8(&mut file, edge, limits, cancel)?
+        {
+            let source = ViewSource {
+                path: path.to_owned(),
+                dimensions,
+                stamp,
+                camera_preview: false,
+            };
+            let [width, height] = packed.dimensions;
+            let display = DisplayFrame::reserved_premultiplied(
+                width,
+                height,
+                width as usize * 4,
+                packed.rgba,
+                packed.reservation,
+            )?;
+            cancel.check()?;
+            source.validate(&file)?;
+            super::loading_stage("viewer_jpeg_fit_srgb8", started);
+            return Ok(Ok(ViewedPhoto {
+                source,
+                fit: display,
+                decoded: None,
+                initial_detail: None,
+            }));
+        }
+    }
     let started = Instant::now();
     let Some(decoded) = decode_for_viewing(&mut file, Some(edge), limits, cancel)? else {
         cancel.check()?;
@@ -507,6 +624,7 @@ fn open_with_limits(
         source,
         fit: display,
         decoded,
+        initial_detail: None,
     }))
 }
 
@@ -525,7 +643,7 @@ fn fit_display(
         let started = Instant::now();
         if let Some(packed) = decoded.fit_srgb8(edge, limits, cancel)? {
             let [width, height] = packed.dimensions;
-            let display = DisplayFrame::reserved(
+            let display = DisplayFrame::reserved_premultiplied(
                 width,
                 height,
                 width as usize * 4,
@@ -577,6 +695,31 @@ pub(crate) fn detail(
             decoded: Some(frame),
         });
     }
+    let started = Instant::now();
+    if let Some(packed) = decode_jpeg_detail_srgb8(
+        &mut file,
+        source.dimensions,
+        region.roi,
+        region.mip,
+        limits,
+        cancel,
+    )? {
+        let [width, height] = packed.dimensions;
+        let frame = DisplayFrame::reserved_premultiplied(
+            width,
+            height,
+            width as usize * 4,
+            packed.rgba,
+            packed.reservation,
+        )?;
+        cancel.check()?;
+        source.validate(&file)?;
+        super::loading_stage("viewer_jpeg_roi_detail", started);
+        return Ok(Detail {
+            frame,
+            decoded: None,
+        });
+    }
     let decoded = decode_for_viewing(&mut file, None, limits, cancel)?
         .filter(|image| image.dimensions == source.dimensions)
         .ok_or("The photo no longer matches the displayed source.")?;
@@ -609,7 +752,7 @@ fn encode_detail(
         let reservation = limits.resources().ui.reserve(size)?;
         let mut bytes = vec![0; size];
         source.copy_srgb8_detail(roi, &mut bytes, limits, cancel)?;
-        return Ok(DisplayFrame::reserved(
+        return Ok(DisplayFrame::reserved_premultiplied(
             roi.width,
             roi.height,
             stride,
@@ -656,7 +799,7 @@ fn display_region(
                 bytes.extend(display_pixel(pixel));
             }
         }
-        return Ok(DisplayFrame::reserved(
+        return Ok(DisplayFrame::reserved_premultiplied(
             width,
             height,
             stride,
@@ -695,7 +838,7 @@ fn display_region(
             bytes.extend(display_pixel(&sum));
         }
     }
-    Ok(DisplayFrame::reserved(
+    Ok(DisplayFrame::reserved_premultiplied(
         width,
         height,
         stride,
@@ -877,7 +1020,7 @@ mod tests {
             ("rgb8.tiff", true),
             ("rgba8.tiff", true),
             ("orientation6.png", true),
-            ("rgba16.png", false),
+            ("rgba16.png", true),
             ("associated16.tiff", false),
             ("tagged.jpg", true),
         ] {
@@ -1065,5 +1208,38 @@ mod tests {
         cache.retain_folder(&different_folder.path);
         assert!(cache.get(&replaced).is_none());
         assert!(cache.get(&different_folder).is_some());
+    }
+
+    #[test]
+    fn detail_cache_hits_evicts_and_invalidates_by_stamp_and_folder() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+        let cancel = CancelToken::default();
+        let photo = open(&fixture, 1440, &cancel).unwrap().unwrap();
+        let region = RenderRegion {
+            roi: visualysium_core::RectI {
+                x: 0,
+                y: 0,
+                width: photo.source.dimensions[0],
+                height: photo.source.dimensions[1],
+            },
+            mip: 0,
+        };
+        let limits = limits::ResourcePool::new(VIEW_UI_BYTES).unwrap();
+        let mut cache = DetailCache::default();
+        assert!(cache.get(&photo.source, region).is_none());
+        cache.remember(&photo.source, region, photo.fit.clone(), &limits);
+        assert_eq!(
+            cache.get(&photo.source, region).unwrap().as_ref(),
+            photo.fit.as_ref()
+        );
+        // Changed file stamp invalidates the cached detail entry.
+        let mut replaced = photo.source.clone();
+        replaced.stamp.times[1] += 1;
+        assert!(cache.get(&replaced, region).is_none());
+        // Folder retention drops entries outside the active folder.
+        let other = fixture.parent().unwrap().join("other/photo.jpg");
+        cache.retain_folder(&other);
+        assert!(cache.get(&photo.source, region).is_none());
     }
 }

@@ -5,7 +5,7 @@ use crate::{
 use exr::prelude::*;
 use std::result::Result;
 use std::{
-    io::{Cursor, Read, Seek},
+    io::{Cursor, Read, Seek, SeekFrom},
     sync::Arc,
 };
 use visualysium_core::*;
@@ -247,8 +247,7 @@ impl ViewingRaster {
         let source = match &self.pixels {
             ViewingPixels::Srgb8(raster) => raster.dimensions,
             ViewingPixels::Integer(raster)
-                if raster.eight_bit
-                    && !raster.associated
+                if !raster.associated
                     && !raster.other_colour
                     && (1..=8).contains(&raster.orientation) =>
             {
@@ -395,6 +394,70 @@ pub(crate) fn oriented_dimensions(dimensions: [u32; 2], orientation: u32) -> [u3
     } else {
         dimensions
     }
+}
+
+pub fn decode_jpeg_detail_srgb8(
+    input: &mut dyn ReadSeek,
+    expected_dimensions: [u32; 2],
+    roi: RectI,
+    mip: u8,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<Srgb8Fit>, FormatError> {
+    cancel.check()?;
+    let start = input.stream_position()?;
+    let mut magic = [0u8; 2];
+    if input.read_exact(&mut magic).is_err() || magic != [0xff, 0xd8] {
+        input.seek(SeekFrom::Start(start))?;
+        return Ok(None);
+    }
+    input.seek(SeekFrom::Start(start))?;
+    let (bytes, _charge) = read_bounded(input, limits, cancel)?;
+    if identify(&bytes)? != FormatId::Jpeg {
+        input.seek(SeekFrom::Start(start))?;
+        return Ok(None);
+    }
+    let decoded = crate::raster::decode_jpeg_detail_srgb8(
+        &bytes,
+        expected_dimensions,
+        roi,
+        mip,
+        limits,
+        cancel,
+    )?;
+    if decoded.is_none() {
+        input.seek(SeekFrom::Start(start))?;
+    }
+    Ok(decoded)
+}
+
+pub fn decode_jpeg_fit_srgb8(
+    input: &mut dyn ReadSeek,
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(Srgb8Fit, [u32; 2])>, FormatError> {
+    if edge == 0 {
+        return Err(CoreError::InvalidParameter("preview edge must be positive").into());
+    }
+    cancel.check()?;
+    let start = input.stream_position()?;
+    let mut magic = [0u8; 2];
+    if input.read_exact(&mut magic).is_err() || magic != [0xff, 0xd8] {
+        input.seek(SeekFrom::Start(start))?;
+        return Ok(None);
+    }
+    input.seek(SeekFrom::Start(start))?;
+    let (bytes, _charge) = read_bounded(input, limits, cancel)?;
+    if identify(&bytes)? != FormatId::Jpeg {
+        input.seek(SeekFrom::Start(start))?;
+        return Ok(None);
+    }
+    let decoded = crate::raster::decode_jpeg_fit_srgb8(&bytes, edge, limits, cancel)?;
+    if decoded.is_none() {
+        input.seek(SeekFrom::Start(start))?;
+    }
+    Ok(decoded)
 }
 
 pub fn decode_for_viewing(

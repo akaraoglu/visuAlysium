@@ -158,6 +158,8 @@ pub trait RenderBackend: Send + Sync {
     ) -> Option<Result<RenderedDisplay, RenderError>> {
         None
     }
+    /// Release cached tile allocations retained across documents.
+    fn clear_cache(&self) {}
 }
 #[derive(Clone)]
 pub struct RenderRequest {
@@ -721,6 +723,11 @@ impl Renderer {
                 .backend
                 .as_ref()
                 .is_some_and(|b| b.capabilities().hardware)
+    }
+    pub fn clear_backend_cache(&self) {
+        if let Some(backend) = self.shared.backend.as_ref() {
+            backend.clear_cache();
+        }
     }
     /// Interactive GPU fast path: runs the entire render DAG in VRAM and packs
     /// the requested ROI directly into premultiplied sRGB RGBA8 bytes.

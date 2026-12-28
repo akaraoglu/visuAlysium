@@ -177,6 +177,44 @@ impl View {
         self.pan[1] += delta[1];
         self.epoch += 1;
     }
+
+    /// Preserve zoom level and proportional viewport center when stepping to another image.
+    pub fn preserved_for(
+        &self,
+        prev_image: [u32; 2],
+        new_image: [u32; 2],
+        viewport: [f64; 2],
+        scale: i32,
+    ) -> Self {
+        if self.fit
+            || prev_image[0] == 0
+            || prev_image[1] == 0
+            || new_image[0] == 0
+            || new_image[1] == 0
+        {
+            return Self::default();
+        }
+        let center = [viewport[0] / 2.0, viewport[1] / 2.0];
+        let prev_point = self.image_point(center, prev_image, viewport, scale);
+        let target = [
+            (prev_point[0] / f64::from(prev_image[0])) * f64::from(new_image[0]),
+            (prev_point[1] / f64::from(prev_image[1])) * f64::from(new_image[1]),
+        ];
+        let mut next = Self {
+            zoom: self.zoom.clamp(0.01, 64.0),
+            pan: [0.0; 2],
+            fit: false,
+            epoch: self.epoch.wrapping_add(1),
+        };
+        let r = next.rect(new_image, viewport, scale);
+        let f = next.factor(new_image, viewport, scale);
+        next.pan = [
+            center[0] - r[0] - target[0] * f,
+            center[1] - r[1] - target[1] * f,
+        ];
+        next.reconcile(new_image, viewport, scale);
+        next
+    }
 }
 
 #[cfg(test)]
@@ -250,5 +288,39 @@ mod tests {
         let panned = view.render_region([10000, 8000], [1536., 850.], 1);
         assert!(panned.roi.width < 10000);
         assert!(panned.roi.height < 8000);
+    }
+
+    #[test]
+    fn preserved_for_keeps_zoom_and_proportional_center() {
+        let viewport = [1200., 800.];
+        for scale in [1, 2] {
+            let fitted = View::default().preserved_for([4000, 3000], [6000, 4000], viewport, scale);
+            assert!(fitted.fit);
+            assert_eq!(fitted.pan, [0., 0.]);
+
+            let mut zoomed = View::default();
+            zoomed.zoom_at(2.0, [600., 400.], [4000, 3000], viewport, scale);
+            zoomed.pan_by([320., -180.]);
+            zoomed.reconcile([4000, 3000], viewport, scale);
+
+            let same = zoomed.preserved_for([4000, 3000], [4000, 3000], viewport, scale);
+            assert!(!same.fit);
+            assert_eq!(same.zoom, zoomed.zoom);
+            assert!((same.pan[0] - zoomed.pan[0]).abs() < 1e-6);
+            assert!((same.pan[1] - zoomed.pan[1]).abs() < 1e-6);
+
+            let prev_center = zoomed.image_point([600., 400.], [4000, 3000], viewport, scale);
+            let larger = zoomed.preserved_for([4000, 3000], [6000, 4500], viewport, scale);
+            assert!(!larger.fit);
+            assert_eq!(larger.zoom, zoomed.zoom);
+            let next_center = larger.image_point([600., 400.], [6000, 4500], viewport, scale);
+            assert!((next_center[0] / 6000. - prev_center[0] / 4000.).abs() < 1e-6);
+            assert!((next_center[1] / 4500. - prev_center[1] / 3000.).abs() < 1e-6);
+
+            let tiny = zoomed.preserved_for([4000, 3000], [200, 150], viewport, scale);
+            assert!(!tiny.fit);
+            assert_eq!(tiny.zoom, zoomed.zoom);
+            assert_eq!(tiny.pan, [0., 0.]);
+        }
     }
 }

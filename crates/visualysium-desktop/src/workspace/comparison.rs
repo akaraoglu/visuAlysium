@@ -1451,7 +1451,17 @@ impl Workspace {
                 })
             });
         let snapshot = pinned.as_ref().map(|(snapshot, _, _)| snapshot.clone());
-        let view_task = self.view_open_task(path.clone(), false);
+        let view_task = if crate::worker::viewing::supports(&path) {
+            let pane_edge = (self.view_fit_edge() / 2).max(800);
+            Task::ViewOpen {
+                path: path.clone(),
+                edge: pane_edge,
+                use_warm_fit: false,
+                detail: None,
+            }
+        } else {
+            Task::Open(path.clone())
+        };
         let direct_view = matches!(&view_task, Task::ViewOpen { .. });
         let (ticket, cancel) = {
             let mut state = self.comparison.panes[side].state.borrow_mut();

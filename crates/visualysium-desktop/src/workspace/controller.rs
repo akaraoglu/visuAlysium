@@ -99,6 +99,10 @@ impl Workspace {
         {
             return Some("Switch to Editor to use this document action.".into());
         }
+        if id == "keep-view" {
+            return (mode != "editor" || !self.viewer.get())
+                .then(|| "Open Image Viewer to keep zoom and pan across photos.".into());
+        }
         if [
             "viewer",
             "edit-image",
@@ -403,7 +407,7 @@ impl Workspace {
                 self.set_viewer(true);
                 self.resume_prepared_action();
             }
-            "viewer" | "edit-image" | "histogram" | "properties" | "smoothing" => {
+            "viewer" | "edit-image" | "histogram" | "properties" | "smoothing" | "keep-view" => {
                 self.instrument_command(id)
             }
             "comparison" => self.set_mode("compare"),
@@ -799,6 +803,30 @@ impl Workspace {
         self.replacement_notice_generation
             .set(self.notice_generation.get());
         self.replacement_source.replace(self.replacement_source());
+        let preserve_edit = matches!(target, Replacement::Photo(_))
+            && origin.as_ref().map_or_else(
+                || self.active_page() == "editor" && !self.viewer.get(),
+                |o| o.page == "editor" && !o.viewer,
+            );
+        self.replacement_preserve_edit.set(preserve_edit);
+        let viewer_origin = matches!(target, Replacement::Photo(_))
+            && !preserve_edit
+            && origin.as_ref().map_or_else(
+                || self.active_page() == "editor" && self.viewer.get(),
+                |o| o.page == "editor" && o.viewer,
+            );
+        if viewer_origin && self.keep_view.get() {
+            if self.replacement_preserved_view.get().is_none() {
+                let saved = self
+                    .tabs
+                    .borrow()
+                    .active()
+                    .and_then(|tab| tab.dimensions().map(|dims| (tab.view(), dims)));
+                self.replacement_preserved_view.set(saved);
+            }
+        } else {
+            self.replacement_preserved_view.set(None);
+        }
         let (title, path, task) = match target {
             Replacement::Photo(path) => (
                 path.file_name().map_or_else(
@@ -806,7 +834,11 @@ impl Workspace {
                     |name| name.to_string_lossy().into_owned(),
                 ),
                 Some(path.clone()),
-                self.view_open_task(path, true),
+                if preserve_edit {
+                    Task::Open(path)
+                } else {
+                    self.view_open_task_with_detail(path, true, self.preserved_detail_request())
+                },
             ),
             Replacement::Canvas(width, height) => {
                 ("Untitled".into(), None, Task::New(width, height))
@@ -816,9 +848,13 @@ impl Workspace {
             Task::ViewOpen { edge, .. } => Some(*edge),
             _ => None,
         };
+        let keep_zoomed = self
+            .replacement_preserved_view
+            .get()
+            .is_some_and(|(view, _)| !view.fit);
         let warm = path
             .as_deref()
-            .filter(|_| edge.is_some() && !self.replacement_needs_confirmation())
+            .filter(|_| edge.is_some() && !keep_zoomed && !self.replacement_needs_confirmation())
             .and_then(|path| self.browser.warm_texture(path));
         let prior = origin.or_else(|| {
             warm.as_ref().map(|_| progressive_canvas::Origin {
@@ -882,6 +918,8 @@ impl Workspace {
         self.tabs.borrow_mut().remove(ticket);
         self.replacement_load.set(None);
         self.replacement_edge.set(None);
+        self.replacement_preserved_view.set(None);
+        self.replacement_preserve_edit.set(false);
         self.replacement_source.take();
         self.opening_photo.set(None);
         self.provisional.clear(ticket);
@@ -889,6 +927,7 @@ impl Workspace {
     }
 
     pub(super) fn supersede_photo_open(self: &Rc<Self>, ticket: TabId, path: PathBuf) {
+        let preserved = self.replacement_preserved_view.take();
         let origin = self.retire_replacement(ticket);
         if self
             .tabs
@@ -899,6 +938,7 @@ impl Workspace {
             self.restore_replacement_origin(origin);
             return;
         }
+        self.replacement_preserved_view.set(preserved);
         self.stage_replacement(Replacement::Photo(path), origin);
     }
 
@@ -933,6 +973,7 @@ impl Workspace {
                 path,
                 edge: new_edge,
                 use_warm_fit: true,
+                detail: self.preserved_detail_request(),
             },
         });
         if let Err(error) = result {
@@ -948,6 +989,8 @@ impl Workspace {
         let origin = self.replacement_origin.take();
         self.replacement_edge.set(None);
         self.replacement_load.set(None);
+        self.replacement_preserved_view.set(None);
+        self.replacement_preserve_edit.set(false);
         self.replacement_source.take();
         self.opening_photo.set(None);
         if let Some(origin) = origin {
@@ -1052,6 +1095,8 @@ impl Workspace {
     }
 
     fn accept_replacement(self: &Rc<Self>, id: TabId) {
+        let preserve_edit = self.replacement_preserve_edit.replace(false);
+        let preserved_view = self.replacement_preserved_view.take();
         let mut tabs = self.tabs.borrow_mut();
         if let Some(previous) = tabs.active.filter(|previous| *previous != id) {
             self.worker.borrow_mut().cancel_tab(previous);
@@ -1059,7 +1104,27 @@ impl Workspace {
             self.actual_tabs.borrow_mut().remove(&previous);
         }
         tabs.active = Some(id);
-        let viewer = tabs.active().is_some_and(|tab| tab.source.is_some());
+        let viewer = tabs
+            .active()
+            .is_some_and(|tab| tab.source.is_some() && !(preserve_edit && tab.session.is_some()));
+        let mut needs_view_detail = false;
+        if viewer && self.keep_view.get() {
+            if let (Some((prev_view, prev_dims)), Some(tab)) = (preserved_view, tabs.active_mut()) {
+                if let Some(new_dims) = tab.dimensions() {
+                    let viewport = [
+                        f64::from(self.canvas.width().max(1)),
+                        f64::from(self.canvas.height().max(1)),
+                    ];
+                    let scale = self.canvas.scale_factor();
+                    let next_view = prev_view.preserved_for(prev_dims, new_dims, viewport, scale);
+                    tab.view = next_view;
+                    if let Some(session) = tab.session.as_mut() {
+                        session.view = next_view;
+                    }
+                    needs_view_detail = !next_view.fit;
+                }
+            }
+        }
         drop(tabs);
         self.replacement_load.set(None);
         self.replacement_edge.set(None);
@@ -1069,10 +1134,19 @@ impl Workspace {
         let reveal = self.opening_photo.get().is_some();
         self.opening_photo.set(None);
         self.cancel_local();
-        self.active_tool.set("navigate");
-        self.start_local_tool("navigate");
-        if self.tool_pages.child_by_name("navigate").is_some() {
-            self.tool_pages.set_visible_child_name("navigate");
+        let next_tool = if viewer { "navigate" } else { "photography" };
+        if !viewer {
+            self.build_tools();
+        }
+        self.active_tool.set(next_tool);
+        self.start_local_tool(next_tool);
+        if self.tool_pages.child_by_name(next_tool).is_some() {
+            self.tool_pages.set_visible_child_name(next_tool);
+        }
+        if !viewer {
+            self.selected_action_pages.set_visible_child_name("photo");
+            self.inspector_pages
+                .set_visible_child_name("selected-action");
         }
         self.holding_before.set(false);
         self.drag_wipe.set(false);
@@ -1098,6 +1172,9 @@ impl Workspace {
             }
         }
         self.refresh(!viewer);
+        if needs_view_detail {
+            self.schedule_view_detail();
+        }
         if self
             .tabs
             .borrow()
@@ -1117,7 +1194,33 @@ impl Workspace {
         }
     }
 
+    fn preserved_detail_request(&self) -> Option<crate::worker::PreservedDetail> {
+        let (view, from_dimensions) = self
+            .replacement_preserved_view
+            .get()
+            .filter(|(view, _)| !view.fit)?;
+        let viewport = [
+            f64::from(self.canvas.width().max(1)),
+            f64::from(self.canvas.height().max(1)),
+        ];
+        Some(crate::worker::PreservedDetail {
+            view,
+            from_dimensions,
+            viewport,
+            scale: self.canvas.scale_factor(),
+        })
+    }
+
     pub(super) fn view_open_task(&self, path: PathBuf, viewer_open: bool) -> Task {
+        self.view_open_task_with_detail(path, viewer_open, None)
+    }
+
+    fn view_open_task_with_detail(
+        &self,
+        path: PathBuf,
+        viewer_open: bool,
+        detail: Option<crate::worker::PreservedDetail>,
+    ) -> Task {
         if !crate::worker::viewing::supports(&path) {
             return Task::Open(path);
         }
@@ -1125,6 +1228,7 @@ impl Workspace {
             path,
             edge: self.view_fit_edge(),
             use_warm_fit: viewer_open,
+            detail,
         }
     }
 
@@ -1551,7 +1655,12 @@ impl Workspace {
                             render = true;
                         }
                         Ok(Opened::Viewing(photo)) => {
-                            let viewing::ViewedPhoto { source, fit, .. } = *photo;
+                            let viewing::ViewedPhoto {
+                                source,
+                                fit,
+                                initial_detail,
+                                ..
+                            } = *photo;
                             t.opened_file = Some(source.stamp);
                             if staged {
                                 staged_histogram = Some((
@@ -1565,11 +1674,23 @@ impl Workspace {
                                 ));
                             }
                             let fit_frame = fit.clone();
+                            self.seed_thumbnail_from_fit(
+                                &source.path,
+                                source.stamp,
+                                &fit_frame,
+                                source.dimensions,
+                            );
                             let fit: gdk::Texture = fit.texture().upcast();
-                            t.current = Some(fit.clone());
-                            t.current_frame = Some(fit_frame.clone());
+                            if let Some((region, detail_frame)) = initial_detail {
+                                t.current_frame = Some(detail_frame.clone());
+                                t.current = Some(detail_frame.texture().upcast());
+                                t.current_region = Some(region);
+                            } else {
+                                t.current = Some(fit.clone());
+                                t.current_frame = Some(fit_frame.clone());
+                                t.current_region = None;
+                            }
                             t.current_stamp = done.ticket + 1;
-                            t.current_region = None;
                             t.readonly = None;
                             t.viewing = Some(ViewingTab {
                                 source,
@@ -1581,9 +1702,10 @@ impl Workspace {
                             t.error = None;
                             if std::env::var_os("VISUALYSIUM_OPEN_PROBE").is_some() {
                                 eprintln!(
-                                    "open_probe viewer_fit tab={} dimensions={:?}",
+                                    "open_probe viewer_fit tab={} dimensions={:?} initial_detail={}",
                                     t.id,
-                                    t.dimensions()
+                                    t.dimensions(),
+                                    t.current_region.is_some()
                                 );
                             }
                         }

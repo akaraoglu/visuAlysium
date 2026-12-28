@@ -139,7 +139,7 @@ impl ThumbnailWorker {
             .unwrap_or_else(|| {
                 thread::available_parallelism()
                     .map_or(2, |n| n.get())
-                    .clamp(2, 16)
+                    .clamp(2, 8)
             });
         Self::spawn(count, Arc::new(decode_with_pool))
     }
@@ -708,7 +708,8 @@ fn decode_image_observed(
             );
         }
     }
-    let frame = DisplayFrame::reserved(width, height, width as usize * 4, rgba, display)?;
+    let frame =
+        DisplayFrame::reserved_premultiplied(width, height, width as usize * 4, rgba, display)?;
     Ok(DecodeStep::Complete(
         (frame, image.source_dimensions, image.detail),
         (observed_len, observed_modified),

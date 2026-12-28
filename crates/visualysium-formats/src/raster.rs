@@ -327,31 +327,75 @@ fn decode_png_inner(
         }));
     }
     let charge = limits.resources().cpu.reserve(size)?;
-    let mut samples = Vec::with_capacity(size / 2);
-    for row in decoded[..info.buffer_size()].chunks(info.line_size) {
-        cancel.check()?;
-        for p in row.chunks_exact(channels * depth) {
-            let at = |i: usize| {
-                if depth == 1 {
-                    p[i] as u16 * 257
-                } else {
-                    u16::from_be_bytes([p[i * 2], p[i * 2 + 1]])
-                }
-            };
-            let (rgb, alpha) = match info.color_type {
-                png::ColorType::Grayscale => ([at(0); 3], 65535),
-                png::ColorType::GrayscaleAlpha => ([at(0); 3], at(1)),
-                png::ColorType::Rgb => ([at(0), at(1), at(2)], 65535),
-                png::ColorType::Rgba => ([at(0), at(1), at(2)], at(3)),
-                _ => return Err(FormatError::InvalidData("PNG palette expansion")),
-            };
-            samples.extend(rgb);
-            samples.push(alpha);
+    let mut samples = vec![0u16; size / 2];
+    let row_u16s = width as usize * 4;
+    let src_bytes = &decoded[..info.buffer_size()];
+    let line_size = info.line_size;
+    let color_type = info.color_type;
+    let expand_band = |start_row: usize, dst: &mut [u16]| -> Result<(), FormatError> {
+        for (offset, dst_row) in dst.chunks_exact_mut(row_u16s).enumerate() {
+            cancel.check()?;
+            let src_start = (start_row + offset) * line_size;
+            let row = &src_bytes[src_start..src_start + line_size];
+            let mut out = dst_row.chunks_exact_mut(4);
+            for p in row.chunks_exact(channels * depth) {
+                let at = |i: usize| {
+                    if depth == 1 {
+                        p[i] as u16 * 257
+                    } else {
+                        u16::from_be_bytes([p[i * 2], p[i * 2 + 1]])
+                    }
+                };
+                let (rgb, alpha) = match color_type {
+                    png::ColorType::Grayscale => ([at(0); 3], 65535),
+                    png::ColorType::GrayscaleAlpha => ([at(0); 3], at(1)),
+                    png::ColorType::Rgb => ([at(0), at(1), at(2)], 65535),
+                    png::ColorType::Rgba => ([at(0), at(1), at(2)], at(3)),
+                    _ => return Err(FormatError::InvalidData("PNG palette expansion")),
+                };
+                let pixel = out
+                    .next()
+                    .ok_or(FormatError::InvalidData("PNG sample count"))?;
+                pixel[0] = rgb[0];
+                pixel[1] = rgb[1];
+                pixel[2] = rgb[2];
+                pixel[3] = alpha;
+            }
+        }
+        Ok(())
+    };
+    let workers = if u64::from(width) * u64::from(height) >= 1_000_000 && height >= 32 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(height as usize)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        expand_band(0, &mut samples)?;
+    } else {
+        let rows_per_band = (height as usize).div_ceil(workers);
+        let results: Vec<Result<(), FormatError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = samples
+                .chunks_mut(rows_per_band * row_u16s)
+                .enumerate()
+                .map(|(idx, band)| {
+                    let expand = &expand_band;
+                    scope.spawn(move || expand(idx * rows_per_band, band))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("PNG expansion worker panicked"))
+                .collect()
+        });
+        for res in results {
+            res?;
         }
     }
-    if samples.len() != size / 2 {
-        return Err(FormatError::InvalidData("PNG sample count"));
-    }
+    drop(decoded);
+    drop(decoded_charge);
     Ok(ViewingPixels::Integer(Raster {
         width,
         height,
@@ -457,37 +501,9 @@ pub(crate) fn normalize(
             [0.0; 3]
         }
     };
-    let converted = if embedded {
-        let _input_charge = limits.resources().scratch.reserve(
-            size.checked_add(profile.len())
-                .and_then(|n| n.checked_add(16384))
-                .ok_or(CoreError::SizeOverflow)?,
-        )?;
-        let mut input = Vec::with_capacity(raster.samples.len() / 4);
-        for row in raster.samples.chunks(raster.width as usize * 4) {
-            cancel.check()?;
-            input.extend(row.chunks_exact(4).map(source_rgb));
-        }
-        let spec = ColourTransformSpec {
-            input: profile.to_vec().into(),
-            output: crate::icc::rgb_profile_in(RgbSpace::LinearRec2020, limits.resources())?
-                .to_vec()
-                .into(),
-            proof: None,
-            intent: RenderingIntent::Relative,
-            proof_intent: RenderingIntent::Relative,
-            black_point_compensation: false,
-        };
-        Some(crate::icc::transform_raster_cancel_in(
-            &spec,
-            &input,
-            raster.gray,
-            limits.resources(),
-            cancel,
-        )?)
-    } else {
-        None
-    };
+    if !(1..=8).contains(&raster.orientation) {
+        return Err(FormatError::InvalidData("raster orientation"));
+    }
     cancel.check()?;
     let rotated = raster.orientation >= 5;
     let (w, h) = if rotated {
@@ -496,30 +512,211 @@ pub(crate) fn normalize(
         (raster.width, raster.height)
     };
     let output_charge = limits.resources().cpu.reserve(size)?;
-    let mut pixels = vec![0.0; size / 4];
-    for y in 0..raster.height {
-        cancel.check()?;
-        for x in 0..raster.width {
-            let (dx, dy) = match raster.orientation {
-                1 => (x, y),
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (w - 1 - y, x),
-                7 => (w - 1 - y, h - 1 - x),
-                8 => (y, h - 1 - x),
-                _ => return Err(FormatError::InvalidData("raster orientation")),
-            };
-            let src = (y as usize * raster.width as usize + x as usize) * 4;
-            let dst = (dy as usize * w as usize + dx as usize) * 4;
-            let sample = &raster.samples[src..src + 4];
-            let rgb = converted.as_ref().map_or_else(
-                || to_working(source_rgb(sample), space),
-                |values| values[src / 4],
-            );
-            pixels[dst..dst + 3].copy_from_slice(&rgb);
-            pixels[dst + 3] = sample[3] as f32 / 65535.0;
+    let mut pixels = vec![0.0f32; size / 4];
+    let dst_w = w as usize;
+    let dst_h = h as usize;
+    let src_w = raster.width as usize;
+    let src_h = raster.height as usize;
+    let orientation = raster.orientation;
+    let total_pixels = dst_w.saturating_mul(dst_h);
+    let workers = if total_pixels >= 262_144 && dst_h >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(dst_h)
+    } else {
+        1
+    };
+    if embedded {
+        let output_profile =
+            crate::icc::rgb_profile_in(RgbSpace::LinearRec2020, limits.resources())?;
+        let spec = ColourTransformSpec {
+            input: profile.to_vec().into(),
+            output: output_profile.to_vec().into(),
+            proof: None,
+            intent: RenderingIntent::Relative,
+            proof_intent: RenderingIntent::Relative,
+            black_point_compensation: false,
+        };
+        // Stream LCMS transforms in bounded row strips so 50 MP+ ICC rasters never
+        // allocate whole-frame float scratch buffers, and bound worker concurrency
+        // to the remaining scratch budget (each LCMS call reserves 4 MiB native scratch).
+        let strip_rows = (65_536 / dst_w.max(1)).clamp(1, dst_h);
+        let strip_pixels = strip_rows.saturating_mul(dst_w);
+        let per_worker_scratch = strip_pixels
+            .saturating_mul(36)
+            .saturating_add((profile.len() + output_profile.len()).saturating_mul(5))
+            .saturating_add(16384)
+            .saturating_add(4 << 20);
+        let available_scratch = limits.resources().scratch.available();
+        let icc_workers = workers.min((available_scratch / per_worker_scratch.max(1)).max(1));
+        let process_band = |start_y: usize, band: &mut [f32]| -> Result<(), FormatError> {
+            let band_rows = band.len() / (dst_w * 4);
+            let mut row_off = 0usize;
+            while row_off < band_rows {
+                cancel.check()?;
+                let chunk_rows = (band_rows - row_off).min(strip_rows);
+                let chunk_pixels = chunk_rows * dst_w;
+                let _input_charge = limits.resources().scratch.reserve(
+                    chunk_pixels
+                        .checked_mul(12)
+                        .and_then(|n| n.checked_add(profile.len()))
+                        .and_then(|n| n.checked_add(16384))
+                        .ok_or(CoreError::SizeOverflow)?,
+                )?;
+                let mut input = Vec::with_capacity(chunk_pixels);
+                for r in 0..chunk_rows {
+                    cancel.check()?;
+                    let dy = start_y + row_off + r;
+                    if orientation == 1 {
+                        let base = dy * src_w * 4;
+                        for sample in raster.samples[base..base + src_w * 4].chunks_exact(4) {
+                            input.push(source_rgb(sample));
+                        }
+                    } else {
+                        for dx in 0..dst_w {
+                            let (sx, sy) = unorient_xy(dx, dy, src_w, src_h, orientation);
+                            let src = (sy * src_w + sx) * 4;
+                            input.push(source_rgb(&raster.samples[src..src + 4]));
+                        }
+                    }
+                }
+                let converted = crate::icc::transform_raster_cancel_in(
+                    &spec,
+                    &input,
+                    raster.gray,
+                    limits.resources(),
+                    cancel,
+                )?;
+                drop(input);
+                drop(_input_charge);
+                let dst_slice = &mut band[row_off * dst_w * 4..(row_off + chunk_rows) * dst_w * 4];
+                for r in 0..chunk_rows {
+                    let dy = start_y + row_off + r;
+                    let row_dst = &mut dst_slice[r * dst_w * 4..(r + 1) * dst_w * 4];
+                    let row_rgb = &converted[r * dst_w..(r + 1) * dst_w];
+                    if orientation == 1 {
+                        let src_row = &raster.samples[dy * src_w * 4..(dy + 1) * src_w * 4];
+                        for ((out, rgb), sample) in row_dst
+                            .chunks_exact_mut(4)
+                            .zip(row_rgb.iter())
+                            .zip(src_row.chunks_exact(4))
+                        {
+                            out[..3].copy_from_slice(rgb);
+                            out[3] = sample[3] as f32 / 65535.0;
+                        }
+                    } else {
+                        for (dx, (out, rgb)) in
+                            row_dst.chunks_exact_mut(4).zip(row_rgb.iter()).enumerate()
+                        {
+                            let (sx, sy) = unorient_xy(dx, dy, src_w, src_h, orientation);
+                            let src = (sy * src_w + sx) * 4;
+                            out[..3].copy_from_slice(rgb);
+                            out[3] = raster.samples[src + 3] as f32 / 65535.0;
+                        }
+                    }
+                }
+                row_off += chunk_rows;
+            }
+            Ok(())
+        };
+        if icc_workers <= 1 {
+            process_band(0, &mut pixels)?;
+        } else {
+            let rows_per_worker = dst_h.div_ceil(icc_workers);
+            let results: Vec<Result<(), FormatError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pixels
+                    .chunks_mut(rows_per_worker * dst_w * 4)
+                    .enumerate()
+                    .map(|(idx, band)| {
+                        let run = &process_band;
+                        scope.spawn(move || run(idx * rows_per_worker, band))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("ICC normalize worker panicked"))
+                    .collect()
+            });
+            for res in results {
+                res?;
+            }
+        }
+    } else {
+        let srgb_lut = (space == RgbSpace::Srgb && !raster.associated).then(srgb16_linear_table);
+        let process_band = |start_y: usize, band: &mut [f32]| -> Result<(), FormatError> {
+            let band_rows = band.len() / (dst_w * 4);
+            for r in 0..band_rows {
+                cancel.check()?;
+                let dy = start_y + r;
+                let row_dst = &mut band[r * dst_w * 4..(r + 1) * dst_w * 4];
+                if orientation == 1 {
+                    let src_row = &raster.samples[dy * src_w * 4..(dy + 1) * src_w * 4];
+                    if let Some(lut) = srgb_lut {
+                        for (out, sample) in
+                            row_dst.chunks_exact_mut(4).zip(src_row.chunks_exact(4))
+                        {
+                            let linear = [
+                                lut[sample[0] as usize],
+                                lut[sample[1] as usize],
+                                lut[sample[2] as usize],
+                            ];
+                            let rgb = to_working(linear, RgbSpace::LinearRec709);
+                            out[..3].copy_from_slice(&rgb);
+                            out[3] = sample[3] as f32 / 65535.0;
+                        }
+                    } else {
+                        for (out, sample) in
+                            row_dst.chunks_exact_mut(4).zip(src_row.chunks_exact(4))
+                        {
+                            let rgb = to_working(source_rgb(sample), space);
+                            out[..3].copy_from_slice(&rgb);
+                            out[3] = sample[3] as f32 / 65535.0;
+                        }
+                    }
+                } else {
+                    for (dx, out) in row_dst.chunks_exact_mut(4).enumerate() {
+                        let (sx, sy) = unorient_xy(dx, dy, src_w, src_h, orientation);
+                        let src = (sy * src_w + sx) * 4;
+                        let sample = &raster.samples[src..src + 4];
+                        let rgb = if let Some(lut) = srgb_lut {
+                            let linear = [
+                                lut[sample[0] as usize],
+                                lut[sample[1] as usize],
+                                lut[sample[2] as usize],
+                            ];
+                            to_working(linear, RgbSpace::LinearRec709)
+                        } else {
+                            to_working(source_rgb(sample), space)
+                        };
+                        out[..3].copy_from_slice(&rgb);
+                        out[3] = sample[3] as f32 / 65535.0;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if workers <= 1 {
+            process_band(0, &mut pixels)?;
+        } else {
+            let rows_per_worker = dst_h.div_ceil(workers);
+            let results: Vec<Result<(), FormatError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pixels
+                    .chunks_mut(rows_per_worker * dst_w * 4)
+                    .enumerate()
+                    .map(|(idx, band)| {
+                        let run = &process_band;
+                        scope.spawn(move || run(idx * rows_per_worker, band))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("normalize worker panicked"))
+                    .collect()
+            });
+            for res in results {
+                res?;
+            }
         }
     }
     let colour = if embedded {
@@ -551,6 +748,21 @@ extern "C" {
         width: u32,
         height: u32,
         scale: u32,
+        output: *mut u8,
+        count: usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_jpeg_read_region_rgb8(
+        data: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        scale: u32,
+        roi_x: u32,
+        roi_y: u32,
+        roi_width: u32,
+        roi_height: u32,
         output: *mut u8,
         count: usize,
         cancelled: CodecCancel,
@@ -1382,6 +1594,325 @@ fn decode_jpeg_rgb8(
     })
 }
 
+fn assemble_jpeg_icc(
+    header: &JpegHeader<'_>,
+    limits: &ResourceLimits,
+) -> Result<limits::OwnedBuffer<u8>, FormatError> {
+    let profile_charge = limits.resources().cpu.reserve(header.icc_size)?;
+    let mut profile = Vec::with_capacity(header.icc_size);
+    for part in header.icc.iter().take(header.parts + 1).skip(1) {
+        profile
+            .extend_from_slice(part.ok_or(FormatError::InvalidData("JPEG missing ICC segment"))?);
+    }
+    owned(profile, profile_charge)
+}
+
+fn raw_roi_bounds(
+    out_x: u32,
+    out_y: u32,
+    out_w: u32,
+    out_h: u32,
+    raw_w: u32,
+    raw_h: u32,
+    orientation: u32,
+) -> [u32; 4] {
+    let corners = [
+        (out_x as usize, out_y as usize),
+        ((out_x + out_w - 1) as usize, out_y as usize),
+        (out_x as usize, (out_y + out_h - 1) as usize),
+        ((out_x + out_w - 1) as usize, (out_y + out_h - 1) as usize),
+    ];
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for (dx, dy) in corners {
+        let (sx, sy) = unorient_xy(dx, dy, raw_w as usize, raw_h as usize, orientation);
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
+    }
+    [
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    ]
+}
+
+pub(crate) fn decode_jpeg_detail_srgb8(
+    bytes: &[u8],
+    expected_dimensions: [u32; 2],
+    roi: RectI,
+    mip: u8,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<crate::Srgb8Fit>, FormatError> {
+    if mip > 3 || roi.x < 0 || roi.y < 0 || roi.width == 0 || roi.height == 0 {
+        return Ok(None);
+    }
+    let header = jpeg_header(bytes, limits, cancel)?;
+    let orientation = header.orientation.unwrap_or(1);
+    let other_colour = header.parts == 0 && header.colour.is_some_and(|c| c != 1);
+    if !header.fast_metadata || other_colour || !(1..=8).contains(&orientation) {
+        return Ok(None);
+    }
+    let oriented_full = crate::import::oriented_dimensions(header.dimensions, orientation);
+    if oriented_full != expected_dimensions {
+        return Ok(None);
+    }
+    let scale = 1u32 << mip;
+    let (Ok(x0), Ok(y0)) = (u32::try_from(roi.x), u32::try_from(roi.y)) else {
+        return Ok(None);
+    };
+    if x0 % scale != 0
+        || y0 % scale != 0
+        || x0
+            .checked_add(roi.width)
+            .is_none_or(|x| x > oriented_full[0])
+        || y0
+            .checked_add(roi.height)
+            .is_none_or(|y| y > oriented_full[1])
+    {
+        return Ok(None);
+    }
+    let scaled_raw = [
+        header.dimensions[0].div_ceil(scale),
+        header.dimensions[1].div_ceil(scale),
+    ];
+    let scaled_oriented = crate::import::oriented_dimensions(scaled_raw, orientation);
+    let out_x = x0 / scale;
+    let out_y = y0 / scale;
+    let out_w = roi.width.div_ceil(scale);
+    let out_h = roi.height.div_ceil(scale);
+    if out_x + out_w > scaled_oriented[0] || out_y + out_h > scaled_oriented[1] {
+        return Ok(None);
+    }
+    let [raw_x, raw_y, raw_w, raw_h] = raw_roi_bounds(
+        out_x,
+        out_y,
+        out_w,
+        out_h,
+        scaled_raw[0],
+        scaled_raw[1],
+        orientation,
+    );
+    let profile = assemble_jpeg_icc(&header, limits)?;
+    let rgb = {
+        let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+        let size = limits.image_bytes(raw_w, raw_h, 3, 1)?;
+        let charge = limits.resources().cpu.reserve(size)?;
+        let _native = jpeg_scratch(
+            header.dimensions,
+            header.progressive || header.multiscan,
+            limits,
+        )?;
+        let mut samples = vec![0u8; size];
+        codec_status(
+            // SAFETY: input/output slices and cancel token stay live; C++ validates all bounds.
+            unsafe {
+                vy_jpeg_read_region_rgb8(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    header.dimensions[0],
+                    header.dimensions[1],
+                    scale,
+                    raw_x,
+                    raw_y,
+                    raw_w,
+                    raw_h,
+                    samples.as_mut_ptr(),
+                    size,
+                    cancelled,
+                    std::ptr::from_ref(cancel).cast(),
+                )
+            },
+            cancel,
+            "JPEG truncated/malformed pixel data",
+            "JPEG unsupported colour/coding",
+        )?;
+        owned(samples, charge)?
+    };
+    let rgba_size = limits.image_bytes(out_w, out_h, 4, 1)?;
+    let reservation = limits.resources().ui.reserve(rgba_size)?;
+    let mut rgba = vec![0u8; rgba_size];
+    if orientation == 1 {
+        let row_rgb = raw_w as usize * 3;
+        let row_rgba = out_w as usize * 4;
+        for (src_row, dst_row) in rgb
+            .chunks_exact(row_rgb)
+            .zip(rgba.chunks_exact_mut(row_rgba))
+        {
+            cancel.check()?;
+            for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        }
+    } else {
+        let scaled_w = scaled_raw[0] as usize;
+        let scaled_h = scaled_raw[1] as usize;
+        let raw_x0 = raw_x as usize;
+        let raw_y0 = raw_y as usize;
+        let raw_stride = raw_w as usize;
+        for (dy, dst_row) in rgba.chunks_exact_mut(out_w as usize * 4).enumerate() {
+            cancel.check()?;
+            for (dx, dst) in dst_row.chunks_exact_mut(4).enumerate() {
+                let (sx, sy) = unorient_xy(
+                    out_x as usize + dx,
+                    out_y as usize + dy,
+                    scaled_w,
+                    scaled_h,
+                    orientation,
+                );
+                let at = ((sy - raw_y0) * raw_stride + (sx - raw_x0)) * 3;
+                dst[0] = rgb[at];
+                dst[1] = rgb[at + 1];
+                dst[2] = rgb[at + 2];
+                dst[3] = 255;
+            }
+        }
+    }
+    drop(rgb);
+    if !profile.is_empty() {
+        match crate::icc::transform_rgba8_to_srgb_in(
+            &profile,
+            header.gray,
+            &mut rgba,
+            limits.resources(),
+            cancel,
+        ) {
+            Ok(()) => {}
+            Err(FormatError::Core(CoreError::Cancelled)) => {
+                return Err(FormatError::Core(CoreError::Cancelled));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(crate::Srgb8Fit {
+        dimensions: [out_w, out_h],
+        rgba,
+        reservation,
+    }))
+}
+
+pub(crate) fn decode_jpeg_fit_srgb8(
+    bytes: &[u8],
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(crate::Srgb8Fit, [u32; 2])>, FormatError> {
+    let header = jpeg_header(bytes, limits, cancel)?;
+    let orientation = header.orientation.unwrap_or(1);
+    let other_colour = header.parts == 0 && header.colour.is_some_and(|c| c != 1);
+    if !header.fast_metadata || other_colour || !(1..=8).contains(&orientation) {
+        return Ok(None);
+    }
+    let oriented_full = crate::import::oriented_dimensions(header.dimensions, orientation);
+    // Keep small full-resolution JPEGs on the standard retained viewing path.
+    if oriented_full[0].max(oriented_full[1]) <= edge {
+        return Ok(None);
+    }
+    let profile = assemble_jpeg_icc(&header, limits)?;
+    let compact = decode_jpeg_rgb8(bytes, &header, Some(edge), limits, cancel)?;
+    let source = crate::import::oriented_dimensions(compact.dimensions, orientation);
+    let dimensions = fit_dimensions(source, edge)?;
+    let size = limits.image_bytes(dimensions[0], dimensions[1], 4, 1)?;
+    let reservation = limits.resources().ui.reserve(size)?;
+    let has_icc = !profile.is_empty();
+    let mut rgba = if source == dimensions && orientation == 1 {
+        let mut out = vec![0u8; size];
+        for (src, dst) in compact.samples.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = 255;
+        }
+        out
+    } else if source == dimensions {
+        let mut out = vec![0u8; size];
+        let raw_w = compact.dimensions[0] as usize;
+        let raw_h = compact.dimensions[1] as usize;
+        for (dy, dst_row) in out.chunks_exact_mut(dimensions[0] as usize * 4).enumerate() {
+            cancel.check()?;
+            for (dx, dst) in dst_row.chunks_exact_mut(4).enumerate() {
+                let (sx, sy) = unorient_xy(dx, dy, raw_w, raw_h, orientation);
+                let at = (sy * raw_w + sx) * 3;
+                dst[0] = compact.samples[at];
+                dst[1] = compact.samples[at + 1];
+                dst[2] = compact.samples[at + 2];
+                dst[3] = 255;
+            }
+        }
+        out
+    } else if orientation == 1 {
+        if has_icc {
+            pack_reduced_srgb8::<true, true>(
+                source,
+                dimensions,
+                size,
+                compact.sampler::<true>(),
+                cancel,
+            )?
+        } else {
+            pack_reduced_srgb8::<true, false>(
+                source,
+                dimensions,
+                size,
+                compact.sampler::<true>(),
+                cancel,
+            )?
+        }
+    } else {
+        let linear = srgb8_linear_table();
+        let raw_w = compact.dimensions[0] as usize;
+        let raw_h = compact.dimensions[1] as usize;
+        let samples = &compact.samples[..];
+        let sampler = move |dx: usize, dy: usize| {
+            let (sx, sy) = unorient_xy(dx, dy, raw_w, raw_h, orientation);
+            let at = (sy * raw_w + sx) * 3;
+            [
+                linear[samples[at] as usize],
+                linear[samples[at + 1] as usize],
+                linear[samples[at + 2] as usize],
+                1.0,
+            ]
+        };
+        if has_icc {
+            pack_reduced_srgb8::<true, true>(source, dimensions, size, sampler, cancel)?
+        } else {
+            pack_reduced_srgb8::<true, false>(source, dimensions, size, sampler, cancel)?
+        }
+    };
+    drop(compact);
+    if has_icc {
+        match crate::icc::transform_rgba8_to_srgb_in(
+            &profile,
+            header.gray,
+            &mut rgba,
+            limits.resources(),
+            cancel,
+        ) {
+            Ok(()) => {}
+            Err(FormatError::Core(CoreError::Cancelled)) => {
+                return Err(FormatError::Core(CoreError::Cancelled));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some((
+        crate::Srgb8Fit {
+            dimensions,
+            rgba,
+            reservation,
+        },
+        oriented_full,
+    )))
+}
+
 fn exif_thumbnail(exif: &[u8]) -> Option<&[u8]> {
     let tiff = exif.strip_prefix(b"Exif\0\0")?;
     let little = tiff.get(..4)? == b"II*\0";
@@ -1691,6 +2222,50 @@ fn srgb8_linear_table() -> [f32; 256] {
     std::array::from_fn(|v| srgb_decode((v * 257) as f32 / 65535.0))
 }
 
+fn srgb16_linear_table() -> &'static [f32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = srgb_decode(i as f32 / 65535.0);
+        }
+        table.try_into().expect("65536 entries")
+    })
+}
+
+fn srgb16_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4] + Sync + '_ {
+    let linear = srgb16_linear_table();
+    let width = raster.width as usize;
+    move |x, y| {
+        let at = (y * width + x) * 4;
+        let pixel = &raster.samples[at..at + 4];
+        [
+            linear[pixel[0] as usize],
+            linear[pixel[1] as usize],
+            linear[pixel[2] as usize],
+            f32::from(pixel[3]) / 65535.0,
+        ]
+    }
+}
+
+fn oriented_srgb16_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4] + Sync + '_ {
+    let linear = srgb16_linear_table();
+    let width = raster.width as usize;
+    let height = raster.height as usize;
+    let orientation = raster.orientation;
+    move |dx, dy| {
+        let (sx, sy) = unorient_xy(dx, dy, width, height, orientation);
+        let at = (sy * width + sx) * 4;
+        let pixel = &raster.samples[at..at + 4];
+        [
+            linear[pixel[0] as usize],
+            linear[pixel[1] as usize],
+            linear[pixel[2] as usize],
+            f32::from(pixel[3]) / 65535.0,
+        ]
+    }
+}
+
 impl CompactSrgb8 {
     fn oriented(
         self,
@@ -1976,9 +2551,27 @@ pub(crate) fn pack_srgb8_fit(
         let mut bytes = vec![0; size];
         copy_srgb8_oriented(raster, has_icc, &mut bytes, cancel)?;
         bytes
-    } else if has_icc {
-        if raster.orientation == 1 {
-            pack_reduced_srgb8::<false, true>(
+    } else if raster.eight_bit {
+        if has_icc {
+            if raster.orientation == 1 {
+                pack_reduced_srgb8::<false, true>(
+                    source,
+                    dimensions,
+                    size,
+                    srgb8_sampler(raster),
+                    cancel,
+                )?
+            } else {
+                pack_reduced_srgb8::<false, true>(
+                    source,
+                    dimensions,
+                    size,
+                    oriented_srgb8_sampler(raster),
+                    cancel,
+                )?
+            }
+        } else if raster.orientation == 1 {
+            pack_reduced_srgb8::<false, false>(
                 source,
                 dimensions,
                 size,
@@ -1986,7 +2579,7 @@ pub(crate) fn pack_srgb8_fit(
                 cancel,
             )?
         } else {
-            pack_reduced_srgb8::<false, true>(
+            pack_reduced_srgb8::<false, false>(
                 source,
                 dimensions,
                 size,
@@ -1994,14 +2587,38 @@ pub(crate) fn pack_srgb8_fit(
                 cancel,
             )?
         }
+    } else if has_icc {
+        if raster.orientation == 1 {
+            pack_reduced_srgb8::<false, true>(
+                source,
+                dimensions,
+                size,
+                srgb16_sampler(raster),
+                cancel,
+            )?
+        } else {
+            pack_reduced_srgb8::<false, true>(
+                source,
+                dimensions,
+                size,
+                oriented_srgb16_sampler(raster),
+                cancel,
+            )?
+        }
     } else if raster.orientation == 1 {
-        pack_reduced_srgb8::<false, false>(source, dimensions, size, srgb8_sampler(raster), cancel)?
+        pack_reduced_srgb8::<false, false>(
+            source,
+            dimensions,
+            size,
+            srgb16_sampler(raster),
+            cancel,
+        )?
     } else {
         pack_reduced_srgb8::<false, false>(
             source,
             dimensions,
             size,
-            oriented_srgb8_sampler(raster),
+            oriented_srgb16_sampler(raster),
             cancel,
         )?
     };
@@ -3055,5 +3672,200 @@ mod viewing_tests {
         assert!(pack_srgb8_fit(&bad, [1, 1], 4, &limits, &cancel)
             .unwrap()
             .is_none());
+    }
+
+    fn encode_test_jpeg(width: u32, height: u32, orientation: Option<u16>) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push(((x * 7 + y * 3) % 256) as u8);
+                rgb.push(((x * 5 + y * 11 + 40) % 256) as u8);
+                rgb.push(((x * 13 + y * 17 + 120) % 256) as u8);
+            }
+        }
+        let mut out = vec![0u8; (width * height * 3).max(4096) as usize + 65536];
+        let mut written = 0usize;
+        let cancel = CancelToken::default();
+        let status = unsafe {
+            vy_jpeg_write_thumb(
+                rgb.as_ptr(),
+                rgb.len(),
+                width,
+                height,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut written,
+                cancelled,
+                std::ptr::from_ref(&cancel).cast(),
+            )
+        };
+        assert_eq!(status, 0);
+        out.truncate(written);
+        let Some(orient) = orientation else {
+            return out;
+        };
+        // Minimal little-endian APP1 Exif header with a single Orientation tag (0x0112).
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42u16.to_le_bytes());
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&orient.to_le_bytes());
+        exif.extend_from_slice(&0u16.to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let mut with_exif = Vec::with_capacity(out.len() + exif.len() + 4);
+        with_exif.extend_from_slice(&out[..2]);
+        with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        with_exif.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        with_exif.extend_from_slice(&exif);
+        with_exif.extend_from_slice(&out[2..]);
+        with_exif
+    }
+
+    #[test]
+    fn jpeg_detail_srgb8_matches_full_decode_across_orientations_icc_and_mips() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let policy = ProfilePolicy::ExplicitDefaultSRgb;
+
+        // 1. Odd dimensions + all 8 EXIF orientations at mip 0 with non-iMCU-aligned ROI.
+        for orientation in 1..=8u16 {
+            let jpeg = encode_test_jpeg(103, 77, Some(orientation));
+            let raster = decode_jpeg(&jpeg, &limits, &cancel).unwrap();
+            let (full, _, _) =
+                normalize(&raster, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
+            let dims = [full.width(), full.height()];
+            let roi = RectI {
+                x: 19,
+                y: 13,
+                width: 47,
+                height: 39,
+            };
+            let detail = decode_jpeg_detail_srgb8(&jpeg, dims, roi, 0, &limits, &cancel)
+                .unwrap()
+                .expect("expected cropped JPEG ROI");
+            assert_eq!(detail.dimensions, [roi.width, roi.height]);
+            for dy in 0..roi.height {
+                for dx in 0..roi.width {
+                    let full_at =
+                        (((roi.y as u32 + dy) * dims[0] + (roi.x as u32 + dx)) * 4) as usize;
+                    let px = &full.pixels()[full_at..full_at + 4];
+                    let straight = visualysium_core::colour::from_working(
+                        [px[0], px[1], px[2]],
+                        visualysium_core::colour::RgbSpace::LinearRec709,
+                    );
+                    let expected = display_srgb8(straight, px[3]);
+                    let det_at = ((dy * roi.width + dx) * 4) as usize;
+                    let actual = &detail.rgba[det_at..det_at + 4];
+                    assert_eq!(actual[3], 255);
+                    for c in 0..3 {
+                        assert!(
+                            actual[c].abs_diff(expected[c]) <= 1,
+                            "orient={orientation} ({dx},{dy}) ch={c}: got {actual:?} expected {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Embedded ICC + progressive + oriented real fixtures across mip 0 and mip 1.
+        for jpeg in [
+            include_bytes!("../tests/data/common-raster/tagged.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/progressive.jpg").as_slice(),
+            include_bytes!("../tests/data/common-raster/pattern-oriented.jpg").as_slice(),
+        ] {
+            let raster = decode_jpeg(jpeg, &limits, &cancel).unwrap();
+            let (full, _, _) =
+                normalize(&raster, &policy, &limits, &cancel, &mut Vec::new()).unwrap();
+            let dims = [full.width(), full.height()];
+            let roi = RectI {
+                x: 0,
+                y: 0,
+                width: dims[0],
+                height: dims[1],
+            };
+            let detail = decode_jpeg_detail_srgb8(jpeg, dims, roi, 0, &limits, &cancel)
+                .unwrap()
+                .expect("expected fixture ROI");
+            assert_eq!(detail.dimensions, dims);
+            for (actual, px) in detail
+                .rgba
+                .chunks_exact(4)
+                .zip(full.pixels().chunks_exact(4))
+            {
+                let straight = visualysium_core::colour::from_working(
+                    [px[0], px[1], px[2]],
+                    visualysium_core::colour::RgbSpace::LinearRec709,
+                );
+                let expected = display_srgb8(straight, px[3]);
+                for c in 0..3 {
+                    assert!(
+                        actual[c].abs_diff(expected[c]) <= 2,
+                        "fixture ch={c}: got {actual:?} expected {expected:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. Mip levels 0..=3 with non-zero tile-aligned origins, and mip 4 returns None.
+        let large = encode_test_jpeg(320, 240, None);
+        for mip in 0..=3u8 {
+            let scale = 1u32 << mip;
+            let roi = RectI {
+                x: i64::from(scale * 4),
+                y: i64::from(scale * 3),
+                width: 128,
+                height: 96,
+            };
+            let detail = decode_jpeg_detail_srgb8(&large, [320, 240], roi, mip, &limits, &cancel)
+                .unwrap()
+                .expect("expected mip ROI");
+            assert_eq!(
+                detail.dimensions,
+                [roi.width.div_ceil(scale), roi.height.div_ceil(scale)]
+            );
+        }
+        assert!(decode_jpeg_detail_srgb8(
+            &large,
+            [320, 240],
+            RectI {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            },
+            4,
+            &limits,
+            &cancel
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn jpeg_fit_srgb8_handles_large_icc_and_skips_small() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let tagged = include_bytes!("../tests/data/common-raster/tagged.jpg");
+        let header = jpeg_header(tagged, &limits, &cancel).unwrap();
+        let long = header.dimensions[0].max(header.dimensions[1]);
+        // Small images (max_edge <= target) stay on retained viewing path.
+        assert!(decode_jpeg_fit_srgb8(tagged, long, &limits, &cancel)
+            .unwrap()
+            .is_none());
+        // Larger-than-edge ICC JPEG decodes directly into sRGB8 fit.
+        let (fit, dims) = decode_jpeg_fit_srgb8(tagged, (long / 2).max(1), &limits, &cancel)
+            .unwrap()
+            .expect("expected fast ICC JPEG fit");
+        assert_eq!(dims, header.dimensions);
+        assert!(fit.dimensions[0].max(fit.dimensions[1]) <= (long / 2).max(1));
+        assert_eq!(
+            fit.rgba.len(),
+            (fit.dimensions[0] * fit.dimensions[1] * 4) as usize
+        );
     }
 }

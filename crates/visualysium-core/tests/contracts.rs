@@ -1809,3 +1809,84 @@ fn canvas_edits_preserve_adjustment_identity_and_check_locked_descendants() {
         (3, 513)
     );
 }
+#[test]
+fn parallel_stage_frame_preserves_tile_order_and_pixels() {
+    let store = MemoryBlobStore::default();
+    let limits = ResourceLimits::default();
+    let cancel = CancelToken::default();
+    let (w, h) = (600u32, 520u32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            pixels.extend_from_slice(&[
+                (x as f32) / (w as f32),
+                (y as f32) / (h as f32),
+                ((x ^ y) as f32) / 1024.0,
+                1.0,
+            ]);
+        }
+    }
+    let frame = LinearFrame::new(w, h, pixels.clone(), &limits).unwrap();
+    let staged = stage_frame(&frame, None, "parallel-check".into(), &store, &cancel).unwrap();
+    let coords: Vec<(u32, u32)> = staged
+        .tiles()
+        .iter()
+        .map(|t| (t.coord.x, t.coord.y))
+        .collect();
+    assert_eq!(
+        coords,
+        vec![
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+        ]
+    );
+    let id = staged.id();
+    let sources = SourceStore::new(vec![staged], store.shared()).unwrap();
+    let roundtrip = sources.assemble(id, &limits, &cancel).unwrap();
+    assert_eq!(roundtrip.pixels(), pixels.as_slice());
+}
+#[test]
+fn renderer_clear_backend_cache_invokes_backend_hook() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct ClearCountingBackend(Arc<AtomicUsize>);
+    impl RenderBackend for ClearCountingBackend {
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                generation: 1,
+                hardware: false,
+                kernels: vec![],
+                max_tile_bytes: 1_048_576,
+            }
+        }
+        fn execute(
+            &self,
+            _plan: &RenderPlan,
+            _ctx: &RenderContext,
+        ) -> Result<RenderedTiles, RenderError> {
+            Err(RenderError::BackendUnavailable)
+        }
+        fn clear_cache(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let clears = Arc::new(AtomicUsize::new(0));
+    let store = MemoryBlobStore::default();
+    let renderer = Renderer::new(
+        RendererConfig {
+            threads: 1,
+            ..Default::default()
+        },
+        store.shared(),
+        Some(Arc::new(ClearCountingBackend(clears.clone()))),
+    )
+    .unwrap();
+    renderer.clear_backend_cache();
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+}

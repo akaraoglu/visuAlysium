@@ -472,7 +472,7 @@ struct Folder {
     failed: bw::Failures,
     generation: u64,
     cancel: CancelToken,
-    thumb_pending: HashMap<FileSignature, (u64, CancelToken, bool)>,
+    thumb_pending: HashMap<PathBuf, (u64, CancelToken, bool)>,
     cache: ThumbnailCache,
     prefetch_view: Option<(usize, usize, usize, bool)>,
     prefetch_failed: HashSet<PathBuf>,
@@ -4975,7 +4975,7 @@ impl Workspace {
             if request.folder != state.published_folder_epoch {
                 continue;
             }
-            state.thumb_pending.remove(&signature(&request.entry));
+            state.thumb_pending.remove(&request.entry.path);
             if !state.accepts_thumbnail(&request, observed) {
                 continue;
             }
@@ -5394,7 +5394,7 @@ impl Workspace {
             let entry = &state.visible[index];
             if entry.directory
                 || state.cache.get(entry, None).is_some()
-                || state.thumb_pending.contains_key(&signature(entry))
+                || state.thumb_pending.contains_key(&entry.path)
                 || state
                     .failed
                     .lock()
@@ -5426,7 +5426,7 @@ impl Workspace {
             }
             state
                 .thumb_pending
-                .insert(signature(&entry), (serial, cancel, false));
+                .insert(entry.path.clone(), (serial, cancel, false));
         }
     }
 
@@ -6353,7 +6353,7 @@ impl Workspace {
                             .cloned()
                             .or_else(|| browser::thumbnail_route(&entry.path).err())
                             .unwrap_or_else(|| {
-                                if state.thumb_pending.contains_key(&signature(&entry)) {
+                                if state.thumb_pending.contains_key(&entry.path) {
                                     "Loading preview…".into()
                                 } else {
                                     "Preview pending".into()
@@ -6654,6 +6654,7 @@ impl Workspace {
         let mut pinned = HashSet::new();
         let mut grid_positions = Vec::new();
         let mut promote_serials = Vec::new();
+        let mut mapped_tiles = 0usize;
         for item in self.browser.bound_tiles() {
             let Some(tile) = item.child() else {
                 continue;
@@ -6678,14 +6679,14 @@ impl Workspace {
             {
                 continue;
             }
+            mapped_tiles += 1;
             let entry = item_index(item.item()).and_then(|at| state.visible.get(at).cloned());
             if let Some(entry) = entry {
                 if tile.has_css_class("browser-tile") {
                     grid_positions.push((item.position() as usize, bounds.y()));
                 }
                 pinned.insert(entry.path.clone());
-                let sig = signature(&entry);
-                if let Some((serial, _, speculative)) = state.thumb_pending.get_mut(&sig) {
+                if let Some((serial, _, speculative)) = state.thumb_pending.get_mut(&entry.path) {
                     if *speculative {
                         *speculative = false;
                         promote_serials.push(*serial);
@@ -6720,7 +6721,7 @@ impl Workspace {
                     .lock()
                     .expect("preview failures")
                     .contains_key(&entry.path)
-                && !state.thumb_pending.contains_key(&signature(entry))
+                && !state.thumb_pending.contains_key(&entry.path)
             {
                 candidates.push((u64::MAX, entry.clone()));
             }
@@ -6764,21 +6765,23 @@ impl Workspace {
                 worker.promote_speculative(serial);
             }
         }
-        for ((path, ..), (_, cancel, speculative)) in &state.thumb_pending {
-            let keep = if *speculative {
-                pinned.contains(path) || lookahead.contains(path)
-            } else {
-                pinned.contains(path)
-            };
-            if !keep {
-                cancel.cancel();
+        if mapped_tiles > 0 {
+            for (path, (_, cancel, speculative)) in &state.thumb_pending {
+                let keep = if *speculative {
+                    pinned.contains(path) || lookahead.contains(path)
+                } else {
+                    pinned.contains(path)
+                };
+                if !keep {
+                    cancel.cancel();
+                }
             }
-        }
-        // Immediately evict cancelled offscreen jobs from the worker's pending
-        // queue so new viewport tiles are never starved during rapid scrolling.
-        let pruned = self.thumbnail_worker.borrow_mut().prune_cancelled();
-        for req in pruned {
-            state.thumb_pending.remove(&signature(&req.entry));
+            // Immediately evict cancelled offscreen jobs from the worker's pending
+            // queue so new viewport tiles are never starved during rapid scrolling.
+            let pruned = self.thumbnail_worker.borrow_mut().prune_cancelled();
+            for req in pruned {
+                state.thumb_pending.remove(&req.entry.path);
+            }
         }
         for entry in tw::visible_candidates(candidates) {
             if !self.thumbnail_worker.borrow().can_start_visible() {
@@ -6800,7 +6803,7 @@ impl Workspace {
             }
             state
                 .thumb_pending
-                .insert(signature(&entry), (serial, cancel, false));
+                .insert(entry.path.clone(), (serial, cancel, false));
         }
         drop(state);
         if !scrolling {
@@ -6821,7 +6824,7 @@ impl Workspace {
             if entry.directory
                 || pinned.contains(&entry.path)
                 || state.prefetch_failed.contains(&entry.path)
-                || state.thumb_pending.contains_key(&signature(&entry))
+                || state.thumb_pending.contains_key(&entry.path)
                 || state.cache.get(&entry, None).is_some()
                 || state
                     .failed
@@ -6845,7 +6848,7 @@ impl Workspace {
             }) {
                 state
                     .thumb_pending
-                    .insert(signature(&entry), (serial, cancel, true));
+                    .insert(entry.path.clone(), (serial, cancel, true));
             }
         }
     }
@@ -6902,7 +6905,7 @@ impl Workspace {
             return;
         };
         if edge == 256
-            && (state.thumb_pending.contains_key(&identity)
+            && (state.thumb_pending.contains_key(&identity.0)
                 || state.cache.get(entry, None).is_some())
         {
             return;
@@ -7126,6 +7129,49 @@ impl Workspace {
         }
     }
 
+    pub(super) fn seed_thumbnail_from_fit(
+        &self,
+        path: &std::path::Path,
+        stamp: crate::worker::viewing::FileStamp,
+        fit: &crate::canvas::DisplayFrame,
+        source_dimensions: [u32; 2],
+    ) {
+        let (size, modified) = stamp.size_and_modified();
+        let mut state = self.browser.state.borrow_mut();
+        let entry = Entry {
+            path: path.to_path_buf(),
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            kind: path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_uppercase())
+                .unwrap_or_default(),
+            size,
+            modified,
+            directory: false,
+        };
+        if state.cache.get(&entry, None).is_some() {
+            return;
+        }
+        let Some(thumb) = fit.downscale_box(256) else {
+            return;
+        };
+        let texture: gdk::Texture = thumb.texture().upcast();
+        let bytes = (texture.width().max(0) as usize)
+            .saturating_mul(texture.height().max(0) as usize)
+            .saturating_mul(4);
+        state.cache.insert(Thumbnail {
+            path: path.to_path_buf(),
+            size,
+            modified,
+            edge: None,
+            bytes,
+            pixels: Ok((texture, source_dimensions, String::new())),
+        });
+    }
+
     pub(super) fn warm_adjacent_photos(&self) {
         let page = self.active_page();
         let pending = self.replacement_edge.get();
@@ -7167,6 +7213,10 @@ impl Workspace {
             };
             (tab, self.view_fit_edge())
         };
+        let zoomed = !tab.view.fit || tabs.active().is_some_and(|active| !active.view.fit);
+        if self.viewer.get() && self.keep_view.get() && zoomed {
+            return;
+        }
         let key = (tab.id, generation, edge);
         if self.warmed_for.get() == Some(key) {
             return;

@@ -206,6 +206,7 @@ pub const INVENTORY: &[Action] = &[
     action!("histogram", "Histogram", "View", "", []),
     action!("properties", "EXIF", "View", "", []),
     action!("smoothing", "Smoothing", "View", "", []),
+    action!("keep-view", "Keep zoom & pan", "View", "", []),
     action!("fullscreen", "Fullscreen", "Workspace", "F11", ["F11"]),
     action!(
         "help",

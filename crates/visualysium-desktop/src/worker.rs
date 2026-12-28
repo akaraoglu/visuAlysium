@@ -116,6 +116,14 @@ pub struct PreparedExport {
     pub settings: export::ExportSettings,
     pub expected: FileFingerprint,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct PreservedDetail {
+    pub view: crate::view::View,
+    pub from_dimensions: [u32; 2],
+    pub viewport: [f64; 2],
+    pub scale: i32,
+}
+
 pub enum Task {
     Selection {
         identity: FrameIdentity,
@@ -137,6 +145,7 @@ pub enum Task {
         path: PathBuf,
         edge: u32,
         use_warm_fit: bool,
+        detail: Option<PreservedDetail>,
     },
     WarmFit {
         path: PathBuf,
@@ -419,6 +428,7 @@ impl ViewPool {
     ) -> Self {
         let fits = Arc::new(Mutex::new(viewing::WarmFits::default()));
         let decoded = Arc::new(Mutex::new(viewing::DecodedPhotos::default()));
+        let details = Arc::new(Mutex::new(viewing::DetailCache::default()));
         let resources = Self::resources();
         let (foreground_limits, warm_limits) = Self::decode_limits(
             &resources,
@@ -430,7 +440,7 @@ impl ViewPool {
                 let wake = wake.clone();
                 let (send, jobs) = mpsc::sync_channel::<Job>(1);
                 let (finish, receive) = mpsc::sync_channel(1);
-                let (fits, decoded) = (fits.clone(), decoded.clone());
+                let (fits, decoded, details) = (fits.clone(), decoded.clone(), details.clone());
                 let warm_limits = index
                     .checked_sub(Self::foreground_lanes(count))
                     .and_then(|index| warm_limits.get(index))
@@ -452,6 +462,7 @@ impl ViewPool {
                                     job,
                                     &fits,
                                     &decoded,
+                                    &details,
                                     &foreground_limits,
                                     warm_limits.as_ref(),
                                 ))
@@ -480,10 +491,57 @@ impl ViewPool {
         }
     }
 
+    fn load_detail(
+        source: &viewing::ViewSource,
+        region: crate::view::RenderRegion,
+        fits: &Mutex<viewing::WarmFits>,
+        decoded: &Mutex<viewing::DecodedPhotos>,
+        details: &Mutex<viewing::DetailCache>,
+        foreground_limits: &ResourceLimits,
+        cancel: &CancelToken,
+    ) -> Result<DisplayFrame, viewing::ViewError> {
+        let started = std::time::Instant::now();
+        if let Some(frame) = details.lock().expect("detail cache").get(source, region) {
+            source.open()?;
+            cancel.check()?;
+            loading_stage("viewer_detail_cache_hit", started);
+            return Ok(frame);
+        }
+        let cached = decoded.lock().expect("decoded cache").get(source);
+        if cached.is_some() {
+            loading_stage("viewer_decoded_cache_hit", started);
+        }
+        let mut result = viewing::detail(source, region, cached.clone(), foreground_limits, cancel);
+        if matches!(result, Err(viewing::ViewError::BufferBytes)) {
+            let cleared_details = details.lock().expect("detail cache").clear();
+            let cleared_fits = fits.lock().expect("Fit cache").clear();
+            if cleared_details || cleared_fits {
+                result = viewing::detail(source, region, cached, foreground_limits, cancel);
+            }
+        }
+        let detail = result?;
+        if let Some(pixels) = detail.decoded.filter(|_| cancel.check().is_ok()) {
+            decoded
+                .lock()
+                .expect("decoded cache")
+                .remember(source, pixels);
+        }
+        if cancel.check().is_ok() {
+            details.lock().expect("detail cache").remember(
+                source,
+                region,
+                detail.frame.clone(),
+                &foreground_limits.resources().ui,
+            );
+        }
+        Ok(detail.frame)
+    }
+
     fn decode(
         job: Job,
         fits: &Mutex<viewing::WarmFits>,
         decoded: &Mutex<viewing::DecodedPhotos>,
+        details: &Mutex<viewing::DetailCache>,
         foreground_limits: &ResourceLimits,
         warm_limits: Option<&ResourceLimits>,
     ) -> ViewDone {
@@ -493,6 +551,7 @@ impl ViewPool {
                 path,
                 edge,
                 use_warm_fit,
+                detail,
             } => {
                 let result = viewing::WarmFits::pooled_open(
                     fits,
@@ -504,7 +563,68 @@ impl ViewPool {
                 );
                 loading_stage("viewer_open", started);
                 match result {
-                    Ok(Ok(photo)) => {
+                    Ok(Ok(mut photo)) => {
+                        if *use_warm_fit {
+                            details
+                                .lock()
+                                .expect("detail cache")
+                                .retain_folder(&photo.source.path);
+                        }
+                        if let Some(req) = *detail {
+                            if !photo.source.camera_preview {
+                                let next_view = req.view.preserved_for(
+                                    req.from_dimensions,
+                                    photo.source.dimensions,
+                                    req.viewport,
+                                    req.scale,
+                                );
+                                let physical = next_view.factor(
+                                    photo.source.dimensions,
+                                    req.viewport,
+                                    req.scale,
+                                ) * f64::from(req.scale.max(1));
+                                let [fit_w, fit_h] = photo.fit.dimensions();
+                                let available = f64::from(fit_w.max(fit_h))
+                                    / f64::from(
+                                        photo.source.dimensions[0].max(photo.source.dimensions[1]),
+                                    );
+                                if !next_view.fit && available < physical.min(1.0) {
+                                    let region = next_view.render_region(
+                                        photo.source.dimensions,
+                                        req.viewport,
+                                        req.scale,
+                                    );
+                                    let detail_started = std::time::Instant::now();
+                                    match Self::load_detail(
+                                        &photo.source,
+                                        region,
+                                        fits,
+                                        decoded,
+                                        details,
+                                        foreground_limits,
+                                        &job.cancel,
+                                    ) {
+                                        Ok(frame) => {
+                                            loading_stage("viewer_open_detail", detail_started);
+                                            photo.initial_detail = Some((region, frame));
+                                        }
+                                        Err(viewing::ViewError::BufferBytes) => {
+                                            return ViewDone::BufferBytes(job);
+                                        }
+                                        Err(viewing::ViewError::Other(error))
+                                            if job.cancel.check().is_err() =>
+                                        {
+                                            return ViewDone::Finished(Finished {
+                                                tab: job.tab,
+                                                ticket: job.ticket,
+                                                completion: Completion::Open(Err(error)),
+                                            });
+                                        }
+                                        Err(viewing::ViewError::Other(_)) => {}
+                                    }
+                                }
+                            }
+                        }
                         Self::opened(Box::new(photo), decoded, *use_warm_fit, &job.cancel)
                     }
                     Ok(Err(stamp)) => {
@@ -525,24 +645,15 @@ impl ViewPool {
                 region,
                 opening,
             } => {
-                let cached = decoded.lock().expect("decoded cache").get(source);
-                if cached.is_some() {
-                    loading_stage("viewer_decoded_cache_hit", started);
-                }
-                let result =
-                    viewing::detail(source, *region, cached, foreground_limits, &job.cancel).map(
-                        |detail| {
-                            if let Some(pixels) =
-                                detail.decoded.filter(|_| job.cancel.check().is_ok())
-                            {
-                                decoded
-                                    .lock()
-                                    .expect("decoded cache")
-                                    .remember(source, pixels);
-                            }
-                            detail.frame
-                        },
-                    );
+                let result = Self::load_detail(
+                    source,
+                    *region,
+                    fits,
+                    decoded,
+                    details,
+                    foreground_limits,
+                    &job.cancel,
+                );
                 loading_stage(
                     if *opening {
                         "comparison_open_detail"
@@ -609,29 +720,32 @@ impl ViewPool {
             path,
             edge,
             use_warm_fit: true,
+            detail,
         } = &job.task
         {
             if self.warm_edge.is_some_and(|old| old != *edge) {
                 self.cancel_warm_fit();
             }
-            if let Some(active) = self
-                .lanes
-                .iter_mut()
-                .filter_map(|lane| lane.active.as_mut())
-                .find(|active| {
-                    active.kind == WARM
-                        && active.cancel.check().is_ok()
-                        && job.cancel.check().is_ok()
-                        && active
-                            .fit
-                            .as_ref()
-                            .is_some_and(|fit| fit.0 == *path && fit.1 == *edge)
-                })
-            {
-                active.tab = job.tab;
-                active.kind = INTERACTIVE;
-                active.adopted = Some(job);
-                return Ok(());
+            if detail.is_none() {
+                if let Some(active) = self
+                    .lanes
+                    .iter_mut()
+                    .filter_map(|lane| lane.active.as_mut())
+                    .find(|active| {
+                        active.kind == WARM
+                            && active.cancel.check().is_ok()
+                            && job.cancel.check().is_ok()
+                            && active
+                                .fit
+                                .as_ref()
+                                .is_some_and(|fit| fit.0 == *path && fit.1 == *edge)
+                    })
+                {
+                    active.tab = job.tab;
+                    active.kind = INTERACTIVE;
+                    active.adopted = Some(job);
+                    return Ok(());
+                }
             }
             self.pending.retain(|pending| {
                 let pending = &pending.job;
@@ -975,6 +1089,7 @@ impl Worker {
             .name("visualysium-workspace".into())
             .spawn(move || {
                 let mut renderer: Option<Result<Renderer, CoreError>> = None;
+                let mut last_edit_source: Option<visualysium_core::SourceId> = None;
                 let scratch = MemoryBlobStore::spill_in(&std::env::temp_dir(), 32 << 20, 2 << 30, ResourceLimits::default().resources().clone());
                 let owned_directory = scratch.as_ref().ok().and_then(MemoryBlobStore::directory);
                 let mut selection_summaries: VecDeque<(StateId,crate::selection::Coverage)>=VecDeque::new();
@@ -1031,6 +1146,11 @@ impl Worker {
                             opening,
                         } => {
                             let frames = ensure_renderer(&mut renderer, &worker_gpu, &worker_vulkan).and_then(|renderer| {
+                                let primary_source = current.sources.records().next().map(|r| r.id());
+                                if last_edit_source.is_some() && last_edit_source != primary_source {
+                                    renderer.clear_backend_cache();
+                                }
+                                last_edit_source = primary_source;
                                 let res = render_pair(renderer, &current, opening.as_ref(), &identity, &job.cancel);
                                 worker_gpu.store(renderer.is_hardware_gpu_active(), Ordering::Relaxed);
                                 res
@@ -1511,7 +1631,7 @@ fn pixbuf_frame_with_resources(
             rgba.push(alpha);
         }
     }
-    DisplayFrame::reserved(w as u32, h as u32, w * 4, rgba, reservation)
+    DisplayFrame::reserved_premultiplied(w as u32, h as u32, w * 4, rgba, reservation)
 }
 fn render(
     renderer: &Renderer,
@@ -1554,7 +1674,7 @@ fn render(
             return Err("Render attribution mismatch".into());
         }
         cancel.check().map_err(|e| e.to_string())?;
-        return DisplayFrame::reserved(w, h, stride, display.bytes, reservation);
+        return DisplayFrame::reserved_premultiplied(w, h, stride, display.bytes, reservation);
     }
     let request = RenderRequest {
         snapshot: snapshot.clone(),
@@ -1609,7 +1729,7 @@ fn render(
         }
     }
     cancel.check().map_err(|e| e.to_string())?;
-    let display = DisplayFrame::reserved(w, h, stride, bytes, reservation);
+    let display = DisplayFrame::reserved_premultiplied(w, h, stride, bytes, reservation);
     loading_stage("display_conversion_from_tiles", started);
     display
 }
@@ -1693,6 +1813,7 @@ mod tests {
                         path: jpeg.clone(),
                         edge: 1440,
                         use_warm_fit,
+                        detail: None,
                     },
                     cancel: CancelToken::default(),
                 })
@@ -1995,6 +2116,7 @@ mod tests {
                 path: "same.jpg".into(),
                 edge: 1440,
                 use_warm_fit: interactive,
+                detail: None,
             },
         }
     }
@@ -2067,6 +2189,7 @@ mod tests {
                         path: root.join(name),
                         edge: 1440,
                         use_warm_fit: false,
+                        detail: None,
                     },
                     ..view_job(tab, 1, false)
                 })
@@ -2103,6 +2226,7 @@ mod tests {
                 path: path.clone(),
                 edge: 1440,
                 use_warm_fit: true,
+                detail: None,
             },
             ..view_job(1, ticket, true)
         };
@@ -2222,6 +2346,7 @@ mod tests {
                 path,
                 edge: 1440,
                 use_warm_fit: true,
+                detail: None,
             },
             ..view_job(tab, ticket, true)
         }
@@ -2494,6 +2619,7 @@ mod tests {
                     path: path.clone(),
                     edge: 1440,
                     use_warm_fit: false,
+                    detail: None,
                 },
                 ..view_job(tab, index as u64, false)
             };
@@ -2630,6 +2756,75 @@ mod tests {
         canvas.width = 48;
         canvas.height = 36;
         assert_render_pair_after_canvas_edit(session, CanvasEdit::Resize { canvas }, [48, 36]);
+    }
+
+    #[test]
+    fn view_open_with_preserved_detail_returns_initial_detail_atomically() {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("vlys-keep-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("large.jpg");
+        let pixels = Pixbuf::new(Colorspace::Rgb, false, 8, 2400, 1800).unwrap();
+        pixels.fill(0x2060a0ff);
+        pixels.savev(&path, "jpeg", &[("quality", "90")]).unwrap();
+        drop(pixels);
+
+        let mut pool = ViewPool::spawn(
+            2,
+            CompletionWake::default(),
+            #[cfg(debug_assertions)]
+            None,
+        );
+        let preserved = PreservedDetail {
+            view: crate::view::View {
+                zoom: 2.0,
+                pan: [0.0, 0.0],
+                fit: false,
+                epoch: 1,
+            },
+            from_dimensions: [2400, 1800],
+            viewport: [800.0, 600.0],
+            scale: 1,
+        };
+        for ticket in [1u64, 2] {
+            assert!(pool
+                .enqueue(Job {
+                    tab: 42,
+                    ticket,
+                    cancel: CancelToken::default(),
+                    task: Task::ViewOpen {
+                        path: path.clone(),
+                        edge: 800,
+                        use_warm_fit: true,
+                        detail: Some(preserved),
+                    },
+                })
+                .is_ok());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let photo = loop {
+                if let Some(ViewDone::Finished(done)) = pool.poll() {
+                    let Completion::Open(Ok(Opened::Viewing(photo))) = done.completion else {
+                        panic!("expected viewing open");
+                    };
+                    break photo;
+                }
+                assert!(Instant::now() < deadline, "view open stalled");
+                thread::sleep(Duration::from_millis(1));
+            };
+            let (region, frame) = photo
+                .initial_detail
+                .expect("zoomed ViewOpen must deliver initial_detail atomically");
+            assert_eq!(region.mip, 0);
+            assert_eq!(frame.dimensions(), [region.roi.width, region.roi.height]);
+            assert!(
+                region.roi.width < 2400 && region.roi.height < 1800,
+                "ROI should be cropped to visible viewport tiles"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_render_pair_after_canvas_edit(
@@ -2905,6 +3100,7 @@ mod tests {
                             path: path.clone(),
                             edge,
                             use_warm_fit: true,
+                            detail: None,
                         },
                     })
                     .unwrap();

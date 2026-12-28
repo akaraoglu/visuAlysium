@@ -320,6 +320,10 @@ impl ResourcePool {
     pub fn used(&self) -> usize {
         self.0.lock().expect("pool lock").used
     }
+    pub fn available(&self) -> usize {
+        let state = self.0.lock().expect("pool lock");
+        state.limit.saturating_sub(state.used)
+    }
     pub fn peak(&self) -> usize {
         self.0.lock().expect("pool lock").peak
     }
@@ -362,7 +366,7 @@ impl Default for Resources {
             .get_or_init(|| {
                 Self::new(
                     2 * 1024 * 1024 * 1024,
-                    512 * 1024 * 1024,
+                    768 * 1024 * 1024,
                     512 * 1024 * 1024,
                     256 * 1024 * 1024,
                 )

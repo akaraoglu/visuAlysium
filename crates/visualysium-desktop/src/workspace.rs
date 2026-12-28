@@ -156,6 +156,8 @@ struct Workspace {
     provisional: progressive_canvas::Provisional,
     replacement_origin: RefCell<Option<progressive_canvas::Origin>>,
     replacement_edge: Cell<Option<(TabId, u32)>>,
+    replacement_preserved_view: Cell<Option<(crate::view::View, [u32; 2])>>,
+    replacement_preserve_edit: Cell<bool>,
     warmed_for: Cell<Option<(TabId, u64, u32)>>,
     navigation_forward: Cell<bool>,
     held_viewer_arrow: Cell<Option<gdk::Key>>,
@@ -220,6 +222,8 @@ struct Workspace {
     histogram: RefCell<instruments::HistogramState>,
     image_smoothing: gtk::ToggleButton,
     preview_smoothing: Cell<bool>,
+    image_keep_view: gtk::ToggleButton,
+    keep_view: Cell<bool>,
     welcome_open: gtk::Button,
     recents_group: adw::Clamp,
     history_revision: Cell<Option<(TabId, Revision)>>,
@@ -369,11 +373,13 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     action_bar_start.set_transition_duration(180);
     action_bar_start.set_hhomogeneous(false);
     action_bar_start.set_vhomogeneous(false);
-    let empty_start = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    action_bar_start.add_named(&empty_start, Some("empty"));
+    let viewer_start = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let image_keep_view = gtk::ToggleButton::with_label("Keep zoom & pan");
+    viewer_start.append(&image_keep_view);
+    action_bar_start.add_named(&viewer_start, Some("viewer"));
     action_bar_start.add_named(&edit_actions, Some("edit"));
     action_bar_start.add_named(&comparison.back, Some("compare"));
-    action_bar_start.set_visible_child_name("empty");
+    action_bar_start.set_visible_child_name("viewer");
     let comparison_tools_revealer = gtk::Revealer::builder()
         .transition_type(gtk::RevealerTransitionType::Crossfade)
         .transition_duration(180)
@@ -1044,6 +1050,8 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         provisional,
         replacement_origin: RefCell::new(None),
         replacement_edge: Cell::new(None),
+        replacement_preserved_view: Cell::new(None),
+        replacement_preserve_edit: Cell::new(false),
         held_viewer_arrow: Cell::new(None),
         deferred_viewer_arrow: Cell::new(None),
         viewer_arrow_release_pending: Cell::new(None),
@@ -1108,6 +1116,8 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         histogram: RefCell::new(instruments::HistogramState::default()),
         image_smoothing,
         preview_smoothing: Cell::new(true),
+        image_keep_view,
+        keep_view: Cell::new(false),
         welcome_open: open,
         recents_group,
         inspector,
@@ -1699,6 +1709,7 @@ impl Workspace {
                 "histogram",
                 "properties",
                 "smoothing",
+                "keep-view",
                 "filmstrip",
             ]
             .contains(&a.id)
@@ -2134,7 +2145,7 @@ impl Workspace {
         } else if editing {
             "edit"
         } else {
-            "empty"
+            "viewer"
         });
         if comparing {
             self.comparison_tools_revealer.set_visible(true);

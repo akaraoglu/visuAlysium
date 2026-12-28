@@ -205,32 +205,58 @@ impl LinearTile {
         &self.samples[at..at + self.channels as usize]
     }
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            16 + self.width as usize * self.height as usize * self.channels as usize * 4,
-        );
-        bytes.extend_from_slice(b"VLYSTILE");
-        bytes.extend(1u16.to_le_bytes());
-        bytes.extend(self.width.to_le_bytes());
-        bytes.extend(self.height.to_le_bytes());
-        bytes.extend([self.channels, 1]);
-        for y in 0..self.height() {
-            for x in 0..self.width() {
-                for v in self.sample(x, y) {
-                    bytes.extend(v.to_le_bytes());
-                }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let c = self.channels as usize;
+        let row_samples = w * c;
+        let row_bytes = row_samples * 4;
+        let mut bytes = vec![0u8; 16 + row_bytes * h];
+        bytes[0..8].copy_from_slice(b"VLYSTILE");
+        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&self.width.to_le_bytes());
+        bytes[12..14].copy_from_slice(&self.height.to_le_bytes());
+        bytes[14] = self.channels;
+        bytes[15] = 1;
+        let mut offset = 16;
+        for y in 0..h {
+            let start = y * 256 * c;
+            let row = &self.samples[start..start + row_samples];
+            for (dst, &sample) in bytes[offset..offset + row_bytes]
+                .chunks_exact_mut(4)
+                .zip(row)
+            {
+                dst.copy_from_slice(&sample.to_le_bytes());
             }
+            offset += row_bytes;
         }
         bytes
     }
     pub fn decode(bytes: &[u8], limits: &ResourceLimits) -> Result<Self, CoreError> {
-        validate_tile_bytes(bytes)?;
-        let w = u16::from_le_bytes([bytes[10], bytes[11]]) as u32;
-        let h = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
-        let values: Vec<f32> = bytes[16..]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().expect("sample")))
-            .collect();
-        Self::with_channels(w, h, bytes[14], &values, limits)
+        let bad = || CoreError::StorageFailure(StorageError::Corrupt);
+        if bytes.len() < 16
+            || &bytes[..8] != b"VLYSTILE"
+            || bytes[8..10] != 1u16.to_le_bytes()
+            || bytes[15] != 1
+            || ![1, 4].contains(&bytes[14])
+        {
+            return Err(bad());
+        }
+        let w = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
+        let h = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+        let c = bytes[14] as usize;
+        if !(1..=256).contains(&w) || !(1..=256).contains(&h) || bytes.len() != 16 + w * h * c * 4 {
+            return Err(bad());
+        }
+        let sample_count = w * h * c;
+        let mut values = Vec::with_capacity(sample_count);
+        for (i, b) in bytes[16..].chunks_exact(4).enumerate() {
+            let v = f32::from_le_bytes(b.try_into().expect("sample"));
+            if !v.is_finite() || (i % c == c - 1 && !(0. ..=1.).contains(&v)) {
+                return Err(bad());
+            }
+            values.push(v);
+        }
+        Self::with_channels(w as u32, h as u32, bytes[14], &values, limits)
     }
     pub fn hash(&self) -> ContentHash {
         ContentHash::bytes(&self.encode())
@@ -1013,35 +1039,111 @@ pub fn stage_frame(
     blobs: &dyn BlobStore,
     cancel: &CancelToken,
 ) -> Result<SourceRecord, CoreError> {
-    let _scratch = blobs.resources().scratch.reserve(4 * 1_048_592)?;
-    let mut entries = Vec::new();
-    for y in 0..frame.height.div_ceil(256) {
-        for x in 0..frame.width.div_ceil(256) {
-            cancel.check()?;
-            let coord = TileCoord { x, y, mip: 0 };
-            let (w, h) = tile_extent(frame.width, frame.height, coord)?;
-            let mut valid = Vec::with_capacity(w as usize * h as usize * 4);
-            for row in 0..h {
-                let at = (((y * 256 + row) * frame.width + x * 256) * 4) as usize;
-                valid.extend_from_slice(&frame.pixels[at..at + w as usize * 4]);
+    let tiles_x = frame.width.div_ceil(256);
+    let tiles_y = frame.height.div_ceil(256);
+    let total_tiles = (tiles_x as usize)
+        .checked_mul(tiles_y as usize)
+        .ok_or(CoreError::SizeOverflow)?;
+    let workers = if total_tiles >= 8 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(total_tiles)
+    } else {
+        1
+    };
+    let scratch_bytes = workers
+        .checked_mul(1_048_592)
+        .and_then(|n| n.max(4 * 1_048_592).into())
+        .ok_or(CoreError::SizeOverflow)?;
+    let _scratch = blobs.resources().scratch.reserve(scratch_bytes)?;
+    let stage_one = |idx: usize, bytes: &mut Vec<u8>| -> Result<TileEntry, CoreError> {
+        cancel.check()?;
+        let x = (idx % tiles_x as usize) as u32;
+        let y = (idx / tiles_x as usize) as u32;
+        let coord = TileCoord { x, y, mip: 0 };
+        let (w, h) = tile_extent(frame.width, frame.height, coord)?;
+        let row_samples = w as usize * 4;
+        let row_bytes = row_samples * 4;
+        let byte_len = 16 + row_bytes * h as usize;
+        bytes.resize(byte_len, 0);
+        bytes[0..8].copy_from_slice(b"VLYSTILE");
+        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&(w as u16).to_le_bytes());
+        bytes[12..14].copy_from_slice(&(h as u16).to_le_bytes());
+        bytes[14] = 4;
+        bytes[15] = 1;
+        let mut offset = 16;
+        for row in 0..h {
+            let at = (((y * 256 + row) * frame.width + x * 256) * 4) as usize;
+            let slice = &frame.pixels[at..at + row_samples];
+            for (dst, &sample) in bytes[offset..offset + row_bytes]
+                .chunks_exact_mut(4)
+                .zip(slice)
+            {
+                dst.copy_from_slice(&sample.to_le_bytes());
             }
-            let tile = LinearTile::new(w, h, valid, &ResourceLimits::default())?;
-            let bytes = tile.encode();
-            let hash = blobs.put(
-                BlobKind::LinearPixels,
-                &mut Cursor::new(&bytes),
-                bytes.len() as u64,
-                cancel,
-            )?;
-            entries.push(TileEntry {
-                coord,
-                hash,
-                width: w as u16,
-                height: h as u16,
-                channels: 4,
-                byte_length: bytes.len() as u32,
-            });
+            offset += row_bytes;
         }
-    }
+        let hash = blobs.put(
+            BlobKind::LinearPixels,
+            &mut Cursor::new(bytes.as_slice()),
+            bytes.len() as u64,
+            cancel,
+        )?;
+        Ok(TileEntry {
+            coord,
+            hash,
+            width: w as u16,
+            height: h as u16,
+            channels: 4,
+            byte_length: bytes.len() as u32,
+        })
+    };
+    let entries = if workers <= 1 {
+        let mut bytes = Vec::with_capacity(1_048_592);
+        let mut entries = Vec::with_capacity(total_tiles);
+        for idx in 0..total_tiles {
+            entries.push(stage_one(idx, &mut bytes)?);
+        }
+        entries
+    } else {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let mut slots: Vec<Option<TileEntry>> = (0..total_tiles).map(|_| None).collect();
+        let results: Vec<Result<Vec<(usize, TileEntry)>, CoreError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut bytes = Vec::with_capacity(1_048_592);
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total_tiles {
+                                    break;
+                                }
+                                let entry = stage_one(idx, &mut bytes)?;
+                                local.push((idx, entry));
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("stage_frame worker panicked"))
+                    .collect()
+            });
+        for chunk in results {
+            for (idx, entry) in chunk? {
+                slots[idx] = Some(entry);
+            }
+        }
+        slots
+            .into_iter()
+            .map(|entry| entry.expect("staged tile"))
+            .collect()
+    };
     SourceRecord::new(original, frame.width, frame.height, 4, entries, provenance)
 }

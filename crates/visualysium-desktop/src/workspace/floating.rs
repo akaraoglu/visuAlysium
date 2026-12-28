@@ -37,6 +37,13 @@ impl Workspace {
         self.image_smoothing
             .set_tooltip_text(Some("Smooth preview interpolation"));
         toggle(&self.image_smoothing, "image-smoothing", "smoothing");
+        self.image_keep_view.add_css_class("flat");
+        self.image_keep_view.add_css_class("bar-toggle");
+        self.image_keep_view.set_widget_name("image-keep-view");
+        self.image_keep_view.set_focus_on_click(false);
+        self.image_keep_view.set_action_name(Some("win.keep-view"));
+        self.image_keep_view
+            .set_tooltip_text(Some("Keep current zoom and pan when switching photos"));
         self.compact_action_bar(self.client_width());
     }
 
@@ -383,6 +390,11 @@ impl Workspace {
                 self.update_instrument_actions();
                 return;
             }
+            "keep-view" => {
+                self.keep_view.set(!self.keep_view.get());
+                self.update_instrument_actions();
+                return;
+            }
             _ => unreachable!("unknown image instrument action"),
         }
         self.refresh_image_info();
@@ -396,6 +408,7 @@ impl Workspace {
                 "histogram" => self.image_info_checks().0,
                 "properties" => self.image_info_checks().1,
                 "smoothing" => self.preview_smoothing.get(),
+                "keep-view" => self.keep_view.get(),
                 _ => continue,
             };
             action.set_state(&state.to_variant());

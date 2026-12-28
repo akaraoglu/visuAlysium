@@ -75,6 +75,67 @@ extern "C" int vy_jpeg_read_rgb8(const unsigned char* bytes, std::size_t length,
  return read_jpeg<true>(bytes,length,width,height,scale,output,count,cancelled,token);
 }
 
+extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale,
+ unsigned int roi_x, unsigned int roi_y, unsigned int roi_width, unsigned int roi_height,
+ unsigned char* output, std::size_t count, Cancel cancelled, const void* token) noexcept {
+  if(!bytes || !length || !output || !width || !height || !roi_width || !roi_height ||
+     length > ULONG_MAX || (scale!=1 && scale!=2 && scale!=4 && scale!=8) || !cancelled)
+     return VY_INVALID;
+  const auto out_width=1+(width-1)/scale, out_height=1+(height-1)/scale;
+  if(roi_x >= out_width || roi_y >= out_height ||
+     roi_width > out_width - roi_x || roi_height > out_height - roi_y) return VY_INVALID;
+  if(SIZE_MAX/3/roi_width < roi_height ||
+     count != std::size_t(roi_width)*roi_height*3) return VY_INVALID;
+  jpeg_decompress_struct c{}; JpegError error{}; JpegProgress progress{};
+  c.err=jpeg_std_error(&error.base); error.base.error_exit=fail_jpeg; error.base.emit_message=warning_jpeg;
+  if(setjmp(error.jump)) { jpeg_destroy_decompress(&c); return -1; }
+  jpeg_create_decompress(&c); jpeg_mem_src(&c,bytes,length);
+  progress.base.progress_monitor=progress_jpeg; progress.cancelled=cancelled; progress.token=token; c.progress=&progress.base;
+  if(cancelled(token)) { jpeg_destroy_decompress(&c); return -3; }
+  jpeg_read_header(&c,TRUE);
+  if(c.image_width!=width || c.image_height!=height || c.data_precision!=8 ||
+     (c.num_components!=1 && c.num_components!=3) ||
+     (c.jpeg_color_space!=JCS_GRAYSCALE && c.jpeg_color_space!=JCS_RGB && c.jpeg_color_space!=JCS_YCbCr)) {
+     jpeg_destroy_decompress(&c); return -2;
+  }
+  c.mem->max_memory_to_use=LONG_MAX; c.out_color_space=JCS_RGB;
+  c.scale_num=1; c.scale_denom=scale;
+  jpeg_start_decompress(&c);
+  if(cancelled(token)) { jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -3; }
+  if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=3) {
+     jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -2;
+  }
+  const JDIMENSION pad_x = roi_x > 0 ? roi_x - 1 : 0;
+  const JDIMENSION pad_end = std::min<JDIMENSION>(out_width, roi_x + roi_width + 2);
+  JDIMENSION crop_x=pad_x, crop_w=pad_end - pad_x;
+  jpeg_crop_scanline(&c, &crop_x, &crop_w);
+  if(crop_x > roi_x || crop_x + crop_w < roi_x + roi_width || c.output_width != crop_w) {
+     jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -2;
+  }
+  if(roi_y > 0) {
+     const JDIMENSION skipped = jpeg_skip_scanlines(&c, roi_y);
+     if(cancelled(token)) { jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -3; }
+     if(skipped != roi_y || c.output_scanline != roi_y) {
+        jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -1;
+     }
+  }
+  const auto row=(*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,crop_w*3,1);
+  const std::size_t left_trim = std::size_t(roi_x - crop_x) * 3;
+  const std::size_t row_bytes = std::size_t(roi_width) * 3;
+  for(unsigned int dy=0; dy<roi_height; ++dy) {
+     if(cancelled(token)) { jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -3; }
+     if(jpeg_read_scanlines(&c, row, 1) != 1) {
+        jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -1;
+     }
+     std::memcpy(output + std::size_t(dy) * row_bytes, row[0] + left_trim, row_bytes);
+  }
+  if(c.output_scanline < out_height) jpeg_abort_decompress(&c);
+  else jpeg_finish_decompress(&c);
+  jpeg_destroy_decompress(&c);
+  return cancelled(token) ? -3 : 0;
+}
+
 struct BoundedDestination { jpeg_destination_mgr base; unsigned char* output; std::size_t capacity; };
 static void init_output(j_compress_ptr c) {
  auto d=reinterpret_cast<BoundedDestination*>(c->dest); d->base.next_output_byte=d->output; d->base.free_in_buffer=d->capacity;
