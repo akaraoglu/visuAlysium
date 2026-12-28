@@ -1,4 +1,5 @@
 /target/
+/dist/
 /results/
 /tests/acceptance/T042-evidence/
 /tests/acceptance/evidence/

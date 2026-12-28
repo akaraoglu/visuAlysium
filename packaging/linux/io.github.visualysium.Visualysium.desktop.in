@@ -7,5 +7,6 @@ Exec=visualysium %F
 Icon=io.github.visualysium.Visualysium
 Terminal=false
 Categories=Graphics;Photography;
+MimeType=image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;image/x-adobe-dng;image/x-canon-cr2;image/x-nikon-nef;image/x-sony-arw;image/x-fuji-raf;
 StartupWMClass=io.github.visualysium.Visualysium
 DBusActivatable=false
