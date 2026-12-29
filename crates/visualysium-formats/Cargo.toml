@@ -15,6 +15,11 @@ sha2 = { version = "=0.10.8", default-features = false }
 uuid = { version = "=1.16.0", features = ["v4", "serde"] }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 png = { version = "=0.18.1", features = ["zlib-rs"] }
+gif = "=0.14.2"
+jxl-oxide = "=0.12.6"
+zune-core = "=0.5.6"
+zune-jpegxl = "=0.5.5"
+resvg = { version = "=0.47.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"] }

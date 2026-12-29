@@ -11,7 +11,7 @@ pub enum RasterDepth {
     Sixteen,
 }
 impl RasterDepth {
-    fn bits(self) -> u32 {
+    pub(crate) fn bits(self) -> u32 {
         match self {
             Self::Eight => 8,
             Self::Sixteen => 16,
@@ -38,6 +38,28 @@ pub enum ExportFormat {
     Jpeg {
         space: RgbSpace,
         quality: u8,
+        matte: [f32; 3],
+    },
+    WebP {
+        space: RgbSpace,
+        quality: u8,
+        lossless: bool,
+        alpha: bool,
+        matte: [f32; 3],
+    },
+    Bmp {
+        space: RgbSpace,
+        alpha: bool,
+        matte: [f32; 3],
+    },
+    Gif {
+        space: RgbSpace,
+        matte: [f32; 3],
+    },
+    Jxl {
+        space: RgbSpace,
+        depth: RasterDepth,
+        alpha: bool,
         matte: [f32; 3],
     },
     ExrFloat,
@@ -184,14 +206,6 @@ fn export_file_inner(
             "file export requires StripAll; camera-field retention is unavailable",
         )
         .into());
-    }
-    if !matches!(
-        settings.format,
-        ExportFormat::Jpeg { .. } | ExportFormat::Png { .. } | ExportFormat::Tiff { .. }
-    ) {
-        return Err(
-            FormatError::Unsupported("file export supports JPEG, PNG and integer TIFF").into(),
-        );
     }
     let mut destination = destination(path)?;
     let lock = destination_lock(&destination)?;
@@ -417,6 +431,46 @@ pub fn export(
         ExportFormat::Tiff { .. } | ExportFormat::Png { .. } | ExportFormat::Jpeg { .. } => {
             encode_common(&tile, settings, cancel)?
         }
+        ExportFormat::WebP {
+            space,
+            quality,
+            lossless,
+            alpha,
+            matte,
+        } => crate::extra_formats::encode_webp(
+            &tile,
+            space,
+            quality,
+            lossless,
+            alpha,
+            matte,
+            &settings.limits,
+            cancel,
+        )?,
+        ExportFormat::Bmp {
+            space,
+            alpha,
+            matte,
+        } => {
+            crate::extra_formats::encode_bmp(&tile, space, alpha, matte, &settings.limits, cancel)?
+        }
+        ExportFormat::Gif { space, matte } => {
+            crate::extra_formats::encode_gif(&tile, space, matte, &settings.limits, cancel)?
+        }
+        ExportFormat::Jxl {
+            space,
+            depth,
+            alpha,
+            matte,
+        } => crate::extra_formats::encode_jxl(
+            &tile,
+            space,
+            depth,
+            alpha,
+            matte,
+            &settings.limits,
+            cancel,
+        )?,
         ExportFormat::Tiff16 { space } => {
             let mut samples = Vec::with_capacity(tile.pixels().len());
             for p in tile.pixels().chunks_exact(4) {

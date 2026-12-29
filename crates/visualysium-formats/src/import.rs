@@ -67,11 +67,22 @@ pub fn preview(
     let format = identify(&bytes)?;
     let (raster, dimensions) = match format {
         FormatId::Jpeg => crate::raster::decode_jpeg_preview(&bytes, limits, cancel, edge)?,
-        FormatId::Png | FormatId::Tiff16 => {
-            let raster = if format == FormatId::Png {
-                crate::raster::decode_png(&bytes, limits, cancel)?
-            } else {
-                crate::raster::decode_tiff(&bytes, limits, cancel)?
+        FormatId::Png
+        | FormatId::Tiff16
+        | FormatId::WebP
+        | FormatId::Bmp
+        | FormatId::Gif
+        | FormatId::Jxl
+        | FormatId::Svg => {
+            let raster = match format {
+                FormatId::Png => crate::raster::decode_png(&bytes, limits, cancel)?,
+                FormatId::Tiff16 => crate::raster::decode_tiff(&bytes, limits, cancel)?,
+                FormatId::WebP => crate::extra_formats::decode_webp_raster(&bytes, limits, cancel)?,
+                FormatId::Bmp => crate::extra_formats::decode_bmp_raster(&bytes, limits, cancel)?,
+                FormatId::Gif => crate::extra_formats::decode_gif_raster(&bytes, limits, cancel)?,
+                FormatId::Jxl => crate::extra_formats::decode_jxl_raster(&bytes, limits, cancel)?,
+                FormatId::Svg => crate::extra_formats::decode_svg_raster(&bytes, limits, cancel)?,
+                _ => unreachable!(),
             };
             let dimensions = [raster.width, raster.height];
             (raster, dimensions)
@@ -180,7 +191,57 @@ pub fn thumbnail_srgb8(
     }
     let (bytes, charge) = read_bounded(input, limits, cancel)?;
     let format = identify(&bytes)?;
-    let viewing = decode_viewing_bytes(&bytes, format, Some(edge), limits, cancel)?;
+    if matches!(format, FormatId::Exr | FormatId::Heif) {
+        let (frame, detail) = match format {
+            FormatId::Exr => {
+                let mut warnings = Vec::new();
+                let mut replaced = 0u64;
+                let (frame, _space, detail) = decode_exr_frame(
+                    &bytes,
+                    &ProfilePolicy::ExplicitDefaultSRgb,
+                    false,
+                    limits,
+                    cancel,
+                    &mut warnings,
+                    &mut replaced,
+                )?;
+                (frame, detail)
+            }
+            FormatId::Heif => {
+                let (frame, obs) = crate::heif::decode_cancel(&bytes, limits, cancel)?;
+                (frame, format!("HEIF/AVIF {}-bit", obs.depth))
+            }
+            _ => unreachable!(),
+        };
+        drop(bytes);
+        drop(charge);
+        let source_dimensions = [frame.width(), frame.height()];
+        let reduced = crate::raster::preview_frame(frame, edge, limits, cancel)?;
+        let dimensions = [reduced.width(), reduced.height()];
+        let size = limits.image_bytes(dimensions[0], dimensions[1], 4, 1)?;
+        let reservation = limits.resources().ui.reserve(size)?;
+        let mut rgba = Vec::with_capacity(size);
+        for row in reduced.pixels().chunks_exact(dimensions[0] as usize * 4) {
+            cancel.check()?;
+            for pixel in row.chunks_exact(4) {
+                rgba.extend(display_srgb8(
+                    from_working([pixel[0], pixel[1], pixel[2]], RgbSpace::LinearRec709),
+                    pixel[3],
+                ));
+            }
+        }
+        cancel.check()?;
+        return Ok(ThumbnailSrgb8 {
+            pixels: Srgb8Fit {
+                dimensions,
+                rgba,
+                reservation,
+            },
+            source_dimensions,
+            detail,
+        });
+    }
+    let viewing = decode_viewing_bytes(&bytes, format, Some(edge), true, limits, cancel)?;
     drop(bytes);
     drop(charge);
     let viewing = viewing.ok_or(FormatError::Unsupported("no bounded thumbnail route"))?;
@@ -471,13 +532,14 @@ pub fn decode_for_viewing(
     }
     let (bytes, _charge) = read_bounded(input, limits, cancel)?;
     let format = identify(&bytes)?;
-    decode_viewing_bytes(&bytes, format, fit_edge, limits, cancel)
+    decode_viewing_bytes(&bytes, format, fit_edge, false, limits, cancel)
 }
 
 fn decode_viewing_bytes(
     bytes: &[u8],
     format: FormatId,
     fit_edge: Option<u32>,
+    allow_svg_upscale: bool,
     limits: &ResourceLimits,
     cancel: &CancelToken,
 ) -> Result<Option<ViewingRaster>, FormatError> {
@@ -494,6 +556,36 @@ fn decode_viewing_bytes(
         FormatId::Tiff16 => {
             let (pixels, dimensions) =
                 crate::raster::decode_tiff_viewing(bytes, fit_edge, limits, cancel)?;
+            (pixels, Some(dimensions))
+        }
+        FormatId::WebP => {
+            let (pixels, dimensions) =
+                crate::extra_formats::decode_webp_viewing(bytes, limits, cancel)?;
+            (pixels, Some(dimensions))
+        }
+        FormatId::Bmp => {
+            let (pixels, dimensions) =
+                crate::extra_formats::decode_bmp_viewing(bytes, limits, cancel)?;
+            (pixels, Some(dimensions))
+        }
+        FormatId::Gif => {
+            let (pixels, dimensions) =
+                crate::extra_formats::decode_gif_viewing(bytes, limits, cancel)?;
+            (pixels, Some(dimensions))
+        }
+        FormatId::Jxl => {
+            let (pixels, dimensions) =
+                crate::extra_formats::decode_jxl_viewing(bytes, limits, cancel)?;
+            (pixels, Some(dimensions))
+        }
+        FormatId::Svg => {
+            let (pixels, dimensions) = crate::extra_formats::decode_svg_viewing(
+                bytes,
+                fit_edge,
+                allow_svg_upscale,
+                limits,
+                cancel,
+            )?;
             (pixels, Some(dimensions))
         }
         FormatId::Raw => {
@@ -533,6 +625,11 @@ pub enum FormatId {
     Png,
     /// Legacy family identifier, including the admitted common 8/16-bit TIFF cells.
     Tiff16,
+    WebP,
+    Bmp,
+    Gif,
+    Jxl,
+    Svg,
     Exr,
     Raw,
     Heif,
@@ -541,6 +638,25 @@ pub enum FormatId {
 pub struct FormatInfo {
     pub format: FormatId,
 }
+fn is_svg_magic(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let prefix = &bytes[..bytes.len().min(4096)];
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(pos) = lower.find("<svg") else {
+        return false;
+    };
+    matches!(
+        lower.as_bytes().get(pos + 4),
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    )
+}
 fn identify(bytes: &[u8]) -> Result<FormatId, FormatError> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Ok(FormatId::Jpeg)
@@ -548,12 +664,30 @@ fn identify(bytes: &[u8]) -> Result<FormatId, FormatError> {
         Ok(FormatId::Png)
     } else if bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
         Ok(FormatId::Exr)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Ok(FormatId::WebP)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Ok(FormatId::Gif)
+    } else if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        Ok(FormatId::Bmp)
+    } else if bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ])
+    {
+        Ok(FormatId::Jxl)
     } else if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
-        Ok(FormatId::Heif)
+        if &bytes[8..12] == b"jxl " {
+            Ok(FormatId::Jxl)
+        } else {
+            Ok(FormatId::Heif)
+        }
     } else if bytes.starts_with(b"FUJIFILM") || bytes.windows(5).take(512).any(|s| s == b"NIKON") {
         Ok(FormatId::Raw)
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         Ok(FormatId::Tiff16)
+    } else if is_svg_magic(bytes) {
+        Ok(FormatId::Svg)
     } else {
         Err(FormatError::Unsupported("input magic"))
     }
@@ -650,11 +784,34 @@ pub fn import(
             )?);
             (t,format!("libheif {:?}; YCbCr/range conversion by decoder, transfer decoded once; PQ reference white=203 nits; HLG scene reference=.75",o))
         }
-        FormatId::Tiff16 | FormatId::Png | FormatId::Jpeg => {
+        FormatId::Tiff16
+        | FormatId::Png
+        | FormatId::Jpeg
+        | FormatId::WebP
+        | FormatId::Bmp
+        | FormatId::Gif
+        | FormatId::Jxl
+        | FormatId::Svg => {
             let raster = match format {
                 FormatId::Tiff16 => crate::raster::decode_tiff(&bytes, &options.limits, cancel)?,
                 FormatId::Png => crate::raster::decode_png(&bytes, &options.limits, cancel)?,
-                _ => crate::raster::decode_jpeg(&bytes, &options.limits, cancel)?,
+                FormatId::Jpeg => crate::raster::decode_jpeg(&bytes, &options.limits, cancel)?,
+                FormatId::WebP => {
+                    crate::extra_formats::decode_webp_raster(&bytes, &options.limits, cancel)?
+                }
+                FormatId::Bmp => {
+                    crate::extra_formats::decode_bmp_raster(&bytes, &options.limits, cancel)?
+                }
+                FormatId::Gif => {
+                    crate::extra_formats::decode_gif_raster(&bytes, &options.limits, cancel)?
+                }
+                FormatId::Jxl => {
+                    crate::extra_formats::decode_jxl_raster(&bytes, &options.limits, cancel)?
+                }
+                FormatId::Svg => {
+                    crate::extra_formats::decode_svg_raster(&bytes, &options.limits, cancel)?
+                }
+                _ => unreachable!(),
             };
             let (tile, profile, detail) = crate::raster::normalize(
                 &raster,
@@ -667,122 +824,20 @@ pub fn import(
             (tile, detail)
         }
         FormatId::Exr => {
-            let _permit = options.limits.resources().decode.acquire_cancel(cancel)?;
-            if bytes.len() < 8 {
-                return Err(FormatError::InvalidData("EXR header"));
-            }
-            let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            if flags & (0x800 | 0x1000) != 0 {
-                return Err(FormatError::Unsupported("EXR deep or multipart"));
-            }
-            check_exr_metadata(&bytes[8..], &options.limits)?;
-            let meta = exr::meta::MetaData::read_from_buffered(Cursor::new(&bytes), true)
-                .map_err(|_| FormatError::InvalidData("EXR metadata"))?;
-            if meta.headers.len() != 1 || meta.headers[0].deep {
-                return Err(FormatError::Unsupported("EXR deep or multipart"));
-            }
-            let header = &meta.headers[0];
-            if header.channels.list.iter().any(|c| {
-                c.sample_type == SampleType::U32
-                    || c.sampling != Vec2(1, 1)
-                    || !["R", "G", "B", "A"].iter().any(|name| c.name == **name)
-            }) {
-                return Err(FormatError::Unsupported(
-                    "EXR requires unsampled HALF/FLOAT RGB(A) channels",
-                ));
-            }
-            let w =
-                u32::try_from(header.layer_size.width()).map_err(|_| CoreError::SizeOverflow)?;
-            let h =
-                u32::try_from(header.layer_size.height()).map_err(|_| CoreError::SizeOverflow)?;
-            options.limits.image_bytes(w, h, 4, 4)?;
-            let output_reservation = options
-                .limits
-                .resources()
-                .cpu
-                .reserve(options.limits.image_bytes(w, h, 4, 4)?)?;
-            let _native_reservation = options.limits.resources().scratch.reserve(
-                options
-                    .limits
-                    .image_bytes(w, h, 4, 4)?
-                    .checked_mul(3)
-                    .ok_or(CoreError::SizeOverflow)?,
+            let (frame, space, detail) = decode_exr_frame(
+                &bytes,
+                &options.profile_policy,
+                options.strict_nonfinite,
+                &options.limits,
+                cancel,
+                &mut warnings,
+                &mut replaced,
             )?;
-            let space = if let ProfilePolicy::Assign(s) = options.profile_policy {
-                s
-            } else if let Some(c) = header.shared_attributes.chromaticities {
-                let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-                if near(c.red.0, 0.708)
-                    && near(c.red.1, 0.292)
-                    && near(c.green.0, 0.170)
-                    && near(c.green.1, 0.797)
-                    && near(c.blue.0, 0.131)
-                    && near(c.blue.1, 0.046)
-                    && near(c.white.0, 0.3127)
-                    && near(c.white.1, 0.329)
-                {
-                    RgbSpace::LinearRec2020
-                } else if near(c.red.0, 0.64)
-                    && near(c.red.1, 0.33)
-                    && near(c.green.0, 0.30)
-                    && near(c.green.1, 0.60)
-                    && near(c.blue.0, 0.15)
-                    && near(c.blue.1, 0.06)
-                    && near(c.white.0, 0.3127)
-                    && near(c.white.1, 0.329)
-                {
-                    RgbSpace::LinearRec709
-                } else {
-                    return Err(FormatError::Unsupported(
-                        "EXR chromaticities require explicit assignment",
-                    ));
-                }
-            } else {
-                warnings.push("untagged EXR assumed linear Rec709".into());
-                RgbSpace::LinearRec709
-            };
-            let image = read()
-                .no_deep_data()
-                .largest_resolution_level()
-                .rgba_channels(
-                    |size, _| vec![[0.0f32; 4]; size.area()],
-                    move |pixels: &mut Vec<[f32; 4]>,
-                          position,
-                          (r, g, b, a): (f32, f32, f32, f32)| {
-                        pixels[position.y() * w as usize + position.x()] = [r, g, b, a];
-                    },
-                )
-                .first_valid_layer()
-                .all_attributes()
-                .non_parallel()
-                .pedantic()
-                .from_buffered(Cursor::new(&bytes))
-                .map_err(|_| FormatError::InvalidData("EXR pixel decode"))?;
             bound_profile = Some(crate::icc::rgb_profile_in(
                 space,
                 options.limits.resources(),
             )?);
-            let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
-            for mut p in image.layer_data.channel_data.pixels {
-                if !p[3].is_finite() || !(0.0..=1.0).contains(&p[3]) {
-                    return Err(FormatError::InvalidData("EXR alpha"));
-                }
-                for v in &mut p[..3] {
-                    if !v.is_finite() {
-                        if options.strict_nonfinite {
-                            return Err(FormatError::InvalidData("nonfinite RGB"));
-                        }
-                        *v = 0.0;
-                        replaced += 1;
-                    }
-                }
-                pixels.extend(to_working([p[0], p[1], p[2]], space));
-                pixels.push(p[3]);
-            }
-            (
-                LinearFrame::new(w, h, pixels, &options.limits)?.with_reservation(output_reservation)?,
-                format!("EXR FLOAT/HALF straight RGBA; {space:?}; finite signed/extended values retained"),
-            )
+            (frame, detail)
         }
     };
     cancel.check()?;
@@ -840,6 +895,124 @@ pub fn import(
             replaced_nonfinite: replaced,
         },
     })
+}
+
+fn decode_exr_frame(
+    bytes: &[u8],
+    profile_policy: &ProfilePolicy,
+    strict_nonfinite: bool,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+    warnings: &mut Vec<String>,
+    replaced: &mut u64,
+) -> Result<(LinearFrame, RgbSpace, String), FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    if bytes.len() < 8 {
+        return Err(FormatError::InvalidData("EXR header"));
+    }
+    let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if flags & (0x800 | 0x1000) != 0 {
+        return Err(FormatError::Unsupported("EXR deep or multipart"));
+    }
+    check_exr_metadata(&bytes[8..], limits)?;
+    let meta = exr::meta::MetaData::read_from_buffered(Cursor::new(bytes), true)
+        .map_err(|_| FormatError::InvalidData("EXR metadata"))?;
+    if meta.headers.len() != 1 || meta.headers[0].deep {
+        return Err(FormatError::Unsupported("EXR deep or multipart"));
+    }
+    let header = &meta.headers[0];
+    if header.channels.list.iter().any(|c| {
+        c.sample_type == SampleType::U32
+            || c.sampling != Vec2(1, 1)
+            || !["R", "G", "B", "A"].iter().any(|name| c.name == **name)
+    }) {
+        return Err(FormatError::Unsupported(
+            "EXR requires unsampled HALF/FLOAT RGB(A) channels",
+        ));
+    }
+    let w = u32::try_from(header.layer_size.width()).map_err(|_| CoreError::SizeOverflow)?;
+    let h = u32::try_from(header.layer_size.height()).map_err(|_| CoreError::SizeOverflow)?;
+    limits.image_bytes(w, h, 4, 4)?;
+    let output_reservation = limits
+        .resources()
+        .cpu
+        .reserve(limits.image_bytes(w, h, 4, 4)?)?;
+    let _native_reservation = limits.resources().scratch.reserve(
+        limits
+            .image_bytes(w, h, 4, 4)?
+            .checked_mul(3)
+            .ok_or(CoreError::SizeOverflow)?,
+    )?;
+    let space = if let ProfilePolicy::Assign(s) = *profile_policy {
+        s
+    } else if let Some(c) = header.shared_attributes.chromaticities {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        if near(c.red.0, 0.708)
+            && near(c.red.1, 0.292)
+            && near(c.green.0, 0.170)
+            && near(c.green.1, 0.797)
+            && near(c.blue.0, 0.131)
+            && near(c.blue.1, 0.046)
+            && near(c.white.0, 0.3127)
+            && near(c.white.1, 0.329)
+        {
+            RgbSpace::LinearRec2020
+        } else if near(c.red.0, 0.64)
+            && near(c.red.1, 0.33)
+            && near(c.green.0, 0.30)
+            && near(c.green.1, 0.60)
+            && near(c.blue.0, 0.15)
+            && near(c.blue.1, 0.06)
+            && near(c.white.0, 0.3127)
+            && near(c.white.1, 0.329)
+        {
+            RgbSpace::LinearRec709
+        } else {
+            return Err(FormatError::Unsupported(
+                "EXR chromaticities require explicit assignment",
+            ));
+        }
+    } else {
+        warnings.push("untagged EXR assumed linear Rec709".into());
+        RgbSpace::LinearRec709
+    };
+    let image = read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .rgba_channels(
+            |size, _| vec![[0.0f32; 4]; size.area()],
+            move |pixels: &mut Vec<[f32; 4]>, position, (r, g, b, a): (f32, f32, f32, f32)| {
+                pixels[position.y() * w as usize + position.x()] = [r, g, b, a];
+            },
+        )
+        .first_valid_layer()
+        .all_attributes()
+        .non_parallel()
+        .pedantic()
+        .from_buffered(Cursor::new(bytes))
+        .map_err(|_| FormatError::InvalidData("EXR pixel decode"))?;
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+    for mut p in image.layer_data.channel_data.pixels {
+        if !p[3].is_finite() || !(0.0..=1.0).contains(&p[3]) {
+            return Err(FormatError::InvalidData("EXR alpha"));
+        }
+        for v in &mut p[..3] {
+            if !v.is_finite() {
+                if strict_nonfinite {
+                    return Err(FormatError::InvalidData("nonfinite RGB"));
+                }
+                *v = 0.0;
+                *replaced += 1;
+            }
+        }
+        pixels.extend(to_working([p[0], p[1], p[2]], space));
+        pixels.push(p[3]);
+    }
+    Ok((
+        LinearFrame::new(w, h, pixels, limits)?.with_reservation(output_reservation)?,
+        space,
+        format!("EXR FLOAT/HALF straight RGBA; {space:?}; finite signed/extended values retained"),
+    ))
 }
 
 /// Preflight the single-part attribute framing without copying payloads. exr 1.73.0

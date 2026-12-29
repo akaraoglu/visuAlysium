@@ -8,6 +8,7 @@ pub enum NativeLibrary {
     Metadata,
     LittleCms,
     Tiff,
+    Webp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -104,11 +104,11 @@ impl Workspace {
             .build();
         let filter = gtk::FileFilter::new();
         filter.set_name(Some(
-            "Native .vlys · JPEG · PNG · TIFF · OpenEXR · RAW · HEIF",
+            "Native .vlys · JPEG · PNG · TIFF · WebP · BMP · GIF · JXL · SVG · OpenEXR · HEIF · RAW",
         ));
         for suffix in [
-            "vlys", "jpg", "jpeg", "png", "tif", "tiff", "exr", "nef", "raf", "heif", "heic",
-            "avif",
+            "vlys", "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "jxl", "svg", "exr",
+            "nef", "raf", "heif", "heic", "avif",
         ] {
             filter.add_suffix(suffix);
         }

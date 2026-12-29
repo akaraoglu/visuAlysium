@@ -40,4 +40,12 @@ int vy_metadata_version() noexcept;
 int vy_metadata_open(const unsigned char*, std::size_t) noexcept;
 int vy_lcms_version() noexcept;
 int vy_lcms_roundtrip() noexcept;
+int vy_webp_probe(const unsigned char*, std::size_t, unsigned int*, unsigned int*,
+    unsigned int*, std::size_t*) noexcept;
+int vy_webp_read_icc(const unsigned char*, std::size_t, unsigned char*, std::size_t,
+    std::size_t*) noexcept;
+int vy_webp_decode_rgba8(const unsigned char*, std::size_t, unsigned int, unsigned int,
+    unsigned char*, std::size_t) noexcept;
+int vy_webp_encode(const unsigned char*, unsigned int, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned char*, std::size_t, std::size_t*) noexcept;
 }

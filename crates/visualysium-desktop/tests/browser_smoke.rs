@@ -1959,7 +1959,7 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     )
     .unwrap();
     std::fs::copy(directory.join("a.jpg"), preview_directory.join("b.jpg")).unwrap();
-    assert!(visualysium_desktop::browser::thumbnail_route(&exr).is_err());
+    assert!(visualysium_desktop::browser::thumbnail_route(&exr).is_ok());
     xdotool(&["key", "ctrl+l"]);
     until("Ctrl+L swaps breadcrumbs for the full path", || {
         location.is_mapped() && location.selection_bounds().is_some()
@@ -1973,10 +1973,9 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
     });
     {
         selection.select_item(0, true);
-        assert_eq!(preview.tooltip_text().as_deref(), Some("a.exr"));
-        assert!(preview.paintable().is_none());
-        assert!(preview_empty.text().contains("Preview unavailable"));
-        assert!(!preview.is_focusable());
+        until("EXR preview renders in Browser", || {
+            preview.tooltip_text().as_deref() == Some("a.exr") && preview.paintable().is_some()
+        });
         assert_eq!(tabs(&window), 0, "EXR selection creates no document");
         assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
         selection.select_item(1, false);
@@ -1986,24 +1985,19 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
             Some("a.exr"),
             "a later thumbnail-capable selection must not replace the first supported image"
         );
-        assert!(preview.paintable().is_none());
         assert_eq!(tabs(&window), 0, "mixed selection creates no document");
-        assert!(!preview.is_focusable());
         selection.select_item(1, true);
         assert!(preview.is_focusable());
         assert!(preview.grab_focus());
         assert!(preview.has_focus());
         grid.emit_by_name::<()>("activate", &[&0u32]);
-        until(
-            "unsupported EXR preview does not prevent opening from the grid",
-            || {
-                activated.is_mapped()
-                    && activated
-                        .texture()
-                        .is_some_and(|t| (t.width(), t.height()) == (8, 4))
-                    && tabs(&window) == 1
-            },
-        );
+        until("EXR opens cleanly from the grid", || {
+            activated.is_mapped()
+                && activated
+                    .texture()
+                    .is_some_and(|t| (t.width(), t.height()) == (8, 4))
+                && tabs(&window) == 1
+        });
         assert!(labels(&window).iter().any(|label| label == "a.exr"));
         assert!(!labels(&window).iter().any(|s| s.contains("Unsaved")));
         activate(&window, "close");

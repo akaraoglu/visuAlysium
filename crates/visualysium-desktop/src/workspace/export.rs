@@ -17,6 +17,7 @@ struct Controls {
     format: gtk::DropDown,
     depth: gtk::DropDown,
     quality: stepper::CenteredStepper,
+    lossless: gtk::CheckButton,
     alpha: gtk::DropDown,
     matte: gtk::ColorDialogButton,
     matte_confirm: gtk::CheckButton,
@@ -25,8 +26,9 @@ struct Controls {
 }
 impl Controls {
     fn selected(&self) -> Result<(PathBuf, ExportSettings), String> {
-        if self.format.selected() > 2 {
-            return Err("Choose JPEG, PNG or TIFF.".into());
+        let idx = self.format.selected();
+        if idx > 9 {
+            return Err("Choose a supported export format.".into());
         }
         if self.policy.selected() == 2 && !self.replace.is_active() {
             return Err("Enable Ask before replacing to review the destination.".into());
@@ -47,42 +49,88 @@ impl Controls {
             1 => RasterDepth::Sixteen,
             _ => return Err("Choose 8-bit or 16-bit output.".into()),
         };
-        let format = if self.format.selected() == 0 {
-            if self.quality.has_css_class("error") {
-                return Err("Enter a JPEG quality from 1 to 100.".into());
-            }
-            if self.depth.selected() != 0 || !self.matte_confirm.is_active() {
-                return Err("Confirm the JPEG matte before exporting.".into());
-            }
+        let matte_rgb = || -> Result<[f32; 3], String> {
             let rgba = self.matte.rgba();
             if rgba.alpha() != 1. {
-                return Err("JPEG requires an opaque matte.".into());
+                return Err("Background colour must be opaque.".into());
             }
-            ExportFormat::Jpeg {
-                space: RgbSpace::Srgb,
-                quality: self.quality.value_as_int() as u8,
-                matte: to_working([rgba.red(), rgba.green(), rgba.blue()], RgbSpace::Srgb),
-            }
-        } else {
+            Ok(to_working(
+                [rgba.red(), rgba.green(), rgba.blue()],
+                RgbSpace::Srgb,
+            ))
+        };
+        let alpha_selected = || -> Result<bool, String> {
             if self.alpha.selected() > 1 {
                 return Err("Choose Preserve alpha or RGB for an opaque source.".into());
             }
-            let alpha = self.alpha.selected() == 0;
-            if self.format.selected() == 1 {
-                ExportFormat::Png {
-                    space: RgbSpace::Srgb,
-                    depth,
-                    alpha,
+            Ok(self.alpha.selected() == 0)
+        };
+        let format = match idx {
+            0 => {
+                if self.quality.has_css_class("error") {
+                    return Err("Enter a JPEG quality from 1 to 100.".into());
                 }
-            } else {
-                ExportFormat::Tiff {
+                if self.depth.selected() != 0 || !self.matte_confirm.is_active() {
+                    return Err("Confirm the JPEG matte before exporting.".into());
+                }
+                ExportFormat::Jpeg {
                     space: RgbSpace::Srgb,
-                    depth,
-                    alpha,
+                    quality: self.quality.value_as_int() as u8,
+                    matte: matte_rgb()?,
                 }
             }
+            1 => ExportFormat::Png {
+                space: RgbSpace::Srgb,
+                depth,
+                alpha: alpha_selected()?,
+            },
+            2 => ExportFormat::Tiff {
+                space: RgbSpace::Srgb,
+                depth,
+                alpha: alpha_selected()?,
+            },
+            3 => {
+                let lossless = self.lossless.is_active();
+                if !lossless && self.quality.has_css_class("error") {
+                    return Err("Enter a WebP quality from 1 to 100.".into());
+                }
+                ExportFormat::WebP {
+                    space: RgbSpace::Srgb,
+                    quality: self.quality.value_as_int() as u8,
+                    lossless,
+                    alpha: alpha_selected()?,
+                    matte: matte_rgb()?,
+                }
+            }
+            4 => ExportFormat::Bmp {
+                space: RgbSpace::Srgb,
+                alpha: alpha_selected()?,
+                matte: matte_rgb()?,
+            },
+            5 => ExportFormat::Gif {
+                space: RgbSpace::Srgb,
+                matte: matte_rgb()?,
+            },
+            6 => ExportFormat::Jxl {
+                space: RgbSpace::Srgb,
+                depth,
+                alpha: alpha_selected()?,
+                matte: matte_rgb()?,
+            },
+            7 => ExportFormat::ExrFloat,
+            8 => ExportFormat::Heif {
+                av1: false,
+                depth: if self.depth.selected() == 0 { 8 } else { 10 },
+            },
+            9 => ExportFormat::Heif {
+                av1: true,
+                depth: if self.depth.selected() == 0 { 8 } else { 10 },
+            },
+            _ => unreachable!(),
         };
-        let ext = ["jpg", "png", "tiff"][self.format.selected() as usize];
+        let ext = [
+            "jpg", "png", "tiff", "webp", "bmp", "gif", "jxl", "exr", "heif", "avif",
+        ][idx as usize];
         Ok((
             folder.join(format!("{name}.{ext}")),
             ExportSettings {
@@ -300,7 +348,18 @@ impl Workspace {
         let format = choice(
             &format_fields,
             "Format",
-            &["JPEG (.jpg)", "PNG (.png)", "TIFF (.tiff)"],
+            &[
+                "JPEG (.jpg)",
+                "PNG (.png)",
+                "TIFF (.tiff)",
+                "WebP (.webp)",
+                "BMP (.bmp)",
+                "GIF (.gif)",
+                "JPEG XL (.jxl)",
+                "OpenEXR (.exr)",
+                "HEIF (.heif)",
+                "AVIF (.avif)",
+            ],
         );
         format.set_widget_name("export-format");
         format.set_selected(1);
@@ -308,7 +367,9 @@ impl Workspace {
         depth.set_widget_name("export-depth");
         depth.set_selected(1);
         fields.append(&format_row);
-        let quality = number(&fields, "JPEG quality", 1., 100., 90., 1.);
+        let quality = number(&fields, "Quality", 1., 100., 90., 1.);
+        let lossless = check(&fields, "Lossless WebP", false);
+        lossless.set_widget_name("export-lossless");
         let alpha = choice(
             &fields,
             "Alpha",
@@ -321,7 +382,7 @@ impl Workspace {
         ));
         matte.update_property(&[gtk::accessible::Property::Label("Background colour")]);
         matte.set_rgba(&gdk::RGBA::WHITE);
-        matte.set_tooltip_text(Some("Opaque sRGB matte for JPEG"));
+        matte.set_tooltip_text(Some("Opaque sRGB matte when flattening transparency"));
         fields.append(&matte);
         let matte_note = body("Transparent areas use this colour.");
         fields.append(&matte_note);
@@ -337,7 +398,7 @@ impl Workspace {
         details.set_widget_name("export-details");
         let diagnostics = gtk::Box::new(gtk::Orientation::Vertical, 6);
         diagnostics.append(&body("Export doesn’t save the project."));
-        diagnostics.append(&body("Full-resolution committed capture; fixed sRGB SDR, Clip at 0 EV, StripAll descriptive metadata, embedded output ICC, format-default compression. JPEG: 8-bit RGB, 4:4:4."));
+        diagnostics.append(&body("Full-resolution committed capture; StripAll descriptive metadata; sRGB SDR for integer formats, linear Rec.2020 float for OpenEXR, HDR-capable 8/10-bit for HEIF/AVIF."));
         let identity = body("");
         identity.set_widget_name("export-identity");
         diagnostics.append(&identity);
@@ -379,41 +440,64 @@ impl Workspace {
             format: format.clone(),
             depth: depth.clone(),
             quality: quality.clone(),
+            lossless: lossless.clone(),
             alpha: alpha.clone(),
             matte: matte.clone(),
             matte_confirm: matte_confirm.clone(),
             policy: policy.clone(),
             replace,
         };
-        let update_format = {
+        let sync_visibility = {
+            let format = format.clone();
             let depth = depth.clone();
             let quality = quality.clone();
+            let lossless = lossless.clone();
             let alpha = alpha.clone();
             let matte = matte.clone();
             let confirm = matte_confirm.clone();
-            move |f: &gtk::DropDown| {
-                let jpeg = f.selected() == 0;
-                if jpeg {
+            let matte_note = matte_note.clone();
+            Rc::new(move || {
+                let idx = format.selected();
+                let jpeg = idx == 0;
+                let webp = idx == 3;
+                let has_depth = matches!(idx, 1 | 2 | 6 | 8 | 9);
+                let has_quality = jpeg || (webp && !lossless.is_active());
+                let has_alpha = matches!(idx, 1 | 2 | 3 | 4 | 6);
+                let needs_matte =
+                    jpeg || idx == 5 || (matches!(idx, 3 | 4 | 6) && alpha.selected() == 1);
+                if !has_depth {
                     depth.set_selected(0);
                 }
-                depth.set_sensitive(!jpeg);
+                depth.set_sensitive(has_depth);
                 if let Some(row) = quality.root().parent() {
-                    row.set_visible(jpeg);
+                    row.set_visible(has_quality);
                 }
-                alpha.set_visible(!jpeg);
+                lossless.set_visible(webp);
+                alpha.set_visible(has_alpha);
                 if let Some(label) = alpha.prev_sibling() {
-                    label.set_visible(!jpeg);
+                    label.set_visible(has_alpha);
                 }
-                matte.set_visible(jpeg);
+                matte.set_visible(needs_matte);
                 if let Some(label) = matte.prev_sibling() {
-                    label.set_visible(jpeg);
+                    label.set_visible(needs_matte);
                 }
                 confirm.set_visible(jpeg);
-                matte_note.set_visible(jpeg);
-            }
+                matte_note.set_visible(needs_matte);
+            })
         };
-        update_format(&format);
-        format.connect_selected_notify(update_format);
+        sync_visibility();
+        {
+            let sync = sync_visibility.clone();
+            format.connect_selected_notify(move |_| sync());
+        }
+        {
+            let sync = sync_visibility.clone();
+            alpha.connect_selected_notify(move |_| sync());
+        }
+        {
+            let sync = sync_visibility.clone();
+            lossless.connect_toggled(move |_| sync());
+        }
         let weak = Rc::downgrade(self);
         let visible = dialog.downgrade();
         cancel.connect_clicked(move |_| {
@@ -580,18 +664,56 @@ impl Workspace {
                 } else {
                     ""
                 };
-                let format = match controls.format.selected() {
-                    0 => "JPEG",
-                    1 => "PNG",
-                    _ => "TIFF",
-                };
-                let bits = if controls.depth.selected() == 0 {
-                    8
-                } else {
-                    16
+                let spec = match controls.format.selected() {
+                    0 => "JPEG · 8-bit · embedded sRGB",
+                    1 => {
+                        if controls.depth.selected() == 0 {
+                            "PNG · 8-bit · embedded sRGB"
+                        } else {
+                            "PNG · 16-bit · embedded sRGB"
+                        }
+                    }
+                    2 => {
+                        if controls.depth.selected() == 0 {
+                            "TIFF · 8-bit · embedded sRGB"
+                        } else {
+                            "TIFF · 16-bit · embedded sRGB"
+                        }
+                    }
+                    3 => {
+                        if controls.lossless.is_active() {
+                            "WebP · Lossless · 8-bit sRGB"
+                        } else {
+                            "WebP · 8-bit sRGB"
+                        }
+                    }
+                    4 => "BMP · 8-bit sRGB",
+                    5 => "GIF · 8-bit 256-colour palette",
+                    6 => {
+                        if controls.depth.selected() == 0 {
+                            "JPEG XL · Lossless · 8-bit sRGB"
+                        } else {
+                            "JPEG XL · Lossless · 16-bit sRGB"
+                        }
+                    }
+                    7 => "OpenEXR · 32-bit float · linear Rec.2020",
+                    8 => {
+                        if controls.depth.selected() == 0 {
+                            "HEIF · 8-bit HEVC"
+                        } else {
+                            "HEIF · 10-bit HEVC"
+                        }
+                    }
+                    _ => {
+                        if controls.depth.selected() == 0 {
+                            "AVIF · 8-bit AV1"
+                        } else {
+                            "AVIF · 10-bit AV1"
+                        }
+                    }
                 };
                 summary.set_text(&format!(
-                    "{}\n{format} · {bits}-bit · Full resolution · embedded sRGB{collision}",
+                    "{}\n{spec} · Full resolution{collision}",
                     path.display()
                 ));
             }

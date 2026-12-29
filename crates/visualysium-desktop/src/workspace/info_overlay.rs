@@ -128,6 +128,8 @@ pub(super) fn short_format_from_path(path: &Path) -> Option<String> {
         "avif" => "AVIF",
         "bmp" => "BMP",
         "gif" => "GIF",
+        "jxl" => "JXL",
+        "svg" => "SVG",
         "exr" => "EXR",
         "vlys" => "VLYS",
         other if !other.is_empty() && other.len() <= 6 => return Some(other.to_ascii_uppercase()),

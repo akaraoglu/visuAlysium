@@ -30,6 +30,8 @@ fn main() {
         "lcms2 >= 2.14",
         "libtiff-4 >= 4.5",
         "libjpeg >= 2.1",
+        "libwebp >= 1.3",
+        "libwebpdemux >= 1.3",
     ];
     output(Command::new("pkg-config").arg("--exists").args(libraries));
     let flags = output(Command::new("pkg-config").arg("--cflags").args(libraries));
@@ -58,6 +60,7 @@ fn main() {
         "metadata_bridge",
         "tiff_bridge",
         "jpeg_bridge",
+        "webp_bridge",
     ] {
         let object = out.join(format!("{name}.o"));
         let mut compiler = Command::new(env::var_os("CXX").unwrap_or_else(|| "c++".into()));

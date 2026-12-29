@@ -552,7 +552,8 @@ pub(crate) fn supports(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
             [
-                "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "nef", "raf",
+                "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "webp", "bmp", "gif", "jxl",
+                "svg", "nef", "raf",
             ]
             .iter()
             .any(|supported| ext.eq_ignore_ascii_case(supported))

@@ -2267,6 +2267,25 @@ fn oriented_srgb16_sampler(raster: &Raster) -> impl Fn(usize, usize) -> [f32; 4]
 }
 
 impl CompactSrgb8 {
+    pub(crate) fn from_rgba8(
+        dimensions: [u32; 2],
+        samples: Vec<u8>,
+        charge: limits::Reservation,
+    ) -> Result<Self, FormatError> {
+        let expected = (dimensions[0] as usize)
+            .checked_mul(dimensions[1] as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(CoreError::SizeOverflow)?;
+        if samples.len() != expected {
+            return Err(FormatError::InvalidData("sRGB8 sample length mismatch"));
+        }
+        Ok(Self {
+            dimensions,
+            channels: 4,
+            samples: owned(samples, charge)?,
+        })
+    }
+
     fn oriented(
         self,
         orientation: u32,

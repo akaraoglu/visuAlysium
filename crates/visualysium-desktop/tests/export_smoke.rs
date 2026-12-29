@@ -299,7 +299,7 @@ fn real_export_controls_queue_common_files_and_keep_receipt_after_source_close()
             .model()
             .unwrap()
             .n_items(),
-        3
+        10
     );
     assert_eq!(
         named::<gtk::DropDown>(&validation_dialog, "export-depth")

@@ -3,6 +3,7 @@
 
 pub mod error;
 pub use error::{FormatError, NativeLibrary};
+mod extra_formats;
 pub mod native;
 mod raster;
 pub mod recovery;

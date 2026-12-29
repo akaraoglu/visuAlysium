@@ -304,8 +304,8 @@ pub(crate) fn image_candidate(entry: &Entry) -> bool {
             .and_then(|s| s.to_str())
             .is_some_and(|ext| {
                 [
-                    "vlys", "jpg", "jpeg", "png", "tif", "tiff", "exr", "nef", "raf", "heif",
-                    "heic", "avif",
+                    "vlys", "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "jxl",
+                    "svg", "exr", "nef", "raf", "heif", "heic", "avif",
                 ]
                 .iter()
                 .any(|candidate| ext.eq_ignore_ascii_case(candidate))
@@ -317,9 +317,12 @@ pub fn thumbnail_route(path: &Path) -> Result<(), String> {
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| {
-            ["jpg", "jpeg", "png", "tif", "tiff", "vlys", "raf", "nef"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+            [
+                "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "jxl", "svg", "exr",
+                "heif", "heic", "avif", "vlys", "raf", "nef",
+            ]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
     {
         Ok(())
@@ -382,6 +385,21 @@ mod tests {
         assert!(adjacent(&sorted, Path::new("outside.jpg"), true).is_none());
         assert_eq!(ordered(&entries, "a", "JPG", Sort::Name, true).len(), 1);
         assert!(thumbnail_route(Path::new("photo.NEF")).is_ok());
+        for ext in [
+            "webp", "BMP", "gif", "JXL", "svg", "exr", "heif", "heic", "avif",
+        ] {
+            let name = format!("sample.{ext}");
+            assert!(
+                image_candidate(&entry(&name, 10)),
+                "{name} should be an image candidate"
+            );
+            assert!(
+                thumbnail_route(Path::new(&name)).is_ok(),
+                "{name} should have a thumbnail route"
+            );
+        }
+        assert!(!image_candidate(&entry("notes.txt", 10)));
+        assert!(thumbnail_route(Path::new("notes.txt")).is_err());
         assert_eq!(
             selection_positions(&sorted, &[PathBuf::from("b.jpg"), "filtered.png".into()]),
             [1]
