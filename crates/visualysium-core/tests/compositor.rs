@@ -627,7 +627,7 @@ fn every_valid_adjustment_operation_runs_with_outer_alpha_restoration() {
         operations: Vec<Op>,
     }
     let fixture: Fixture = serde_json::from_str(include_str!(
-        "../../../results/T013-evidence/operations-v1.json"
+        "../../../fixtures/native/operations-v1.json"
     ))
     .unwrap();
     let data = vec![0.1, 0.2, 0.3, 0.25, 0.4, 0.2, 0.1, 0.5, 0.3, 0.5, 0.7, 1.];

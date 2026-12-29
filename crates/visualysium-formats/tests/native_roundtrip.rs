@@ -451,7 +451,7 @@ fn versioned_fixture_preserves_all_operations_blends_and_all_four_current_layer_
         blends: Vec<BlendMode>,
     }
     let fixture: Fixture = serde_json::from_str(include_str!(
-        "../../../results/T013-evidence/operations-v1.json"
+        "../../../fixtures/native/operations-v1.json"
     ))
     .unwrap();
     assert_eq!(fixture.schema, "visualysium-operation-fixture-1");
@@ -631,7 +631,7 @@ fn versioned_fixture_preserves_all_operations_blends_and_all_four_current_layer_
 fn reads_independently_authored_v1_container_and_hash_vectors() {
     use std::io::Write;
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../results/T013-evidence/independent-v1.json"
+        "../../../fixtures/native/independent-v1.json"
     ))
     .unwrap();
     let decode = |key: &str| {
@@ -1006,7 +1006,7 @@ fn actual_current_all_operation_and_blend_variants_preserve_exact_roots_and_undo
         blends: Vec<BlendMode>,
     }
     let fixture: Fixture = serde_json::from_str(include_str!(
-        "../../../results/T013-evidence/operations-v1.json"
+        "../../../fixtures/native/operations-v1.json"
     ))
     .unwrap();
     let dir = Temp::new();

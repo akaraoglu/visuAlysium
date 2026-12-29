@@ -1413,7 +1413,7 @@ fn native_browse_input_open_stale_and_close() {
     let evidence_dir = repo
         .join("tests/acceptance/T042-evidence/att002")
         .join(format!("native-{unique}"));
-    fs::create_dir(&evidence_dir).expect("T042 evidence parent exists");
+    fs::create_dir_all(&evidence_dir).expect("create evidence dir");
     let mut evidence = Evidence {
         path: evidence_dir.join("observations.json"),
         data: json!({

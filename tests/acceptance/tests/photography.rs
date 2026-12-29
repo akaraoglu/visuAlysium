@@ -1521,7 +1521,7 @@ native_cases! {
 }
 #[test]
 fn prior_unavailable_v1_is_read_verbatim_and_resaved_with_independent_png() {
-    let prior = root().join("results/T015-evidence/pre-t015-brightness-unavailable-v1.vlys");
+    let prior = root().join("fixtures/native/pre-t015-brightness-unavailable-v1.vlys");
     let bytes = std::fs::read(&prior).unwrap();
     assert_eq!(bytes.len(), 4915);
     assert_eq!(
