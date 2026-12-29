@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>visuAlysium — Blazing-Fast Native Linux Photo Browser, Viewer &amp; 32-Bit Editor</title>
+  <meta name="description" content="Native Rust, GTK 4, and Vulkan photo browser, 50–100 MP image viewer, A/B comparator, and 32-bit float linear Rec.2020 non-destructive editor for Linux. Free and open source under GPL-3.0-only.">
+  <meta name="theme-color" content="#07090d">
+  <meta property="og:title" content="visuAlysium — Blazing-Fast Native Linux Photo Workstation">
+  <meta property="og:description" content="Browse massive folders effortlessly, compare up to 4 frames side by side, and edit in 32-bit float linear Rec.2020. Pure Rust &amp; GTK 4 (5.4 MiB). Open source under GPL-3.0-only.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://akaraoglu.github.io/visualysium_rust/">
+  <meta property="og:image" content="https://akaraoglu.github.io/visualysium_rust/screenshots/viewer.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <!-- Floating Glass Navigation -->
+  <header class="nav-wrap">
+    <nav class="nav" aria-label="Primary">
+      <a class="brand" href="#top">
+        <img src="assets/icon.png" alt="" width="28" height="28">
+        <span>visu<strong>Alysium</strong></span>
+      </a>
+      <div class="nav-links">
+        <a href="#speed">Speed</a>
+        <a href="#workspaces">Workspaces</a>
+        <a href="#formats">Formats</a>
+        <a href="#open-source">Open Source</a>
+        <a href="#install">Install</a>
+      </div>
+      <div class="nav-actions">
+        <a class="btn-ghost" href="https://github.com/akaraoglu/visualysium_rust">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.438 9.8 8.205 11.387.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.84 1.236 1.84 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.467-1.332-5.467-5.93 0-1.31.468-2.382 1.236-3.222-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.3 1.23a11.52 11.52 0 0 1 3.003-.404c1.02.005 2.047.138 3.006.404 2.29-1.552 3.297-1.23 3.297-1.23.653 1.652.242 2.873.118 3.176.77.84 1.235 1.912 1.235 3.222 0 4.61-2.807 5.625-5.479 5.921.43.372.823 1.102.823 2.222 0 1.606-.014 2.898-.014 3.293 0 .322.216.694.825.576C20.565 21.796 24 17.298 24 12c0-6.63-5.37-12-12-12z"/></svg>
+          GitHub
+        </a>
+        <a class="btn-primary btn-sm" href="https://github.com/akaraoglu/visualysium_rust/releases/download/v0.3.0/visualysium_0.3.0_amd64.deb">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Atmospheric Photographic Hero + Auto-Advancing Showcase Slideshow -->
+    <section class="hero">
+      <div class="hero-backdrop" aria-hidden="true">
+        <img src="assets/hero-bg.jpg" alt="" class="hero-bg-img">
+        <div class="hero-scrim"></div>
+        <div class="hero-aurora"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <a class="eyebrow-pill" href="https://github.com/akaraoglu/visualysium_rust/releases/tag/v0.3.0">
+          <span class="dot"></span>
+          <span>v0.3.0 Released</span>
+          <span class="pill-sep">·</span>
+          <span>Rust + GTK 4 + Vulkan</span>
+          <span class="pill-sep">·</span>
+          <span>Open Source GPL-3.0</span>
+        </a>
+
+        <h1 class="hero-title">
+          See photos at the<br>
+          <span class="gradient-text">speed of thought.</span>
+        </h1>
+
+        <p class="hero-lead">
+          A native Linux photo browser, 50–100&nbsp;MP viewer, 4-pane A/B comparator, and 32-bit float linear Rec.2020 editor — built from scratch in Rust in a single 5.4&nbsp;MiB package.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn-primary btn-lg" href="https://github.com/akaraoglu/visualysium_rust/releases/download/v0.3.0/visualysium_0.3.0_amd64.deb">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Download v0.3.0 (.deb · 5.4 MiB)
+          </a>
+          <a class="btn-glass btn-lg" href="https://github.com/akaraoglu/visualysium_rust">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.438 9.8 8.205 11.387.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.84 1.236 1.84 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.467-1.332-5.467-5.93 0-1.31.468-2.382 1.236-3.222-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.3 1.23a11.52 11.52 0 0 1 3.003-.404c1.02.005 2.047.138 3.006.404 2.29-1.552 3.297-1.23 3.297-1.23.653 1.652.242 2.873.118 3.176.77.84 1.235 1.912 1.235 3.222 0 4.61-2.807 5.625-5.479 5.921.43.372.823 1.102.823 2.222 0 1.606-.014 2.898-.014 3.293 0 .322.216.694.825.576C20.565 21.796 24 17.298 24 12c0-6.63-5.37-12-12-12z"/></svg>
+            View Code on GitHub
+          </a>
+        </div>
+
+        <p class="hero-meta">
+          Ubuntu 24.04 LTS &amp; 26.04 (amd64) &nbsp;·&nbsp; Wayland &amp; X11 &nbsp;·&nbsp; Zero Electron &nbsp;·&nbsp; No Background Daemon &nbsp;·&nbsp; Zero Telemetry
+        </p>
+
+        <!-- Auto-Advancing Interactive Hero Slideshow -->
+        <div class="slideshow-shell" id="hero-slideshow" aria-label="visuAlysium workspace slideshow">
+          <div class="slideshow-glow" aria-hidden="true"></div>
+          <div class="slideshow-frame">
+            <div class="slides-stage">
+              <figure class="slide is-active" data-slide="0">
+                <img src="screenshots/viewer.png" alt="visuAlysium Image Viewer displaying Mount Fuji at sunset with live RGB histogram and filmstrip">
+              </figure>
+              <figure class="slide" data-slide="1">
+                <img src="screenshots/compare.png" alt="visuAlysium Side-by-Side A/B Comparison comparing warm sunset and cool twilight Mount Fuji grades">
+              </figure>
+              <figure class="slide" data-slide="2">
+                <img src="screenshots/editor.png" alt="visuAlysium 32-bit float Photo Editor with Lofoten Aurora and tone controls">
+              </figure>
+              <figure class="slide" data-slide="3">
+                <img src="screenshots/browser.png" alt="visuAlysium Fast Browser showing real photographs with Favorites, Folders, and live Preview">
+              </figure>
+
+              <button class="slide-arrow prev" type="button" aria-label="Previous workspace screenshot">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button class="slide-arrow next" type="button" aria-label="Next workspace screenshot">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
+
+            <div class="slide-caption-bar">
+              <span class="live-badge"><span class="live-dot"></span>Live Tour</span>
+              <p class="slide-caption" id="slide-caption">
+                <strong>Image Viewer</strong> — Keep zoom &amp; pan, live RGB/Luma histogram, EXIF overlay &amp; resizable filmstrip
+              </p>
+              <button class="slide-pause" id="slide-pause" type="button" aria-label="Pause slideshow">Pause</button>
+            </div>
+          </div>
+
+          <div class="slide-tabs" role="tablist" aria-label="Choose workspace preview">
+            <button class="slide-tab is-active" role="tab" aria-selected="true" data-index="0" type="button">
+              <span class="tab-label">Image Viewer</span>
+              <span class="tab-bar"><span class="tab-fill"></span></span>
+            </button>
+            <button class="slide-tab" role="tab" aria-selected="false" data-index="1" type="button">
+              <span class="tab-label">A/B Comparison</span>
+              <span class="tab-bar"><span class="tab-fill"></span></span>
+            </button>
+            <button class="slide-tab" role="tab" aria-selected="false" data-index="2" type="button">
+              <span class="tab-label">32-Bit Editor</span>
+              <span class="tab-bar"><span class="tab-fill"></span></span>
+            </button>
+            <button class="slide-tab" role="tab" aria-selected="false" data-index="3" type="button">
+              <span class="tab-label">Fast Browser</span>
+              <span class="tab-bar"><span class="tab-fill"></span></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Centered Metrics Strip -->
+    <section class="metrics" aria-label="Key specifications">
+      <div class="container">
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-val">5.4 MiB</span>
+            <span class="metric-label">Single native Rust + GTK 4 package with instant cold launch</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-val">50–100 MP</span>
+            <span class="metric-label">DCT-scaled decoding, <code>WarmFit</code> prefetch &amp; atomic zoomed switching</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-val">32-bit</span>
+            <span class="metric-label">Linear Rec.2020 float colour engine with LittleCMS ICC &amp; Vulkan compute</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-val">12 / 10</span>
+            <span class="metric-label">Native formats read &amp; exported plus Camera RAW &amp; <code>.vlys</code> projects</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Built for Speed -->
+    <section class="section" id="speed">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Performance Architecture</span>
+          <h2>Engineered from first principles for speed.</h2>
+          <p class="section-sub">No catalog import step, no background indexer, and no sluggish webview. Every decoding, caching, and colour-management path is tuned for real photography workflows.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <h3>O(1) Virtualized Lists</h3>
+            <p>Custom <code>gio::ListModel</code> publishes massive directories in under a millisecond with zero upfront widget churn.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            </div>
+            <h3>Two-Phase Instant Listing</h3>
+            <p>Folders appear right after <code>readdir</code> while parallel workers enrich metadata and fill a 2,048-slot RAM + sharded disk thumbnail cache.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>
+            </div>
+            <h3>Itinerary-Aware Prefetch</h3>
+            <p><code>libjpeg-turbo</code> DCT scaling and background <code>WarmFit</code> lanes decode upcoming frames so 50–100&nbsp;MP bursts flip smoothly.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l6-3"/><path d="M12 13l7-3"/></svg>
+            </div>
+            <h3>Linear Rec.2020 + Vulkan</h3>
+            <p>Non-destructive 32-bit float grading with parallel tile staging, LittleCMS ICC colour management, and optional <code>wgpu</code>/Vulkan compute.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <h3>True Native GTK 4 &amp; Wayland</h3>
+            <p>Zero browser runtime. Crisp HiDPI scaling, Precision Darkroom dark, gray, light &amp; high-contrast themes, and rock-solid responsiveness.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <h3>Memory-Safe &amp; Local-First</h3>
+            <p>Written in safe Rust with strict decode memory caps, atomic exports, zero cloud accounts, and zero telemetry.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Centered Workspace Showcase -->
+    <section class="section section-elevated" id="workspaces">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Four Unified Workspaces</span>
+          <h2>One seamless darkroom from culling to final export.</h2>
+          <p class="section-sub">Switch effortlessly between Browser, Viewer, Side-by-Side Comparison, and Photo Edit without losing your place or waiting for reloads.</p>
+        </div>
+
+        <div class="showcase-stack">
+          <article class="showcase-item">
+            <span class="step-pill">01 · Image Viewer</span>
+            <h3>Pixel-peep bursts at 100% with locked framing</h3>
+            <p><strong>Keep zoom &amp; pan</strong> holds your exact framing across shots, paired with a live RGB/Luma Histogram, EXIF overlay, pixel smoothing, ICC colour accuracy, and a resizable Filmstrip.</p>
+            <div class="shot-frame">
+              <img src="screenshots/viewer.png" alt="visuAlysium Image Viewer showing Mount Fuji at sunset with RGB histogram" loading="lazy">
+            </div>
+          </article>
+
+          <article class="showcase-item">
+            <span class="step-pill">02 · A/B Comparison</span>
+            <h3>Compare up to 4 frames with pixel-locked sync</h3>
+            <p>Select 2 to 4 photos straight from the Filmstrip or Browser to audit sharpness and colour grades using <strong>Link views</strong>, <code>R → L</code> / <code>L → R</code> directional overlays with live opacity, and <code>A–D</code> badges.</p>
+            <div class="shot-frame">
+              <img src="screenshots/compare.png" alt="visuAlysium Side-by-Side Comparison showing Mount Fuji Sunset vs Cool Twilight" loading="lazy">
+            </div>
+          </article>
+
+          <article class="showcase-item">
+            <span class="step-pill">03 · 32-Bit Photo Editor</span>
+            <h3>Non-destructive tone, curves &amp; studio geometry</h3>
+            <p>Grade Exposure, Tone Range, Levels, and <strong>12-channel Curves</strong> alongside non-destructive Crop, lossless 90° Rotate/Flip, live Straighten, Lanczos3 Resize, Keystone Perspective, and Before/After split wipe.</p>
+            <div class="shot-frame">
+              <img src="screenshots/editor.png" alt="visuAlysium Photo Editor with Lofoten Aurora and tone sliders" loading="lazy">
+            </div>
+          </article>
+
+          <article class="showcase-item">
+            <span class="step-pill">04 · Fast Browser</span>
+            <h3>Browse tens of thousands of photos like a native file manager</h3>
+            <p>Jump straight into any folder without importing — complete with Explorer breadcrumbs, inline path bar (<code>Ctrl+L</code>), pinned Favorites, Grid / List / Details views, live Preview, and instant search.</p>
+            <div class="shot-frame">
+              <img src="screenshots/browser.png" alt="visuAlysium Fast Browser showing real photographs in Grid view" loading="lazy">
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Supported Formats -->
+    <section class="section" id="formats">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">Format Coverage</span>
+          <h2>12 formats read. 10 formats exported.</h2>
+          <p class="section-sub">Open next-generation JPEG XL, AVIF, HEIF, OpenEXR, SVG, and Camera RAW right alongside JPEG, PNG, WebP, and 16-bit TIFF — plus native <code>.vlys</code> non-destructive projects.</p>
+        </div>
+
+        <div class="formats-grid">
+          <div class="format-card">
+            <span class="format-badge">Read · 12 Formats + .vlys</span>
+            <div class="pill-cloud">
+              <span class="fmt">JPEG</span>
+              <span class="fmt">PNG</span>
+              <span class="fmt">TIFF</span>
+              <span class="fmt">WebP</span>
+              <span class="fmt accent">JPEG XL</span>
+              <span class="fmt">HEIF / HEIC</span>
+              <span class="fmt">AVIF</span>
+              <span class="fmt accent">OpenEXR</span>
+              <span class="fmt">BMP</span>
+              <span class="fmt">GIF</span>
+              <span class="fmt accent">SVG</span>
+              <span class="fmt accent">Camera RAW</span>
+              <span class="fmt">.vlys Project</span>
+            </div>
+            <p class="format-sub">Includes DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF &amp; SRW via LibRaw, and sandboxed SVG via <code>resvg</code>.</p>
+          </div>
+
+          <div class="format-card">
+            <span class="format-badge export">Atomic Export · 10 Formats + .vlys</span>
+            <div class="pill-cloud">
+              <span class="fmt">JPEG</span>
+              <span class="fmt">PNG</span>
+              <span class="fmt">TIFF</span>
+              <span class="fmt">WebP</span>
+              <span class="fmt accent">JPEG XL</span>
+              <span class="fmt">HEIF / HEIC</span>
+              <span class="fmt">AVIF</span>
+              <span class="fmt accent">OpenEXR</span>
+              <span class="fmt">BMP</span>
+              <span class="fmt">GIF</span>
+              <span class="fmt">.vlys (Ctrl+S)</span>
+            </div>
+            <p class="format-sub">ICC-managed raster exports with atomic file replacement, plus lossless <code>.vlys</code> projects preserving full 32-bit edit history.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dedicated Open Source Section -->
+    <section class="section section-oss" id="open-source">
+      <div class="container">
+        <div class="oss-panel">
+          <span class="kicker">Free &amp; Open Source Software</span>
+          <h2>Transparent code.<br>Built in the open.</h2>
+          <p class="section-sub">
+            visuAlysium is licensed under <strong>GNU GPL-3.0-only</strong>. Every line of the 4-crate Rust workspace — core imaging pipeline, colour engine, file format codecs, and GTK 4 desktop shell — is open to inspect, audit, fork, and contribute to on GitHub.
+          </p>
+
+          <div class="oss-pillars">
+            <div class="oss-pillar">
+              <strong>4-Crate Rust Workspace</strong>
+              <span><code>core</code> · <code>color</code> · <code>formats</code> · <code>desktop</code></span>
+            </div>
+            <div class="oss-pillar">
+              <strong>GPL-3.0-only License</strong>
+              <span>Free to use, inspect, modify &amp; share forever</span>
+            </div>
+            <div class="oss-pillar">
+              <strong>Private &amp; Local-First</strong>
+              <span>Zero telemetry, zero accounts, complete third-party notices</span>
+            </div>
+          </div>
+
+          <div class="oss-actions">
+            <a class="btn-primary btn-lg" href="https://github.com/akaraoglu/visualysium_rust">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.438 9.8 8.205 11.387.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.84 1.236 1.84 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.467-1.332-5.467-5.93 0-1.31.468-2.382 1.236-3.222-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.3 1.23a11.52 11.52 0 0 1 3.003-.404c1.02.005 2.047.138 3.006.404 2.29-1.552 3.297-1.23 3.297-1.23.653 1.652.242 2.873.118 3.176.77.84 1.235 1.912 1.235 3.222 0 4.61-2.807 5.625-5.479 5.921.43.372.823 1.102.823 2.222 0 1.606-.014 2.898-.014 3.293 0 .322.216.694.825.576C20.565 21.796 24 17.298 24 12c0-6.63-5.37-12-12-12z"/></svg>
+              View Code on GitHub
+            </a>
+            <a class="btn-glass btn-lg" href="https://github.com/akaraoglu/visualysium_rust/issues">
+              Report Issue / Contribute
+            </a>
+          </div>
+
+          <div class="oss-links">
+            <a href="https://github.com/akaraoglu/visualysium_rust/blob/main/LICENSE.md">GPL-3.0-only License</a>
+            <span>·</span>
+            <a href="https://github.com/akaraoglu/visualysium_rust/blob/main/docs/licenses/README.md">Third-Party Notices</a>
+            <span>·</span>
+            <a href="https://github.com/akaraoglu/visualysium_rust/releases">All Releases</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Centered Download / Install Section -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="install-box">
+          <img src="assets/icon.png" alt="" width="56" height="56" class="install-icon">
+          <span class="kicker">Get Started in Seconds</span>
+          <h2>Install visuAlysium v0.3.0</h2>
+          <p class="section-sub">Download the verified Debian package for Ubuntu 24.04 LTS &amp; 26.04 (<code>amd64</code>) so runtime libraries resolve automatically via <code>apt</code>.</p>
+
+          <div class="install-cta">
+            <a class="btn-primary btn-lg" href="https://github.com/akaraoglu/visualysium_rust/releases/download/v0.3.0/visualysium_0.3.0_amd64.deb">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Download visualysium_0.3.0_amd64.deb
+            </a>
+            <a class="btn-glass btn-lg" href="https://github.com/akaraoglu/visualysium_rust/releases/download/v0.3.0/visualysium_0.3.0_amd64.deb.sha256">
+              SHA-256 Checksum
+            </a>
+          </div>
+
+          <div class="code-card">
+            <div class="code-card-head">
+              <span class="code-card-label">Ubuntu 24.04 / 26.04 · bash</span>
+              <button class="copy-btn" type="button" id="copy-btn">Copy</button>
+            </div>
+            <pre><code id="install-cmd">curl -LO https://github.com/akaraoglu/visualysium_rust/releases/download/v0.3.0/visualysium_0.3.0_amd64.deb
+sudo apt install ./visualysium_0.3.0_amd64.deb</code></pre>
+          </div>
+
+          <p class="install-note">
+            Registers desktop launcher, image MIME associations, and the <code>visualysium</code> CLI. &nbsp;·&nbsp;
+            <a href="https://github.com/akaraoglu/visualysium_rust#building-from-source">Build from source with Cargo</a>
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <a class="brand" href="#top">
+        <img src="assets/icon.png" alt="" width="24" height="24">
+        <span>visu<strong>Alysium</strong></span>
+      </a>
+      <div class="footer-links">
+        <a href="https://github.com/akaraoglu/visualysium_rust">GitHub</a>
+        <a href="https://github.com/akaraoglu/visualysium_rust/releases">Releases</a>
+        <a href="https://github.com/akaraoglu/visualysium_rust/issues">Issues</a>
+        <a href="https://github.com/akaraoglu/visualysium_rust/blob/main/LICENSE.md">GPL-3.0-only</a>
+        <a href="https://github.com/akaraoglu/visualysium_rust/blob/main/docs/licenses/README.md">Third-Party Notices</a>
+      </div>
+      <p class="footer-copy">Built in Rust &amp; GTK 4 for the Linux desktop. Free and open-source software.</p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var captions = [
+        '<strong>Image Viewer</strong> — Keep zoom &amp; pan, live RGB/Luma histogram, EXIF overlay &amp; resizable filmstrip',
+        '<strong>A/B Comparison</strong> — Pixel-locked zoom &amp; pan, directional R→L / L→R overlays &amp; up to 4 panes',
+        '<strong>32-Bit Photo Editor</strong> — Exposure, Tone, 12-channel Curves, Levels &amp; studio geometry in linear Rec.2020',
+        '<strong>Fast Browser</strong> — O(1) virtualized browsing with Favorites, Folder tree, live Preview &amp; instant search'
+      ];
+
+      var shell = document.getElementById('hero-slideshow');
+      var slides = Array.prototype.slice.call(shell.querySelectorAll('.slide'));
+      var tabs = Array.prototype.slice.call(shell.querySelectorAll('.slide-tab'));
+      var captionEl = document.getElementById('slide-caption');
+      var pauseBtn = document.getElementById('slide-pause');
+      var prevBtn = shell.querySelector('.slide-arrow.prev');
+      var nextBtn = shell.querySelector('.slide-arrow.next');
+
+      var DURATION = 4800;
+      var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var current = 0;
+      var paused = reducedMotion;
+      var hovered = false;
+      var timer = null;
+
+      function restartProgress(idx) {
+        tabs.forEach(function (tab, i) {
+          var fill = tab.querySelector('.tab-fill');
+          fill.style.transition = 'none';
+          fill.style.transform = 'scaleX(0)';
+          if (i === idx && !paused && !hovered) {
+            void fill.offsetWidth;
+            fill.style.transition = 'transform ' + DURATION + 'ms linear';
+            fill.style.transform = 'scaleX(1)';
+          } else if (i === idx) {
+            fill.style.transform = 'scaleX(1)';
+          }
+        });
+      }
+
+      function schedule() {
+        clearTimeout(timer);
+        if (paused || hovered) return;
+        timer = setTimeout(function () { goTo(current + 1); }, DURATION);
+      }
+
+      function goTo(index) {
+        current = (index + slides.length) % slides.length;
+        slides.forEach(function (s, i) { s.classList.toggle('is-active', i === current); });
+        tabs.forEach(function (t, i) {
+          t.classList.toggle('is-active', i === current);
+          t.setAttribute('aria-selected', i === current ? 'true' : 'false');
+        });
+        captionEl.innerHTML = captions[current];
+        restartProgress(current);
+        schedule();
+      }
+
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () { goTo(Number(tab.dataset.index)); });
+      });
+      prevBtn.addEventListener('click', function () { goTo(current - 1); });
+      nextBtn.addEventListener('click', function () { goTo(current + 1); });
+
+      pauseBtn.addEventListener('click', function () {
+        paused = !paused;
+        pauseBtn.textContent = paused ? 'Play' : 'Pause';
+        pauseBtn.setAttribute('aria-label', paused ? 'Play slideshow' : 'Pause slideshow');
+        restartProgress(current);
+        schedule();
+      });
+
+      shell.addEventListener('mouseenter', function () {
+        hovered = true;
+        clearTimeout(timer);
+        restartProgress(current);
+      });
+      shell.addEventListener('mouseleave', function () {
+        hovered = false;
+        restartProgress(current);
+        schedule();
+      });
+
+      if (reducedMotion) {
+        pauseBtn.textContent = 'Play';
+      }
+      goTo(0);
+
+      var copyBtn = document.getElementById('copy-btn');
+      var installCmd = document.getElementById('install-cmd');
+      if (copyBtn && installCmd && navigator.clipboard) {
+        copyBtn.addEventListener('click', function () {
+          navigator.clipboard.writeText(installCmd.textContent.trim()).then(function () {
+            copyBtn.textContent = 'Copied!';
+            setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1800);
+          });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
