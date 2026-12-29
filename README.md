@@ -8,13 +8,13 @@
 
 ### Instant photo browsing, pixel-peeping comparison, and 32-bit float non-destructive editing — native on Linux.
 
-[![Version](https://img.shields.io/badge/release-v0.3.0-f97316?style=flat-square)](https://github.com/akaraoglu/visualysium_rust/releases/tag/v0.3.0)
+[![Version](https://img.shields.io/badge/release-v0.3.0-f97316?style=flat-square)](https://github.com/akaraoglu/visuAlysium/releases/tag/v0.3.0)
 [![Platform](https://img.shields.io/badge/Linux-Ubuntu%2024.04%20%7C%2026.04-2563eb?style=flat-square)](#installation-ubuntu--debian-deb)
 [![Stack](https://img.shields.io/badge/Rust-GTK%204%20%2B%20Vulkan-111827?style=flat-square)](#built-for-speed)
 [![Package Size](https://img.shields.io/badge/.deb-5.4%20MiB-16a34a?style=flat-square)](#installation-ubuntu--debian-deb)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-6b7280?style=flat-square)](LICENSE.md)
 
-[**Download v0.3.0 (`.deb`)**](https://github.com/akaraoglu/visualysium_rust/releases/tag/v0.3.0) · [**Features**](#tour) · [**Speed & Architecture**](#built-for-speed) · [**Supported Formats**](#supported-formats) · [**Build from Source**](#building-from-source)
+[**Website**](https://akaraoglu.github.io/visuAlysium/) · [**Download v0.3.0 (`.deb`)**](https://github.com/akaraoglu/visuAlysium/releases/tag/v0.3.0) · [**Features**](#tour) · [**Speed & Architecture**](#built-for-speed) · [**Supported Formats**](#supported-formats) · [**Build from Source**](#building-from-source)
 
 </div>
 
@@ -112,7 +112,7 @@ Every stage of visuAlysium is engineered to stay responsive under tens of thousa
 
 ## Installation (Ubuntu / Debian `.deb`)
 
-Download **`visualysium_0.3.0_amd64.deb`** from the [**v0.3.0 Release**](https://github.com/akaraoglu/visualysium_rust/releases/tag/v0.3.0) and install with `apt` so runtime libraries are resolved automatically:
+Download **`visualysium_0.3.0_amd64.deb`** from the [**v0.3.0 Release**](https://github.com/akaraoglu/visuAlysium/releases/tag/v0.3.0) and install with `apt` so runtime libraries are resolved automatically:
 
 ```sh
 sudo apt install ./visualysium_0.3.0_amd64.deb
