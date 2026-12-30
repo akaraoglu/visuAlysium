@@ -9,9 +9,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use visualysium_core::{
     ops::{
@@ -118,7 +119,7 @@ struct PackUniform {
     dst_x0: u32,
     dst_y0: u32,
     viewport_w: u32,
-    _pad: u32,
+    bgra: u32,
 }
 
 struct CachedTile {
@@ -338,11 +339,14 @@ struct Pipelines {
 pub struct VulkanEditEngine {
     gpu: VulkanDevice,
     pipelines: Pipelines,
+    display_bgra: bool,
     dummy_rgba: wgpu::Buffer,
     dummy_mask: wgpu::Buffer,
     dummy_extra: wgpu::Buffer,
     dummy_weights: wgpu::Buffer,
     lost: Arc<AtomicBool>,
+    out_of_memory: Arc<AtomicBool>,
+    compute_elapsed_ns: AtomicU64,
     state: Mutex<EngineState>,
 }
 
@@ -454,13 +458,22 @@ fn hash_f32_slice(slice: &[f32]) -> u64 {
 
 impl VulkanEditEngine {
     pub fn try_new(require_hardware: bool) -> Result<Self, String> {
+        Self::new_with_display_order(require_hardware, false)
+    }
+
+    /// Use premultiplied BGRA8 for viewport readback. Tile rendering stays in working colour.
+    pub fn try_new_bgra8(require_hardware: bool) -> Result<Self, String> {
+        Self::new_with_display_order(require_hardware, true)
+    }
+
+    fn new_with_display_order(require_hardware: bool, display_bgra: bool) -> Result<Self, String> {
         if std::env::var_os("VISUALYSIUM_FORCE_CPU")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         {
             return Err("GPU edit engine disabled by VISUALYSIUM_FORCE_CPU".into());
         }
         let gpu = block_on(VulkanDevice::request(require_hardware))?;
-        Self::with_device(gpu, DEFAULT_VRAM_CACHE_BYTES)
+        Self::with_device(gpu, DEFAULT_VRAM_CACHE_BYTES, display_bgra)
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -485,11 +498,21 @@ impl VulkanEditEngine {
         }
     }
 
-    fn with_device(gpu: VulkanDevice, max_cache_bytes: usize) -> Result<Self, String> {
+    fn with_device(
+        gpu: VulkanDevice,
+        max_cache_bytes: usize,
+        display_bgra: bool,
+    ) -> Result<Self, String> {
         let lost = Arc::new(AtomicBool::new(false));
         let lost_err = lost.clone();
-        gpu.device.on_uncaptured_error(Box::new(move |_| {
-            lost_err.store(true, Ordering::Relaxed);
+        let out_of_memory = Arc::new(AtomicBool::new(false));
+        let oom = out_of_memory.clone();
+        gpu.device.on_uncaptured_error(Box::new(move |error| {
+            if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+                oom.store(true, Ordering::Relaxed);
+            } else if !oom.load(Ordering::Relaxed) {
+                lost_err.store(true, Ordering::Relaxed);
+            }
         }));
         let lost_dev = lost.clone();
         gpu.device.set_device_lost_callback(move |_, _| {
@@ -525,17 +548,45 @@ impl VulkanEditEngine {
         Ok(Self {
             gpu,
             pipelines,
+            display_bgra,
             dummy_rgba,
             dummy_mask,
             dummy_extra,
             dummy_weights,
             lost,
+            out_of_memory,
+            compute_elapsed_ns: AtomicU64::new(0),
             state: Mutex::new(EngineState::new(max_cache_bytes)),
         })
     }
 
+    /// Most recent GPU submission through CPU readback, consumed by the serial edit lane.
+    pub fn take_compute_elapsed(&self) -> Option<Duration> {
+        self.compute_elapsed_ns
+            .swap(0, Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
+    }
+
+    fn record_compute_elapsed(&self, submitted: Instant) {
+        let elapsed = u64::try_from(submitted.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.compute_elapsed_ns
+            .store(elapsed.saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn readback_fault(&self) -> RenderError {
+        self.lost.store(true, Ordering::Relaxed);
+        RenderError::DeviceLost
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     fn check_alive(&self) -> Result<(), RenderError> {
-        if self.lost.load(Ordering::Relaxed) {
+        if self.out_of_memory.swap(false, Ordering::Relaxed) {
+            Err(RenderError::OutOfMemory)
+        } else if self.is_faulted() {
             Err(RenderError::DeviceLost)
         } else {
             Ok(())
@@ -1845,7 +1896,9 @@ impl RenderBackend for VulkanEditEngine {
             encoder.copy_buffer_to_buffer(src, 0, &readback, *offset, *size);
         }
         scratch.flush_uniforms(queue);
-        queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        let submitted = Instant::now();
+        queue.submit([commands]);
         let raw_result = with_mapped_bytes(device, &readback, |mapped| {
             let mut out = Vec::with_capacity(plan.outputs.len());
             for ((hash, coord), (offset, size, task)) in plan.outputs.iter().zip(&offsets) {
@@ -1857,21 +1910,23 @@ impl RenderBackend for VulkanEditEngine {
             }
             Ok::<_, CoreError>(out)
         });
+        self.record_compute_elapsed(submitted);
         let generation = state.generation;
         scratch.recycle_remaining(&mut state, &mut plan_tiles);
         drop(scratch);
         drop(state);
 
-        if self.lost.load(Ordering::Relaxed) {
-            return Some(Err(RenderError::DeviceLost));
+        if let Err(error) = self.check_alive() {
+            return Some(Err(error));
         }
         match raw_result {
             Ok(Ok(tiles)) => Some(Ok(RenderedTiles { generation, tiles })),
             Ok(Err(core_err)) => Some(Err(core_err.into())),
-            Err(_) => Some(Err(RenderError::DeviceLost)),
+            Err(_) => Some(Err(self.readback_fault())),
         }
     }
 
+    /// Pack premultiplied display pixels in the engine’s configured byte order.
     fn execute_plan_display(
         &self,
         plan: &RenderPlan,
@@ -1932,13 +1987,13 @@ impl RenderBackend for VulkanEditEngine {
                 width: w,
                 height: h,
                 gpu: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("display_rgba8_gpu"),
+                    label: Some("display_srgb8_gpu"),
                     size: byte_len,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
                 readback: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("display_rgba8_readback"),
+                    label: Some("display_srgb8_readback"),
                     size: byte_len,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
@@ -1981,7 +2036,7 @@ impl RenderBackend for VulkanEditEngine {
                 dst_x0: start_x - origin_x,
                 dst_y0: start_y - origin_y,
                 viewport_w: w,
-                _pad: 0,
+                bgra: u32::from(self.display_bgra),
             };
             let uref = scratch.push_uniform(device, queue, &u);
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2014,15 +2069,20 @@ impl RenderBackend for VulkanEditEngine {
 
         encoder.copy_buffer_to_buffer(&display_bufs.gpu, 0, &display_bufs.readback, 0, byte_len);
         scratch.flush_uniforms(queue);
-        queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        // Document scheduling, plan construction, encoding, and engine lock wait
+        // have already completed when this GPU submission is timed.
+        let submitted = Instant::now();
+        queue.submit([commands]);
         let read_res = with_mapped_bytes(device, &display_bufs.readback, <[u8]>::to_vec);
+        self.record_compute_elapsed(submitted);
         let generation = state.generation;
         scratch.recycle_remaining(&mut state, &mut plan_tiles);
         drop(scratch);
         drop(state);
 
-        if self.lost.load(Ordering::Relaxed) {
-            return Some(Err(RenderError::DeviceLost));
+        if let Err(error) = self.check_alive() {
+            return Some(Err(error));
         }
         match read_res {
             Ok(bytes) => Some(Ok(RenderedDisplay {
@@ -2031,7 +2091,7 @@ impl RenderBackend for VulkanEditEngine {
                 height: h,
                 bytes,
             })),
-            Err(_) => Some(Err(RenderError::DeviceLost)),
+            Err(_) => Some(Err(self.readback_fault())),
         }
     }
 

@@ -54,7 +54,11 @@ impl Workspace {
                 if response == "reset" { if let (Some(ui), Some(d), Some(l), Some(s)) = (weak.upgrade(), d.upgrade(), l.upgrade(), s.upgrade()) { ui.shortcut_overrides.borrow_mut().clear(); ui.shortcut_rows(&d, &l, &s); } }
             }); confirmation.present();
         });
-        unavailable(&content, "Import / Export local bindings", "No binding-file validation or persistence service is connected. No new configuration format has been introduced.");
+        unavailable(
+            &content,
+            "Import / Export local bindings",
+            "No binding-file validation or persistence service is connected. No new configuration format has been introduced.",
+        );
         dialog.present();
     }
     fn shortcut_rows(
@@ -144,7 +148,14 @@ impl Workspace {
         search: &gtk::SearchEntry,
         id: &'static str,
     ) {
-        let dialog = adw::MessageDialog::new(Some(parent), Some("Press shortcut"), Some(&format!("{} · Escape cancels. Bare modifier keys are ignored. Existing bindings remain until a valid shortcut is accepted.", actions::get(id).label)));
+        let dialog = adw::MessageDialog::new(
+            Some(parent),
+            Some("Press shortcut"),
+            Some(&format!(
+                "{} · Escape cancels. Bare modifier keys are ignored. Existing bindings remain until a valid shortcut is accepted.",
+                actions::get(id).label
+            )),
+        );
         dialog.add_responses(&[("cancel", "Cancel")]);
         dialog.set_close_response("cancel");
         let keys = gtk::EventControllerKey::new();
@@ -203,7 +214,13 @@ impl Workspace {
             .map(|id| actions::get(id).label)
             .collect::<Vec<_>>()
             .join(", ");
-        let dialog = adw::MessageDialog::new(Some(parent), Some("Shortcut conflict"), Some(&format!("Conflicts with {names}. These actions share the window dispatcher, so their scopes overlap. Replace / Unbind Other assigns the proposed binding and unbinds those actions atomically. Cancel keeps every existing binding.")));
+        let dialog = adw::MessageDialog::new(
+            Some(parent),
+            Some("Shortcut conflict"),
+            Some(&format!(
+                "Conflicts with {names}. These actions share the window dispatcher, so their scopes overlap. Replace / Unbind Other assigns the proposed binding and unbinds those actions atomically. Cancel keeps every existing binding."
+            )),
+        );
         dialog.add_responses(&[
             ("cancel", "Cancel"),
             ("replace", "Replace"),

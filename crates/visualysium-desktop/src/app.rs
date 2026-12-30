@@ -1,5 +1,9 @@
+use crate::{
+    preferences::{Preferences, CURRENT, LAUNCH_ACCELERATION},
+    worker::Predecode,
+};
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 
 pub const APPLICATION_ID: &str = "io.github.visualysium.Visualysium";
 pub const STYLE_RESOURCE: &str = "/io/github/visualysium/Visualysium/style.css";
@@ -13,7 +17,19 @@ pub const WELCOME_LOGO_SLATE_RESOURCE: &str =
 
 pub(crate) const THEME_CLASSES: [&str; 4] =
     ["theme-dark", "theme-gray", "theme-light", "theme-system"];
-pub(crate) const DEFAULT_THEME: usize = 3;
+pub(crate) const SMALL_APP_ICON_RESOURCE: &str =
+    "/io/github/visualysium/Visualysium/icons/32x32/apps/io.github.visualysium.Visualysium.png";
+const WINDOW_ICON_SIZES: [i32; 5] = [32, 48, 64, 128, 256];
+
+fn window_icon_resource(size: i32) -> String {
+    format!("{ICON_THEME_RESOURCE_PATH}/{size}x{size}/apps/{APPLICATION_ID}.png")
+}
+
+thread_local! {
+    static WINDOW_ICONS: Vec<gtk::gdk::Texture> = WINDOW_ICON_SIZES
+        .map(|size| gtk::gdk::Texture::from_resource(&window_icon_resource(size)))
+        .into();
+}
 
 const ROLES: [&str; 21] = [
     "stage",
@@ -325,13 +341,22 @@ fn resolved_palette_css(
 }
 
 pub fn application() -> adw::Application {
-    glib::set_prgname(Some(APPLICATION_ID));
-    glib::set_application_name("Visualysium");
+    application_with_preferences(Preferences::load())
+}
+
+pub fn application_with_preferences(preferences: Preferences) -> adw::Application {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        glib::set_prgname(Some(APPLICATION_ID));
+        glib::set_application_name("Visualysium");
+    });
     let application = adw::Application::builder()
         .application_id(APPLICATION_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
-    application.connect_startup(|_| {
+    application.connect_startup(move |_| {
+        CURRENT.set(preferences);
+        LAUNCH_ACCELERATION.set(preferences.edit_acceleration);
         gio::resources_register_include!("visualysium.gresource")
             .expect("compiled application resources");
         let display = gtk::gdk::Display::default().expect("GTK display");
@@ -344,12 +369,38 @@ pub fn application() -> adw::Application {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        refresh_palette(DEFAULT_THEME);
+        refresh_palette(preferences.theme as usize);
     });
     application.connect_open(|app, files, _| {
+        let is_workspace = |window: &gtk::Window| {
+            window
+                .downcast_ref::<adw::ApplicationWindow>()
+                .is_some_and(|window| window.lookup_action("open-file").is_some())
+        };
+        let mut files = files.iter();
         let window = app
             .active_window()
-            .unwrap_or_else(|| create_window(app).upcast());
+            .filter(is_workspace)
+            .or_else(|| app.windows().into_iter().find(is_workspace))
+            .unwrap_or_else(|| {
+                let predecode = files
+                    .clone()
+                    .next()
+                    .and_then(gio::File::path)
+                    .filter(|path| path.is_file())
+                    .and_then(|path| Predecode::start(path, initial_fit_edge()));
+                let cold_open = predecode.is_some();
+                let window = crate::workspace::create_window_with_predecode(app, predecode);
+                if cold_open {
+                    let file = files.next().expect("pre-decode target");
+                    window
+                        .lookup_action("open-file")
+                        .expect("workspace open action")
+                        .activate(Some(&file.uri().to_variant()));
+                }
+                window.upcast()
+            });
+        window.present();
         for file in files {
             let _ = gtk::prelude::WidgetExt::activate_action(
                 &window,
@@ -357,7 +408,6 @@ pub fn application() -> adw::Application {
                 Some(&file.uri().to_variant()),
             );
         }
-        window.present();
     });
     application.connect_activate(|app| {
         if let Some(window) = app.active_window() {
@@ -373,30 +423,31 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     crate::workspace::create_window(application)
 }
 
+fn initial_fit_edge() -> u32 {
+    // Match the exact edge requested by the workspace before window allocation,
+    // including HiDPI scale factor inherited from the default display.
+    let scale = gdk::Display::default()
+        .and_then(|display| display.monitors().item(0))
+        .and_downcast::<gdk::Monitor>()
+        .map_or(1, |monitor| monitor.scale_factor());
+    crate::workspace::initial_view_fit_edge(scale)
+}
+
 pub(crate) fn apply_window_identity(window: &impl IsA<gtk::Window>) {
     let window = window.as_ref();
     window.set_icon_name(Some(APPLICATION_ID));
     window.connect_realize(|window| {
-        let Some(toplevel) = window
-            .surface()
-            .and_then(|surface| surface.downcast::<gtk::gdk::Toplevel>().ok())
-        else {
-            return;
-        };
-        let Ok(master) = gtk::gdk_pixbuf::Pixbuf::from_resource(APP_ICON_RESOURCE) else {
-            return;
-        };
-        let textures: Vec<gtk::gdk::Texture> = [32, 48, 64, 128, 256]
-            .into_iter()
-            .filter_map(|size| {
-                master
-                    .scale_simple(size, size, gtk::gdk_pixbuf::InterpType::Hyper)
-                    .map(|scaled| gtk::gdk::Texture::for_pixbuf(&scaled))
-            })
-            .collect();
-        if !textures.is_empty() {
-            toplevel.set_icon_list(&textures);
-        }
+        let window = window.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(toplevel) = window
+                .upgrade()
+                .filter(|window| window.is_realized())
+                .and_then(|window| window.surface())
+                .and_downcast::<gdk::Toplevel>()
+            {
+                WINDOW_ICONS.with(|textures| toplevel.set_icon_list(textures));
+            }
+        });
     });
 }
 
@@ -580,12 +631,111 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an isolated display and XDG configuration directory"]
+    fn native_performance_dialog_reports_active_renderer_and_persists_choices() {
+        adw::init().unwrap();
+        let app = application();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+        let window = app
+            .active_window()
+            .unwrap()
+            .downcast::<adw::ApplicationWindow>()
+            .unwrap();
+        let root = window.content().unwrap();
+        assert!(root.has_css_class("theme-dark"));
+        window.lookup_action("preferences").unwrap().activate(None);
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .find(|window| window.widget_name() == "workflow-preferences")
+            .unwrap();
+
+        fn widget(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+            if root.widget_name() == name {
+                return Some(root.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(w) = child {
+                if let Some(found) = widget(&w, name) {
+                    return Some(found);
+                }
+                child = w.next_sibling();
+            }
+            None
+        }
+
+        let category = widget(dialog.upcast_ref(), "preferences-category")
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        category.set_selected(3);
+        let renderer = widget(dialog.upcast_ref(), "preferences-ui-renderer")
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        let renderer_status = widget(dialog.upcast_ref(), "preferences-ui-renderer-status")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        let acceleration = widget(dialog.upcast_ref(), "preferences-edit-acceleration")
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        let edit_status = widget(dialog.upcast_ref(), "preferences-edit-backend-status")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!((renderer.selected(), acceleration.selected()), (0, 0));
+        renderer.set_selected(3);
+        acceleration.set_selected(2);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while renderer_status.text().is_empty() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            renderer_status.text(),
+            "Requested: Vulkan (Hardware) · Active: Cairo (CPU)"
+        );
+        assert_eq!(edit_status.text(), "Idle");
+
+        category.set_selected(0);
+        let theme = widget(dialog.upcast_ref(), "preferences-theme")
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        theme.set_selected(1);
+        assert!(root.has_css_class("theme-gray"));
+        assert_eq!(
+            Preferences::load(),
+            Preferences {
+                theme: crate::preferences::Theme::Gray,
+                ui_renderer: crate::preferences::UiRenderer::Vulkan,
+                edit_acceleration: crate::preferences::EditAcceleration::Cpu,
+            }
+        );
+        dialog.downcast::<gtk::Window>().unwrap().close();
+        window.close();
+    }
+
+    #[test]
     fn bundled_brand_and_icon_resources_resolve_as_pngs() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             gio::resources_register_include!("visualysium.gresource")
                 .expect("compiled application resources");
         });
+        for size in WINDOW_ICON_SIZES.into_iter().chain([512]) {
+            let path = window_icon_resource(size);
+            let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_resource(&path)
+                .unwrap_or_else(|err| panic!("missing bundled resource {path}: {err}"));
+            assert_eq!((pixbuf.width(), pixbuf.height()), (size, size));
+        }
+        assert_eq!(window_icon_resource(32), SMALL_APP_ICON_RESOURCE);
+        assert_eq!(window_icon_resource(512), APP_ICON_RESOURCE);
         for path in [
             APP_ICON_RESOURCE,
             WELCOME_LOGO_DARK_RESOURCE,

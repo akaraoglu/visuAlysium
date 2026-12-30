@@ -23,6 +23,16 @@ impl FitFrame {
     }
 }
 
+fn next_secondary_open(
+    queue: &mut std::collections::VecDeque<PathBuf>,
+    busy: bool,
+) -> Option<PathBuf> {
+    if busy {
+        return None;
+    }
+    queue.pop_front()
+}
+
 impl Workspace {
     pub(super) fn reason(&self, id: &str) -> Option<String> {
         let a = actions::get(id);
@@ -688,6 +698,44 @@ impl Workspace {
             self.edit(move |s| s.cancel(), true);
         }
     }
+    pub(super) fn queue_secondary_open(self: &Rc<Self>, path: PathBuf) {
+        let busy = self.replacement_in_progress()
+            || self.close_prompt.get()
+            || self.tabs.borrow().active().is_some_and(|tab| tab.saving);
+        if !busy && self.secondary_opens.borrow().is_empty() {
+            self.open_path(path);
+            return;
+        }
+        self.secondary_opens.borrow_mut().push_back(path);
+        self.schedule_queued_open();
+    }
+
+    pub(super) fn schedule_queued_open(&self) {
+        if self.closed.get()
+            || self.secondary_opens.borrow().is_empty()
+            || self.queued_open_scheduled.replace(true)
+        {
+            return;
+        }
+        let weak = self.weak_self.clone();
+        glib::idle_add_local_once(move || {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.queued_open_scheduled.set(false);
+            let busy = ui.replacement_in_progress()
+                || ui.close_prompt.get()
+                || ui.tabs.borrow().active().is_some_and(|tab| tab.saving);
+            let path = next_secondary_open(&mut ui.secondary_opens.borrow_mut(), busy);
+            if let Some(path) = path {
+                ui.open_path(path);
+                if !ui.replacement_in_progress() {
+                    ui.schedule_queued_open();
+                }
+            }
+        });
+    }
+
     pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
         self.browser.close_menus();
         if self
@@ -917,6 +965,7 @@ impl Workspace {
         self.worker.borrow_mut().cancel_tab(ticket);
         self.tabs.borrow_mut().remove(ticket);
         self.replacement_load.set(None);
+        self.schedule_queued_open();
         self.replacement_edge.set(None);
         self.replacement_preserved_view.set(None);
         self.replacement_preserve_edit.set(false);
@@ -989,6 +1038,7 @@ impl Workspace {
         let origin = self.replacement_origin.take();
         self.replacement_edge.set(None);
         self.replacement_load.set(None);
+        self.schedule_queued_open();
         self.replacement_preserved_view.set(None);
         self.replacement_preserve_edit.set(false);
         self.replacement_source.take();
@@ -1127,6 +1177,7 @@ impl Workspace {
         }
         drop(tabs);
         self.replacement_load.set(None);
+        self.schedule_queued_open();
         self.replacement_edge.set(None);
         self.provisional.clear(id);
         self.replacement_origin.take();
@@ -1172,6 +1223,7 @@ impl Workspace {
             }
         }
         self.refresh(!viewer);
+        self.reveal_hud();
         if needs_view_detail {
             self.schedule_view_detail();
         }
@@ -1505,6 +1557,7 @@ impl Workspace {
             }
         };
         let result = self.worker.borrow_mut().enqueue(job);
+        self.schedule_pulse();
         if let Err(e) = result {
             if self.replacement_load.get() == Some(id) {
                 self.reject_replacement(id, &e);
@@ -2008,6 +2061,7 @@ impl Workspace {
         if self.quit_pending.get() && !self.close_prompt.get() {
             self.continue_quit();
         }
+        self.schedule_queued_open();
     }
     pub(super) fn retry(self: &Rc<Self>) {
         let (id, path, session) = {
@@ -2096,6 +2150,10 @@ fn render_viewport_extent(
     extent.map(|size| f64::from(size.max(1)))
 }
 
+pub(super) fn initial_view_fit_edge(scale: i32) -> u32 {
+    view_fit_edge_for([0, 0], [0, 0], scale)
+}
+
 fn view_fit_edge_for(canvas: [i32; 2], window: [i32; 2], scale: i32) -> u32 {
     let scale = scale.max(1);
     let extent = if canvas[0] > 0 && canvas[1] > 0 {
@@ -2111,6 +2169,26 @@ fn view_fit_edge_for(canvas: [i32; 2], window: [i32; 2], scale: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{render_viewport_extent, view_fit_edge_for};
+
+    #[test]
+    fn secondary_launch_waits_for_active_replacement_and_keeps_arrival_order() {
+        use std::{collections::VecDeque, path::PathBuf};
+
+        let mut queue = VecDeque::from([PathBuf::from("second.png")]);
+        assert_eq!(super::next_secondary_open(&mut queue, true), None);
+        queue.push_back(PathBuf::from("third.png"));
+        assert_eq!(super::next_secondary_open(&mut queue, true), None);
+        assert_eq!(
+            super::next_secondary_open(&mut queue, false),
+            Some("second.png".into())
+        );
+        assert_eq!(super::next_secondary_open(&mut queue, true), None);
+        assert_eq!(
+            super::next_secondary_open(&mut queue, false),
+            Some("third.png".into())
+        );
+        assert_eq!(super::next_secondary_open(&mut queue, false), None);
+    }
 
     #[test]
     fn unallocated_canvas_falls_back_to_pages_then_window_default() {

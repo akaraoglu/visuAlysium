@@ -13,12 +13,12 @@ pub(super) const ENLARGE_READOUTS: &str = " · Enlarge canvas for readouts";
 
 pub(super) fn histogram_bins(frame: &DisplayFrame) -> Box<Bins> {
     let mut bins = Box::new([[0; 256]; 4]);
-    for pixel in frame.rgba_rows().flat_map(|row| row.chunks_exact(4)) {
+    for pixel in frame.bgra_rows().flat_map(|row| row.chunks_exact(4)) {
         let alpha = u32::from(pixel[3]);
         if alpha == 0 {
             continue;
         }
-        let [red, green, blue] = [pixel[0], pixel[1], pixel[2]]
+        let [red, green, blue] = [pixel[2], pixel[1], pixel[0]]
             .map(|value| (u32::from(value) * 255 + alpha / 2) / alpha);
         let luma = (2126 * red + 7152 * green + 722 * blue + 5000) / 10_000;
         for (channel, value) in bins.iter_mut().zip([red, green, blue, luma]) {
@@ -1292,8 +1292,8 @@ mod tests {
             2,
             16,
             vec![
-                128, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0,
-                255, 255, 0, 255, 0, 255, 0, 0, 0, 0,
+                0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0,
+                0, 255, 0, 255, 0, 255, 0, 0, 0, 0,
             ],
         )
         .unwrap();
@@ -1308,6 +1308,22 @@ mod tests {
         }
         for value in [0, 18, 54, 182, 255] {
             assert_eq!(readout.bins[3][value], 1);
+        }
+    }
+
+    #[test]
+    fn histogram_uses_bgra_channels_for_rgb_and_luma() {
+        for (pixel, channel, luma) in [
+            ([0, 0, 255, 255], 0, 54),
+            ([0, 255, 0, 255], 1, 182),
+            ([255, 0, 0, 255], 2, 18),
+        ] {
+            let frame = DisplayFrame::new(1, 1, 4, pixel.to_vec()).unwrap();
+            let bins = histogram_bins(&frame);
+            for (i, bin) in bins[..3].iter().enumerate() {
+                assert_eq!(bin[if i == channel { 255 } else { 0 }], 1);
+            }
+            assert_eq!(bins[3][luma], 1);
         }
     }
 

@@ -39,6 +39,15 @@ extern "C" {
         output: *mut u8,
         output_length: usize,
     ) -> i32;
+    fn vy_webp_decode_bgra8(
+        bytes: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        premultiply: u32,
+        output: *mut u8,
+        output_length: usize,
+    ) -> i32;
     fn vy_webp_encode(
         pixels: *const u8,
         width: u32,
@@ -142,13 +151,8 @@ struct DecodedWebp {
     icc: Vec<u8>,
 }
 
-fn decode_webp_raw(
-    bytes: &[u8],
-    limits: &ResourceLimits,
-    cancel: &CancelToken,
-) -> Result<DecodedWebp, FormatError> {
+fn webp_header(bytes: &[u8], cancel: &CancelToken) -> Result<([u32; 2], usize), FormatError> {
     cancel.check()?;
-    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
     let mut w = 0u32;
     let mut h = 0u32;
     let mut has_alpha = 0u32;
@@ -167,12 +171,12 @@ fn decode_webp_raw(
     if icc_len > METADATA_LIMIT {
         return Err(FormatError::InvalidData("WebP ICC profile exceeds 16 MiB"));
     }
-    let out_bytes = limits.image_bytes(w, h, 4, 1)?;
-    let _scratch = limits.resources().scratch.reserve(out_bytes)?;
-    let charge = limits.resources().cpu.reserve(out_bytes)?;
+    Ok(([w, h], icc_len))
+}
+
+fn webp_icc(bytes: &[u8], icc_len: usize) -> Result<Vec<u8>, FormatError> {
     let mut icc = Vec::new();
     if icc_len > 0 {
-        let _icc_charge = limits.resources().scratch.reserve(icc_len)?;
         icc.resize(icc_len, 0);
         let mut written = 0usize;
         // SAFETY: icc buffer matches icc_len capacity.
@@ -187,6 +191,21 @@ fn decode_webp_raw(
         })?;
         icc.truncate(written);
     }
+    Ok(icc)
+}
+
+fn decode_webp_raw(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<DecodedWebp, FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    let ([w, h], icc_len) = webp_header(bytes, cancel)?;
+    let out_bytes = limits.image_bytes(w, h, 4, 1)?;
+    let _scratch = limits.resources().scratch.reserve(out_bytes)?;
+    let charge = limits.resources().cpu.reserve(out_bytes)?;
+    let _icc_charge = limits.resources().scratch.reserve(icc_len)?;
+    let icc = webp_icc(bytes, icc_len)?;
     cancel.check()?;
     let mut rgba = vec![0u8; out_bytes];
     // SAFETY: rgba buffer has exact w * h * 4 bytes.
@@ -201,7 +220,6 @@ fn decode_webp_raw(
         )
     })?;
     cancel.check()?;
-    let _ = has_alpha;
     Ok(DecodedWebp {
         width: w,
         height: h,
@@ -209,6 +227,98 @@ fn decode_webp_raw(
         charge,
         icc,
     })
+}
+
+pub(crate) fn decode_webp_fit_bgra8(
+    bytes: &[u8],
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(crate::Bgra8Fit, [u32; 2])>, FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
+    let (source @ [src_w, src_h], icc_len) = webp_header(bytes, cancel)?;
+    let native_size = limits.image_bytes(src_w, src_h, 4, 1)?;
+    let dimensions @ [width, height] = crate::raster::fit_dimensions(source, edge)?;
+    let size = limits.image_bytes(width, height, 4, 1)?;
+    let reservation = limits.resources().ui.reserve(size)?;
+    let _icc_charge = limits.resources().scratch.reserve(icc_len)?;
+    let icc = webp_icc(bytes, icc_len)?;
+    let scaled = dimensions != source;
+    let premultiply = !scaled && icc.is_empty();
+    let bgra = if !scaled {
+        let mut bgra = vec![0; size];
+        let code = {
+            let _native = limits.resources().scratch.reserve(native_size)?;
+            cancel.check()?;
+            // SAFETY: input and output are live. Output has exactly src_w * src_h * 4 bytes.
+            unsafe {
+                vy_webp_decode_bgra8(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    src_w,
+                    src_h,
+                    u32::from(premultiply),
+                    bgra.as_mut_ptr(),
+                    bgra.len(),
+                )
+            }
+        };
+        cancel.check()?;
+        status(NativeLibrary::Webp, code)?;
+        if !icc.is_empty() {
+            match crate::raster::transform_bgra8_to_srgb(&icc, false, &mut bgra, limits, cancel) {
+                Ok(()) => {}
+                Err(error @ FormatError::Core(CoreError::Cancelled)) => return Err(error),
+                Err(_) => return Ok(None),
+            }
+            for row in bgra.chunks_exact_mut(width as usize * 4) {
+                cancel.check()?;
+                for pixel in row.chunks_exact_mut(4) {
+                    let alpha = u16::from(pixel[3]);
+                    for channel in &mut pixel[..3] {
+                        *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+        bgra
+    } else {
+        let _native = limits.resources().scratch.reserve(native_size)?;
+        let mut full = vec![0; native_size];
+        cancel.check()?;
+        // SAFETY: input and output are live. Output has exactly src_w * src_h * 4 bytes.
+        let code = unsafe {
+            vy_webp_decode_bgra8(
+                bytes.as_ptr(),
+                bytes.len(),
+                src_w,
+                src_h,
+                0,
+                full.as_mut_ptr(),
+                full.len(),
+            )
+        };
+        cancel.check()?;
+        status(NativeLibrary::Webp, code)?;
+        if !icc.is_empty() {
+            match crate::raster::transform_bgra8_to_srgb(&icc, false, &mut full, limits, cancel) {
+                Ok(()) => {}
+                Err(error @ FormatError::Core(CoreError::Cancelled)) => return Err(error),
+                Err(_) => return Ok(None),
+            }
+        }
+        crate::raster::pack_reduced_bgra8_from_straight_bgra(
+            source, dimensions, size, &full, cancel,
+        )?
+    };
+    Ok(Some((
+        crate::Bgra8Fit {
+            dimensions,
+            bgra,
+            reservation,
+        },
+        source,
+    )))
 }
 
 pub(crate) fn decode_webp_viewing(
@@ -1302,4 +1412,143 @@ pub(crate) fn decode_svg_raster(
         limits,
         cancel,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lossless_webp(dimensions: [u32; 2], rgba: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 4096];
+        let mut written = 0;
+        // SAFETY: the input is exactly width * height * 4 and the output is live.
+        let code = unsafe {
+            vy_webp_encode(
+                rgba.as_ptr(),
+                dimensions[0],
+                dimensions[1],
+                4,
+                100,
+                1,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut written,
+            )
+        };
+        assert_eq!(code, 0);
+        bytes.truncate(written);
+        bytes
+    }
+
+    fn attach_icc(webp: &[u8], [width, height]: [u32; 2], profile: &[u8]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x30\0\0\0".to_vec();
+        bytes.extend(&(width - 1).to_le_bytes()[..3]);
+        bytes.extend(&(height - 1).to_le_bytes()[..3]);
+        bytes.extend(b"ICCP");
+        bytes.extend((profile.len() as u32).to_le_bytes());
+        bytes.extend(profile);
+        if !profile.len().is_multiple_of(2) {
+            bytes.push(0);
+        }
+        bytes.extend(&webp[12..]);
+        let length = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&length.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn webp_bgra_fit_preserves_opaque_translucent_scaled_and_profiled_colours() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let source = [8, 4];
+        let rgba: Vec<_> = (0..32)
+            .flat_map(|i| {
+                if i % 8 < 4 {
+                    [220, 44, 10, 255]
+                } else {
+                    [20, 60, 200, 128]
+                }
+            })
+            .collect();
+        let bytes = lossless_webp(source, &rgba);
+        let raster = decode_webp_raster(&bytes, &limits, &cancel).unwrap();
+        assert_eq!(
+            &raster.samples[..],
+            &rgba.iter().map(|&v| u16::from(v) * 257).collect::<Vec<_>>()
+        );
+        let (native, original) = decode_webp_fit_bgra8(&bytes, 8, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(native.dimensions, source);
+        assert_eq!(original, source);
+        for (pixel, rgba) in native.bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+            assert_eq!(pixel[3], rgba[3]);
+            for c in 0..3 {
+                let expected = ((u16::from(rgba[2 - c]) * u16::from(rgba[3]) + 127) / 255) as u8;
+                assert!(pixel[c].abs_diff(expected) <= u8::from(rgba[3] != 255));
+            }
+        }
+        let (scaled, original) = decode_webp_fit_bgra8(&bytes, 3, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original, source);
+        assert_eq!(scaled.dimensions, [3, 1]);
+        assert_eq!(&scaled.bgra[..4], &native.bgra[..4]);
+        assert_eq!(scaled.bgra[11], native.bgra[19]);
+        for (scaled, full) in scaled.bgra[8..11].iter().zip(&native.bgra[16..19]) {
+            assert!(scaled.abs_diff(*full) <= 1);
+        }
+        assert!((128..255).contains(&scaled.bgra[7]));
+
+        let profile = crate::icc::rgb_profile(RgbSpace::LinearRec2020).unwrap();
+        let bytes = attach_icc(&bytes, source, &profile);
+        let raster = decode_webp_raster(&bytes, &limits, &cancel).unwrap();
+        assert_eq!(&raster.profile[..], &profile[..]);
+        let (tagged, _) = decode_webp_fit_bgra8(&bytes, 8, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        let expected = crate::raster::pack_srgb8_fit(&raster, source, rgba.len(), &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_ne!(tagged.bgra, native.bgra);
+        for (pixel, rgba) in tagged.bgra.chunks_exact(4).zip(expected.chunks_exact(4)) {
+            assert_eq!(pixel, [rgba[2], rgba[1], rgba[0], rgba[3]]);
+        }
+        let (scaled_tagged, _) = decode_webp_fit_bgra8(&bytes, 3, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scaled_tagged.dimensions, [3, 1]);
+        assert_eq!(&scaled_tagged.bgra[..4], &tagged.bgra[..4]);
+        assert_eq!(scaled_tagged.bgra[11], tagged.bgra[19]);
+        for (scaled, full) in scaled_tagged.bgra[8..11].iter().zip(&tagged.bgra[16..19]) {
+            assert!(scaled.abs_diff(*full) <= 1);
+        }
+        assert_eq!(scaled_tagged.bgra[7], scaled.bgra[7]);
+    }
+
+    #[test]
+    fn webp_bgra_fit_downscales_high_contrast_in_linear_light() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        // 2x2 black/white vertical stripes average to 0.5 linear (~188 sRGB), not 128 sRGB.
+        let rgba = [
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let bytes = lossless_webp([2, 2], &rgba);
+        let (fit, source) = decode_webp_fit_bgra8(&bytes, 1, &limits, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, [2, 2]);
+        assert_eq!(fit.dimensions, [1, 1]);
+        let (viewing, _) = decode_webp_viewing(&bytes, &limits, &cancel).unwrap();
+        let expected = match viewing {
+            ViewingPixels::Srgb8(compact) => compact.pack_fit([1, 1], 4, &cancel).unwrap(),
+            ViewingPixels::Integer(_) => unreachable!(),
+        };
+        assert_eq!(
+            fit.bgra,
+            [expected[2], expected[1], expected[0], expected[3]]
+        );
+        assert_eq!(fit.bgra, [188, 188, 188, 255]);
+    }
 }

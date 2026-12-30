@@ -314,7 +314,7 @@ pub(super) fn scrollable_row(row: &gtk::Box, name: &str) -> gtk::Box {
             "{bar_name}-scroll-{name}",
             bar_name = bar.widget_name()
         ));
-        button.set_tooltip_text(Some(label));
+        set_deferred_tooltip(&button, label);
         button.update_property(&[gtk::accessible::Property::Label(label)]);
         button.set_focusable(false);
         button.set_visible(false);
@@ -569,6 +569,7 @@ fn opacity_glyph() -> gtk::DrawingArea {
     icon
 }
 pub(super) struct Comparison {
+    readouts_scheduled: Cell<bool>,
     pub root: gtk::Box,
     pub panes: [Pane; 4],
     grid: gtk::Grid,
@@ -630,7 +631,7 @@ impl Comparison {
         back_content.append(&back_label);
         back.set_child(Some(&back_content));
         back.update_property(&[gtk::accessible::Property::Label("Back to Browser")]);
-        back.set_tooltip_text(Some("Back to Browser"));
+        set_deferred_tooltip(&back, "Back to Browser");
         back.set_widget_name("comparison-return");
         tools.append(&action_spacer());
         let linked = gtk::ToggleButton::with_label("Link views");
@@ -640,13 +641,13 @@ impl Comparison {
         linked.set_widget_name("comparison-linked");
         linked.update_property(&[gtk::accessible::Property::Label("Link views")]);
         let help = "Link zoom and pan · hold Ctrl to operate on one image · View only; does not do pixel alignment";
-        linked.set_tooltip_text(Some(help));
+        set_tooltip_if_changed(&linked, Some(help));
         linked.update_property(&[gtk::accessible::Property::Description(help)]);
         let targets = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         for slot in 1..=4 {
             let button = gtk::Button::with_label(&slot.to_string());
             button.set_widget_name(&format!("comparison-slot-{slot}"));
-            button.set_tooltip_text(Some(&format!("Select image {slot}")));
+            set_deferred_tooltip(&button, &format!("Select image {slot}"));
             targets.append(&button);
         }
         let names = gtk::ToggleButton::with_label("Filenames");
@@ -656,14 +657,14 @@ impl Comparison {
         let details = gtk::ToggleButton::with_label("EXIF");
         details.add_css_class("flat");
         details.add_css_class("bar-toggle");
-        details.set_tooltip_text(Some("Show EXIF and image facts"));
+        set_deferred_tooltip(&details, "Show EXIF and image facts");
         let histogram = gtk::ToggleButton::with_label("Histogram");
         histogram.add_css_class("flat");
         histogram.add_css_class("bar-toggle");
         let smoothing = gtk::ToggleButton::with_label("Smoothing");
         smoothing.add_css_class("flat");
         smoothing.add_css_class("bar-toggle");
-        smoothing.set_tooltip_text(Some("Smooth preview interpolation"));
+        set_deferred_tooltip(&smoothing, "Smooth preview interpolation");
         smoothing.set_active(true);
 
         // Centered comparison tools: R→L (left) | L→R (right) + compact Opacity menu + Link views.
@@ -671,18 +672,19 @@ impl Comparison {
         overlay.set_child(Some(&overlay_button_content(true, "R → L")));
         overlay.add_css_class("comparison-overlay-btn");
         overlay.set_widget_name("comparison-overlay-right");
-        overlay.set_tooltip_text(Some(
+        set_deferred_tooltip(&overlay,
             "Overlay right image onto left pane (hold Ctrl+Tab for quick check); no pixel alignment",
-        ));
+        );
         overlay.update_property(&[gtk::accessible::Property::Label("Right over left")]);
 
         let overlay_reverse = gtk::ToggleButton::new();
         overlay_reverse.set_child(Some(&overlay_button_content(false, "L → R")));
         overlay_reverse.add_css_class("comparison-overlay-btn");
         overlay_reverse.set_widget_name("comparison-overlay-left");
-        overlay_reverse.set_tooltip_text(Some(
+        set_deferred_tooltip(
+            &overlay_reverse,
             "Overlay left image onto right pane; no pixel alignment",
-        ));
+        );
         overlay_reverse.update_property(&[gtk::accessible::Property::Label("Left over right")]);
 
         let directions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -759,9 +761,9 @@ impl Comparison {
         let opacity_menu = gtk::MenuButton::builder()
             .child(&opacity_menu_content)
             .popover(&opacity_popover)
-            .tooltip_text("Overlay opacity")
             .sensitive(false)
             .build();
+        set_deferred_tooltip(&opacity_menu, "Overlay opacity");
         opacity_menu.set_widget_name("comparison-overlay-opacity-menu");
         opacity_menu.add_css_class("flat");
         opacity_menu.add_css_class("comparison-opacity-menu");
@@ -899,7 +901,7 @@ impl Comparison {
         ] {
             let b = gtk::Button::with_label(text);
             b.set_widget_name(&format!("comparison-{name}"));
-            b.set_tooltip_text(Some(text));
+            set_deferred_tooltip(&b, text);
             b.update_property(&[gtk::accessible::Property::Label(text)]);
             if name == "fullscreen" {
                 b.set_icon_name("view-fullscreen-symbolic");
@@ -908,6 +910,7 @@ impl Comparison {
         }
         root.append(&shelf);
         Self {
+            readouts_scheduled: Cell::new(false),
             root,
             panes,
             grid,
@@ -946,6 +949,28 @@ impl Comparison {
 }
 impl Workspace {
     pub(super) fn connect_comparison(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let last = Cell::new(None);
+        observe_layout(&self.window, move |_| {
+            let Some(ui) = weak
+                .upgrade()
+                .filter(|ui| ui.is_compare() && !ui.closed.get())
+            else {
+                last.set(None);
+                return;
+            };
+            let layout = ui.comparison.panes.each_ref().map(|pane| {
+                (
+                    pane.canvas.is_mapped(),
+                    pane.canvas.width(),
+                    pane.canvas.height(),
+                    pane.canvas.scale_factor(),
+                )
+            });
+            if last.replace(Some(layout)) != Some(layout) {
+                ui.layout_comparison();
+            }
+        });
         for (side, pane) in self.comparison.panes.iter().enumerate() {
             let focus = gtk::EventControllerFocus::new();
             let weak = Rc::downgrade(self);
@@ -2021,10 +2046,11 @@ impl Workspace {
                 "{path}\n{facts}\n{status}\n{}",
                 state.error.as_deref().unwrap_or("")
             );
-            pane.heading
-                .set_tooltip_text(Some(&format!("{path}\n{facts}")));
-            pane.canvas
-                .set_tooltip_text((!status.is_empty()).then_some(description.as_str()));
+            set_tooltip_if_changed(&pane.heading, Some(&format!("{path}\n{facts}")));
+            set_tooltip_if_changed(
+                &pane.canvas,
+                (!status.is_empty()).then_some(description.as_str()),
+            );
             pane.canvas.update_property(&[
                 gtk::accessible::Property::Label(&format!("Image {}{active} · {name}", i + 1)),
                 gtk::accessible::Property::Description(&description),
@@ -2139,7 +2165,7 @@ impl Workspace {
                     } else {
                         "view-fullscreen-symbolic"
                     });
-                    button.set_tooltip_text(Some(title));
+                    set_tooltip_if_changed(button, Some(title));
                     button.update_property(&[gtk::accessible::Property::Label(title)]);
                 }
             }
@@ -2197,9 +2223,32 @@ impl Workspace {
             }
         }
         if self.is_compare() {
-            self.status.set_text(&self.comparison_status());
+            self.set_status_text(&self.comparison_status(), None);
+            self.schedule_comparison_readouts();
         }
     }
+
+    fn schedule_comparison_readouts(&self) {
+        if !(self.comparison.histogram.is_active() || self.comparison.details.is_active())
+            || self.comparison.readouts_scheduled.replace(true)
+        {
+            return;
+        }
+        let weak = self.weak_self.clone();
+        glib::idle_add_local_once(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.comparison.readouts_scheduled.set(false);
+            if ui.closed.get() || !ui.is_compare() {
+                return;
+            }
+            for side in 0..ui.comparison.count.get() {
+                if ui.comparison.panes[side].canvas.is_mapped() {
+                    ui.request_comparison_readouts(side);
+                }
+            }
+        });
+    }
+
     fn cancel_comparison_quick_overlay_timer(&self) {
         if let Some(source) = self
             .comparison
@@ -2331,16 +2380,16 @@ impl Workspace {
             },
         )
     }
-    pub(super) fn comparison_pulse(self: &Rc<Self>) {
+    fn layout_comparison(self: &Rc<Self>) {
         if !self.is_compare() {
             return;
         }
+        self.schedule_comparison_readouts();
         for side in 0..self.comparison.count.get() {
             let pane = &self.comparison.panes[side];
             if !pane.canvas.is_mapped() {
                 continue;
             }
-            self.request_comparison_readouts(side);
             let size = (
                 pane.canvas.width(),
                 pane.canvas.height(),
@@ -2352,7 +2401,7 @@ impl Workspace {
             let was_suppressed = pane.info.suppressed();
             pane.info.allocate(size.0, size.1);
             if was_suppressed != pane.info.suppressed() {
-                self.status.set_text(&self.comparison_status());
+                self.set_status_text(&self.comparison_status(), None);
             }
             if size != previous_size {
                 if let Some(geometry) = self.comparison_geometry(side) {
@@ -2592,7 +2641,7 @@ impl Workspace {
     pub(super) fn comparison_control_modifier(&self, down: bool) {
         self.comparison.temporary_single.set(down);
         if self.is_compare() {
-            self.status.set_text(&self.comparison_status());
+            self.set_status_text(&self.comparison_status(), None);
         }
     }
     fn comparison_policy(&self) -> &'static str {

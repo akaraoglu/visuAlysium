@@ -317,7 +317,7 @@ impl RecoverySession {
                 match self.load_record(&record, sink, cancel) {
                     Ok(p) => project = Some(p),
                     Err(FormatError::Core(CoreError::Cancelled)) => {
-                        return Err(CoreError::Cancelled.into())
+                        return Err(CoreError::Cancelled.into());
                     }
                     Err(_) => {
                         status = ReplayStatus::CorruptSequence;

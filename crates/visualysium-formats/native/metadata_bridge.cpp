@@ -149,28 +149,41 @@ extern "C" int vy_lcms_gray_float_cancel(const unsigned char* input_profile,std:
  }catch(...){return VY_EXCEPTION;}
 }
 
-extern "C" int vy_lcms_rgba8_to_srgb(const unsigned char* input_profile,std::size_t input_len,
- int gray,unsigned char* rgba,unsigned int pixels,Cancel cancel,const void* cancel_ctx) noexcept {
- if(!input_profile||!rgba||!pixels||input_len>UINT32_MAX)return VY_INVALID;
+// Skip an exact match to the output profile, allowing its creation time to differ.
+static bool matches_srgb(const unsigned char* input, std::size_t length, cmsHPROFILE srgb) {
+    unsigned char canonical[1024];
+    cmsUInt32Number size = sizeof(canonical);
+    constexpr std::size_t date_start = 24, date_end = 36;
+    return length >= date_end && length <= sizeof(canonical) &&
+        cmsSaveProfileToMem(srgb, canonical, &size) && size == length &&
+        std::memcmp(input, canonical, date_start) == 0 &&
+        std::memcmp(input + date_end, canonical + date_end, length - date_end) == 0;
+}
+
+static int transform_8_to_srgb(const unsigned char* input_profile,std::size_t input_len,
+ int gray,unsigned char* bytes,unsigned int pixels,Cancel cancel,const void* cancel_ctx,
+ cmsUInt32Number format) noexcept {
+ if(!input_profile||!bytes||!pixels||input_len>UINT32_MAX)return VY_INVALID;
  try {
     if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
     const Profile in{cmsOpenProfileFromMem(input_profile,input_len)},out{cmsCreate_sRGBProfile()};
     if(!in.value||!out.value)return -1;
+    if(format == TYPE_BGRA_8 && matches_srgb(input_profile, input_len, out.value)) return 0;
     const cmsColorSpaceSignature space=cmsGetColorSpace(in.value);
     constexpr unsigned int CHUNK=65536;
     if(space==cmsSigRgbData) {
-       const Transform transform{cmsCreateTransform(in.value,TYPE_RGBA_8,out.value,TYPE_RGBA_8,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
+       const Transform transform{cmsCreateTransform(in.value,format,out.value,format,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
        if(!transform.value)return -1;
        for(unsigned int offset=0;offset<pixels;offset+=CHUNK) {
           if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
           const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
-          unsigned char* slice=rgba+std::size_t(offset)*4;
+          unsigned char* slice=bytes+std::size_t(offset)*4;
           cmsDoTransform(transform.value,slice,slice,count);
        }
        return 0;
     }
     if(space==cmsSigGrayData&&gray) {
-       const Transform transform{cmsCreateTransform(in.value,TYPE_GRAYA_8,out.value,TYPE_RGBA_8,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
+       const Transform transform{cmsCreateTransform(in.value,TYPE_GRAYA_8,out.value,format,INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_COPY_ALPHA)};
        if(!transform.value)return -1;
        std::vector<unsigned char> chunk;
        chunk.reserve(std::size_t(pixels<CHUNK?pixels:CHUNK)*2);
@@ -178,7 +191,7 @@ extern "C" int vy_lcms_rgba8_to_srgb(const unsigned char* input_profile,std::siz
           if(cancel&&cancel(cancel_ctx))return VY_CANCELLED;
           const unsigned int count=(pixels-offset<CHUNK)?(pixels-offset):CHUNK;
           chunk.resize(std::size_t(count)*2);
-          unsigned char* slice=rgba+std::size_t(offset)*4;
+          unsigned char* slice=bytes+std::size_t(offset)*4;
           for(unsigned int i=0;i<count;i++) {
              chunk[std::size_t(i)*2]=slice[std::size_t(i)*4];
              chunk[std::size_t(i)*2+1]=slice[std::size_t(i)*4+3];
@@ -189,4 +202,14 @@ extern "C" int vy_lcms_rgba8_to_srgb(const unsigned char* input_profile,std::siz
     }
     return -1;
  }catch(...){return VY_EXCEPTION;}
+}
+
+extern "C" int vy_lcms_rgba8_to_srgb(const unsigned char* profile,std::size_t length,
+ int gray,unsigned char* pixels,unsigned int count,Cancel cancel,const void* context) noexcept {
+ return transform_8_to_srgb(profile,length,gray,pixels,count,cancel,context,TYPE_RGBA_8);
+}
+
+extern "C" int vy_lcms_bgra8_to_srgb(const unsigned char* profile,std::size_t length,
+ int gray,unsigned char* pixels,unsigned int count,Cancel cancel,const void* context) noexcept {
+ return transform_8_to_srgb(profile,length,gray,pixels,count,cancel,context,TYPE_BGRA_8);
 }

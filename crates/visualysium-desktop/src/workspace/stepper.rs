@@ -1,5 +1,6 @@
 //! Universal centered numeric stepper (`[ − | value | + ]`) and bipolar studio scale track.
 use super::inspector::{numeric_readout, numeric_text};
+use super::set_deferred_tooltip;
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -673,9 +674,9 @@ impl CenteredStepper {
         self.sync_button_bounds();
     }
 
-    pub(super) fn set_tooltip_text(&self, text: Option<&str>) {
-        self.0.entry.set_tooltip_text(text);
-        self.0.root.set_tooltip_text(text);
+    pub(super) fn set_deferred_tooltip(&self, text: &str) {
+        set_deferred_tooltip(&self.0.entry, text);
+        set_deferred_tooltip(&self.0.root, text);
     }
 
     pub(super) fn set_accessible_label(&self, label: &str) {

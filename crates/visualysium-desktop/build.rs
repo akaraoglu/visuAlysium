@@ -3,9 +3,11 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=resources/app.gresource.xml");
     println!("cargo:rerun-if-changed=resources/style.css");
-    println!(
-        "cargo:rerun-if-changed=resources/icons/512x512/apps/io.github.visualysium.Visualysium.png"
-    );
+    for size in [32, 48, 64, 128, 256, 512] {
+        println!(
+            "cargo:rerun-if-changed=resources/icons/{size}x{size}/apps/io.github.visualysium.Visualysium.png"
+        );
+    }
     println!("cargo:rerun-if-changed=resources/brand/main_logo_black.png");
     println!("cargo:rerun-if-changed=resources/brand/main_logo.png");
     let target =

@@ -186,8 +186,9 @@ fn native_texture_async_clipboard_scale_and_text_focus() {
     );
     assert_eq!(canvas.texture().unwrap().width(), 257);
     // Actual 100% mapping: 65 source pixels cover 65 physical framebuffer pixels at both scales.
+    // DisplayFrame stores Cairo-native premultiplied BGRA8, so opaque red is [0, 0, 255, 255].
     presenter
-        .submit(|| DisplayFrame::new(65, 8, 260, [255, 0, 0, 255].repeat(65 * 8)))
+        .submit(|| DisplayFrame::new(65, 8, 260, [0, 0, 255, 255].repeat(65 * 8)))
         .unwrap();
     until(|| presenter.pending() == 0);
     settle();

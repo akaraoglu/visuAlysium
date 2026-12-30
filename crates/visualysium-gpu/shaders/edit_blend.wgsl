@@ -327,7 +327,7 @@ fn mip_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Direct viewport display packer: packs clipped linear-Rec2020 tile pixels into
-// premultiplied sRGB RGBA8 bytes inside a single flat viewport buffer.
+// premultiplied sRGB bytes inside a single flat viewport buffer.
 struct PackParams {
     copy_w: u32,
     copy_h: u32,
@@ -336,7 +336,7 @@ struct PackParams {
     dst_x0: u32,
     dst_y0: u32,
     viewport_w: u32,
-    _pad: u32,
+    bgra: u32,
 };
 
 @group(0) @binding(0) var<storage, read> pack_src: array<vec4<f32>>;
@@ -345,6 +345,9 @@ struct PackParams {
 
 fn srgb_clamped(v: f32) -> f32 {
     let x = clamp(v, 0.0, 1.0);
+    if x == 1.0 {
+        return 1.0;
+    }
     if x <= 0.0031308 {
         return 12.92 * x;
     }
@@ -372,8 +375,11 @@ fn pack_display_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = dot(p.rgb, vec3<f32>(-0.0181507634, -0.1005788980, 1.1187296614));
     let dx = pp.dst_x0 + gid.x;
     let dy = pp.dst_y0 + gid.y;
-    pack_dst[dy * pp.viewport_w + dx] = byte_even(srgb_clamped(r) * p.a)
+    let red = byte_even(srgb_clamped(r) * p.a);
+    let blue = byte_even(srgb_clamped(b) * p.a);
+    let bgra = pp.bgra != 0u;
+    pack_dst[dy * pp.viewport_w + dx] = select(red, blue, bgra)
         | (byte_even(srgb_clamped(g) * p.a) << 8u)
-        | (byte_even(srgb_clamped(b) * p.a) << 16u)
+        | (select(blue, red, bgra) << 16u)
         | (byte_even(p.a) << 24u);
 }

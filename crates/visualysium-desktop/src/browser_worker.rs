@@ -110,10 +110,17 @@ impl BrowserWorker {
                 let mut owned: Vec<Arc<Snapshot>> = Vec::new();
                 loop {
                     owned.retain(|s| Arc::strong_count(s) > 1);
-                    let mut request = match jobs.recv_timeout(Duration::from_millis(16)) {
-                        Ok(r) => r,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(_) => break,
+                    let mut request = if owned.len() <= 1 {
+                        match jobs.recv() {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        }
+                    } else {
+                        match jobs.recv_timeout(Duration::from_millis(250)) {
+                            Ok(r) => r,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
                     };
                     let result = (|| {
                         if !request.path.is_absolute() {

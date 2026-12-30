@@ -71,6 +71,13 @@ fn input(args: &[&str]) -> String {
     settle();
     String::from_utf8(o.stdout).unwrap()
 }
+fn rgba_to_bgra(mut bytes: Vec<u8>) -> Vec<u8> {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    bytes
+}
+
 fn rgba(texture: &gdk::Texture) -> Vec<u8> {
     let mut d = gdk::TextureDownloader::new(texture);
     d.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
@@ -483,7 +490,7 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     // GDK texture alias, including after the original texture handle is dropped.
     let ui = visualysium_core::limits::Resources::default().ui;
     let baseline = ui.used();
-    let owned_texture = DisplayFrame::new(1, 1, 4, vec![1, 2, 3, 255])
+    let owned_texture = DisplayFrame::new(1, 1, 4, rgba_to_bgra(vec![1, 2, 3, 255]))
         .unwrap()
         .texture();
     assert_eq!(ui.used(), baseline + 4);
@@ -596,7 +603,12 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
         .submit(move || {
             let out = hardware();
             send.send((out.rgba8.clone(), out.report.clone())).unwrap();
-            DisplayFrame::new(out.width, out.height, out.width as usize * 4, out.rgba8)
+            DisplayFrame::new(
+                out.width,
+                out.height,
+                out.width as usize * 4,
+                rgba_to_bgra(out.rgba8),
+            )
         })
         .unwrap();
     until(|| presenter.pending() == 0);
@@ -623,7 +635,7 @@ fn hardware_bytes_native_framebuffer_clipboard_input_and_entrypoint() {
     let mut padded = vec![0; 512 * 8];
     for row in padded.chunks_exact_mut(512) {
         for p in row[..65 * 4].chunks_exact_mut(4) {
-            p.copy_from_slice(&[203, 17, 71, 255]);
+            p.copy_from_slice(&[71, 17, 203, 255]);
         }
     }
     let expected = [203, 17, 71, 255].repeat(65 * 8);

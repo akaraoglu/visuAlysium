@@ -181,7 +181,7 @@ impl Workspace {
                 text.set_xalign(0.);
                 text.set_hexpand(true);
                 text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                text.set_tooltip_text(Some(label));
+                set_deferred_tooltip(&text, label);
                 let labels = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 labels.set_hexpand(true);
                 labels.append(&text);
@@ -209,7 +209,7 @@ impl Workspace {
                 metadata.set_wrap_mode(gtk::pango::WrapMode::WordChar);
                 labels.append(&metadata);
                 let measured = Cell::new(None);
-                labels.add_tick_callback(move |labels, _| {
+                observe_layout(&labels, move |labels| {
                     let font_metrics = |label: &gtk::Label| {
                         let context = label.pango_context();
                         (
@@ -245,7 +245,6 @@ impl Workspace {
                             text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
                         }
                     }
-                    glib::ControlFlow::Continue
                 });
                 row.update_property(&[gtk::accessible::Property::Label(&format!(
                     "{at}, {label}, {cue}"
@@ -349,7 +348,7 @@ impl Workspace {
             let b = gtk::Button::with_label(actions::get(id).label);
             let reason = self.reason(id);
             b.set_sensitive(reason.is_none());
-            b.set_tooltip_text(reason.as_deref());
+            set_tooltip_if_changed(&b, reason.as_deref());
             let weak = Rc::downgrade(self);
             let d = dialog.downgrade();
             b.connect_clicked(move |_| {
@@ -446,7 +445,11 @@ impl Workspace {
             }
             content.append(&row);
         }
-        unavailable(&content, "Rename / Compare / Pin snapshot", "The current public document API has no snapshot rename or standalone snapshot preview connection. Restore and Delete use the real document service.");
+        unavailable(
+            &content,
+            "Rename / Compare / Pin snapshot",
+            "The current public document API has no snapshot rename or standalone snapshot preview connection. Restore and Delete use the real document service.",
+        );
         dialog.present();
     }
     pub(super) fn presets_dialog(self: &Rc<Self>) {
@@ -479,7 +482,11 @@ impl Workspace {
             "Import / Export local preset",
             "Locate missing LUT or version",
         ] {
-            unavailable(&content, label, "Validated preset capture, storage and atomic application are not connected. No partial operation will be applied.");
+            unavailable(
+                &content,
+                label,
+                "Validated preset capture, storage and atomic application are not connected. No partial operation will be applied.",
+            );
         }
         dialog.present();
     }
@@ -505,7 +512,13 @@ impl Workspace {
         if self.redo_prompt.replace(true) {
             return true;
         }
-        let dialog = adw::MessageDialog::new(Some(&self.window), Some("Replace the redo branch?"), Some("This new edit starts at an earlier history state. Continue replaces its later redo branch. Cancel keeps the document and all redo history."));
+        let dialog = adw::MessageDialog::new(
+            Some(&self.window),
+            Some("Replace the redo branch?"),
+            Some(
+                "This new edit starts at an earlier history state. Continue replaces its later redo branch. Cancel keeps the document and all redo history.",
+            ),
+        );
         dialog.set_widget_name("redo-branch-prompt");
         dialog.add_responses(&[("cancel", "Cancel"), ("continue", "Continue")]);
         dialog.set_close_response("cancel");
@@ -752,7 +765,11 @@ impl Workspace {
             "Retry Failed / Remove Completed",
             "Reveal Output / Captured job details",
         ] {
-            unavailable(&content, label, "Captured batch jobs, dispatch, output receipts and cancellation are unavailable. Local selection changes do not execute processing.");
+            unavailable(
+                &content,
+                label,
+                "Captured batch jobs, dispatch, output receipts and cancellation are unavailable. Local selection changes do not execute processing.",
+            );
         }
         footer.prepend(&body("No jobs executed"));
         dialog.present();
@@ -794,20 +811,33 @@ impl Workspace {
         columns.append(&detail);
         content.append(&columns);
         let main = self.window.downgrade();
-        dialog.add_tick_callback(move |_, _| {
+        observe_layout(&dialog, move |_| {
             if let Some(main) = main.upgrade() {
                 let wide = main.width() >= 1100;
-                columns.set_orientation(if wide {
+                let orientation = if wide {
                     gtk::Orientation::Horizontal
                 } else {
                     gtk::Orientation::Vertical
-                });
-                sets.set_width_request(if wide { 320 } else { -1 });
+                };
+                if columns.orientation() != orientation {
+                    columns.set_orientation(orientation);
+                }
+                let width = if wide { 320 } else { -1 };
+                if sets.width_request() != width {
+                    sets.set_width_request(width);
+                }
             }
-            glib::ControlFlow::Continue
         });
-        unavailable(&content, "Scan / Retry scan", "Recovery location discovery and bounded scan are not connected. No empty, loading, error or integrity result has been asserted.");
-        unavailable(&content, "Select verified endpoint / Recover Readable Content / Save Preview", "A verified recovery reader and preview are required. Recovery must create a new unsaved tab; it must never overwrite the base file.");
+        unavailable(
+            &content,
+            "Scan / Retry scan",
+            "Recovery location discovery and bounded scan are not connected. No empty, loading, error or integrity result has been asserted.",
+        );
+        unavailable(
+            &content,
+            "Select verified endpoint / Recover Readable Content / Save Preview",
+            "A verified recovery reader and preview are required. Recovery must create a new unsaved tab; it must never overwrite the base file.",
+        );
         unavailable(
             &content,
             "Recover Selected",
@@ -821,7 +851,11 @@ impl Workspace {
             }
         });
         footer.prepend(&keep);
-        unavailable(&content, "Discard Selected…", "Recovery deletion is unavailable in this task. No recovery data or originals will be deleted.");
+        unavailable(
+            &content,
+            "Discard Selected…",
+            "Recovery deletion is unavailable in this task. No recovery data or originals will be deleted.",
+        );
         content.append(&body("Discard would require confirmation naming every selected set, defaulting to Keep, and excluding other live sessions. Partial tails require a last-verified-state warning before recovery."));
         dialog.present();
     }
@@ -893,7 +927,9 @@ fn batch_output(
         || [".", ".."].contains(&name.as_str())
         || name.contains(['/', '\\', '{', '}', '\0'])
     {
-        return Err("Output name must be a nonempty filename, using only {name} / {index} substitutions and no path separators.");
+        return Err(
+            "Output name must be a nonempty filename, using only {name} / {index} substitutions and no path separators.",
+        );
     }
     if folder.trim().is_empty() {
         return Err("Choose a destination folder to review output names.");

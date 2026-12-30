@@ -1,5 +1,5 @@
 use crate::{
-    canvas::{display_pixel, DisplayFrame, MAX_DISPLAY_BYTES},
+    canvas::{display_pixel, rgba_to_bgra_in_place, DisplayFrame, MAX_DISPLAY_BYTES},
     view::RenderRegion,
 };
 #[cfg(unix)]
@@ -13,7 +13,8 @@ use std::{
 };
 use visualysium_core::{limits, CancelToken, CoreError, LimitKind, LinearFrame, ResourceLimits};
 use visualysium_formats::{
-    decode_for_viewing, decode_jpeg_detail_srgb8, decode_jpeg_fit_srgb8, FormatError, ViewingRaster,
+    decode_for_viewing, decode_jpeg_detail_bgra8, decode_jpeg_fit_bgra8, decode_webp_fit_bgra8,
+    FormatError, ViewingRaster,
 };
 
 pub(super) const VIEW_UI_BYTES: usize = 320 << 20;
@@ -232,7 +233,7 @@ impl FitRenderer {
                     frame.width(),
                     frame.height(),
                     frame.width() as usize * 4,
-                    packed.rgba,
+                    packed.bgra,
                     packed.reservation,
                 )
             });
@@ -575,34 +576,41 @@ fn open_with_limits(
     cancel.check()?;
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let stamp = FileStamp::from(file.metadata().map_err(|e| e.to_string())?);
-    if renderer.is_none() {
-        let started = Instant::now();
-        if let Some((packed, dimensions)) = decode_jpeg_fit_srgb8(&mut file, edge, limits, cancel)?
-        {
-            let source = ViewSource {
-                path: path.to_owned(),
-                dimensions,
-                stamp,
-                camera_preview: false,
-            };
-            let [width, height] = packed.dimensions;
-            let display = DisplayFrame::reserved_premultiplied(
-                width,
-                height,
-                width as usize * 4,
-                packed.rgba,
-                packed.reservation,
-            )?;
-            cancel.check()?;
-            source.validate(&file)?;
-            super::loading_stage("viewer_jpeg_fit_srgb8", started);
-            return Ok(Ok(ViewedPhoto {
-                source,
-                fit: display,
-                decoded: None,
-                initial_detail: None,
-            }));
-        }
+    let started = Instant::now();
+    let native = decode_webp_fit_bgra8(&mut file, edge, limits, cancel)?;
+    let native = if native.is_none()
+        && renderer
+            .as_ref()
+            .is_none_or(|r| !r.try_gpu && r.gpu.is_none())
+    {
+        decode_jpeg_fit_bgra8(&mut file, edge, limits, cancel)?
+    } else {
+        native
+    };
+    if let Some((packed, dimensions)) = native {
+        let source = ViewSource {
+            path: path.to_owned(),
+            dimensions,
+            stamp,
+            camera_preview: false,
+        };
+        let [width, height] = packed.dimensions;
+        let display = DisplayFrame::reserved_premultiplied(
+            width,
+            height,
+            width as usize * 4,
+            packed.bgra,
+            packed.reservation,
+        )?;
+        cancel.check()?;
+        source.validate(&file)?;
+        super::loading_stage("viewer_native_fit_bgra8", started);
+        return Ok(Ok(ViewedPhoto {
+            source,
+            fit: display,
+            decoded: None,
+            initial_detail: None,
+        }));
     }
     let started = Instant::now();
     let Some(decoded) = decode_for_viewing(&mut file, Some(edge), limits, cancel)? else {
@@ -642,7 +650,9 @@ fn fit_display(
     cancel.check()?;
     if renderer.is_none() {
         let started = Instant::now();
-        if let Some(packed) = decoded.fit_srgb8(edge, limits, cancel)? {
+        if let Some(mut packed) = decoded.fit_srgb8(edge, limits, cancel)? {
+            rgba_to_bgra_in_place(&mut packed.rgba);
+            cancel.check()?;
             let [width, height] = packed.dimensions;
             let display = DisplayFrame::reserved_premultiplied(
                 width,
@@ -697,7 +707,7 @@ pub(crate) fn detail(
         });
     }
     let started = Instant::now();
-    if let Some(packed) = decode_jpeg_detail_srgb8(
+    if let Some(packed) = decode_jpeg_detail_bgra8(
         &mut file,
         source.dimensions,
         region.roi,
@@ -710,7 +720,7 @@ pub(crate) fn detail(
             width,
             height,
             width as usize * 4,
-            packed.rgba,
+            packed.bgra,
             packed.reservation,
         )?;
         cancel.check()?;
@@ -753,6 +763,8 @@ fn encode_detail(
         let reservation = limits.resources().ui.reserve(size)?;
         let mut bytes = vec![0; size];
         source.copy_srgb8_detail(roi, &mut bytes, limits, cancel)?;
+        rgba_to_bgra_in_place(&mut bytes);
+        cancel.check()?;
         return Ok(DisplayFrame::reserved_premultiplied(
             roi.width,
             roi.height,
@@ -957,10 +969,10 @@ mod tests {
             assert_eq!(cold.fit.as_ref(), reference.as_ref(), "cold {fixture}");
             match fixture {
                 "tagged16.png" | "tagged16.tiff" => {
-                    assert_eq!(cold.fit.as_ref(), [60, 81, 109, 128, 0, 13, 255, 255]);
+                    assert_eq!(cold.fit.as_ref(), [109, 81, 60, 128, 255, 13, 0, 255]);
                 }
                 "private-oriented.png" | "oriented.tiff" => {
-                    assert_eq!(cold.fit.as_ref(), [24, 46, 89, 128, 0, 1, 255, 255]);
+                    assert_eq!(cold.fit.as_ref(), [89, 46, 24, 128, 255, 1, 0, 255]);
                 }
                 _ => {}
             }
@@ -1115,7 +1127,7 @@ mod tests {
             .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
         std::fs::copy(&fixture, &path).unwrap();
         let viewed = open(&path, 1440, &CancelToken::default()).unwrap().unwrap();
-        assert!(viewed.decoded.is_some());
+        assert!(viewed.decoded.is_none());
         let source = viewed.source;
         assert!(source.open().is_ok());
         let mut warm_fits = WarmFits::default();
@@ -1191,7 +1203,7 @@ mod tests {
     #[test]
     fn decoded_cache_uses_file_identity_and_drops_other_folders() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+            .join("../visualysium-formats/tests/data/common-raster/srgb.png");
         let cancel = CancelToken::default();
         let photo = open(&fixture, 1440, &cancel).unwrap().unwrap();
         let pixels = photo.decoded.unwrap();
@@ -1204,7 +1216,7 @@ mod tests {
         cache.remember(&replaced, pixels.clone());
         assert!(cache.get(&photo.source).is_none());
         let mut different_folder = replaced.clone();
-        different_folder.path = fixture.parent().unwrap().join("other/photo.jpg");
+        different_folder.path = fixture.parent().unwrap().join("other/photo.png");
         cache.remember(&different_folder, pixels);
         cache.retain_folder(&different_folder.path);
         assert!(cache.get(&replaced).is_none());

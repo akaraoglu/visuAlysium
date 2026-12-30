@@ -2,8 +2,10 @@
 use super::instruments::widgets;
 use super::*;
 
+const HUD_IDLE: Duration = Duration::from_millis(1500);
+
 fn keep_hud(hover: bool, focus: bool, gesture: bool, idle: Duration) -> bool {
-    hover || focus || gesture || idle < Duration::from_millis(1500)
+    hover || focus || gesture || idle < HUD_IDLE
 }
 
 impl Workspace {
@@ -31,19 +33,19 @@ impl Workspace {
             row.append(button);
         };
         toggle(&self.image_histogram, "image-histogram", "histogram");
-        self.image_exif
-            .set_tooltip_text(Some("Show EXIF and image facts"));
+        set_deferred_tooltip(&self.image_exif, "Show EXIF and image facts");
         toggle(&self.image_exif, "image-properties-toggle", "properties");
-        self.image_smoothing
-            .set_tooltip_text(Some("Smooth preview interpolation"));
+        set_deferred_tooltip(&self.image_smoothing, "Smooth preview interpolation");
         toggle(&self.image_smoothing, "image-smoothing", "smoothing");
         self.image_keep_view.add_css_class("flat");
         self.image_keep_view.add_css_class("bar-toggle");
         self.image_keep_view.set_widget_name("image-keep-view");
         self.image_keep_view.set_focus_on_click(false);
         self.image_keep_view.set_action_name(Some("win.keep-view"));
-        self.image_keep_view
-            .set_tooltip_text(Some("Keep current zoom and pan when switching photos"));
+        set_deferred_tooltip(
+            &self.image_keep_view,
+            "Keep current zoom and pan when switching photos",
+        );
         self.compact_action_bar(self.client_width());
     }
 
@@ -113,6 +115,38 @@ impl Workspace {
             }
         });
         self.hud.set_child(Some(&capsule));
+        let weak = Rc::downgrade(self);
+        self.window.connect_focus_widget_notify(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade().filter(|ui| ui.hud.reveals_child()) {
+                    ui.hud_activity.set(Instant::now());
+                    ui.schedule_pulse();
+                }
+            });
+        });
+        let weak = Rc::downgrade(self);
+        let pinned = Cell::new(false);
+        observe_layout(&self.hud, move |_| {
+            if let Some(ui) = weak.upgrade().filter(|ui| {
+                ui.hud.reveals_child() && (ui.viewer.get() || ui.window.is_fullscreen())
+            }) {
+                let interacting = ui.hud_interacting();
+                if pinned.replace(interacting) != interacting {
+                    ui.hud_activity.set(Instant::now());
+                    ui.schedule_pulse();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.hud.connect_map(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.schedule_pulse();
+                }
+            });
+        });
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         motion.connect_enter(move |_, _, _| {
@@ -161,12 +195,39 @@ impl Workspace {
     pub(super) fn reveal_hud(&self) {
         let has_photo = self.tabs.borrow().active().is_some();
         let editor = self.is_single_view();
-        self.hud.set_visible(editor && has_photo);
-        if !has_photo {
+        let show = editor && has_photo;
+        if !show {
+            set_visible(&self.hud, false);
             return;
         }
         self.hud_activity.set(Instant::now());
-        self.hud.set_reveal_child(true);
+        // Reveal before mapping from hidden state so GTK maps child controls
+        // synchronously on frame 0 instead of deferring them to a transition tick.
+        if !self.hud.reveals_child() {
+            self.hud.set_reveal_child(true);
+        }
+        set_visible(&self.hud, true);
+        self.sync_zoom_presets();
+        self.schedule_pulse();
+    }
+
+    pub(super) fn sync_hud_visibility(&self) {
+        let has_photo = self.tabs.borrow().active().is_some();
+        let show = self.is_single_view() && has_photo;
+        let was_visible = self.hud.is_visible();
+        if !show {
+            set_visible(&self.hud, false);
+            return;
+        }
+        if !was_visible || (!self.viewer.get() && !self.window.is_fullscreen()) {
+            self.hud_activity.set(Instant::now());
+            if !self.hud.reveals_child() {
+                self.hud.set_reveal_child(true);
+            }
+        }
+        set_visible(&self.hud, true);
+        self.sync_zoom_presets();
+        self.schedule_pulse();
     }
 
     pub(super) fn sync_fullscreen_chrome(&self) {
@@ -230,16 +291,15 @@ impl Workspace {
         }
     }
 
-    pub(super) fn pulse_hud(&self) {
-        if self.header.is_visible() {
-            self.header_slot.set_height_request(
-                self.header
-                    .measure(gtk::Orientation::Vertical, self.window.width())
-                    .1
-                    .max(48),
-            );
-        }
-        let automatic = self.viewer.get() || self.window.is_fullscreen();
+    pub(super) fn hud_deadline(&self) -> Option<Instant> {
+        (self.hud.is_mapped()
+            && self.hud.reveals_child()
+            && (self.viewer.get() || self.window.is_fullscreen())
+            && !self.hud_interacting())
+        .then(|| self.hud_activity.get() + HUD_IDLE)
+    }
+
+    fn hud_interacting(&self) -> bool {
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|w| {
             w == self.hud || w.is_ancestor(&self.hud) || w.is_ancestor(&self.header)
         });
@@ -248,29 +308,19 @@ impl Workspace {
         let popover = chrome
             .iter()
             .any(|w| w.is::<gtk::Popover>() && w.is_visible());
-        if self.hud_hover.get()
+        self.hud_hover.get()
             || focus
             || popover
             || self.drag_active.get()
             || self.local_drag.get().is_some()
+    }
+
+    pub(super) fn pulse_hud(&self) {
+        if self.hud_deadline().is_some()
+            && !keep_hud(false, false, false, self.hud_activity.get().elapsed())
         {
-            self.hud_activity.set(Instant::now());
+            self.hud.set_reveal_child(false);
         }
-        let has_photo = self.tabs.borrow().active().is_some();
-        let editor = self.is_single_view();
-        self.hud.set_visible(editor && has_photo);
-        if !has_photo {
-            return;
-        }
-        let visible = !automatic
-            || keep_hud(
-                self.hud_hover.get(),
-                focus || popover,
-                self.drag_active.get() || self.local_drag.get().is_some(),
-                self.hud_activity.get().elapsed(),
-            );
-        self.hud.set_reveal_child(visible);
-        self.sync_zoom_presets();
     }
 
     pub(super) fn set_viewer(self: &Rc<Self>, viewer: bool) {
@@ -359,6 +409,7 @@ impl Workspace {
         self.update_actions();
         self.update_status();
         self.reveal_hud();
+        self.warm_adjacent_photos();
     }
 
     pub(super) fn reset_session_layout(&self) {
@@ -393,6 +444,7 @@ impl Workspace {
             "keep-view" => {
                 self.keep_view.set(!self.keep_view.get());
                 self.update_instrument_actions();
+                self.warm_adjacent_photos();
                 return;
             }
             _ => unreachable!("unknown image instrument action"),

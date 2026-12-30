@@ -728,7 +728,10 @@ pub(crate) fn normalize(
     } else {
         "explicit default sRGB".into()
     };
-    let detail = format!("{}; {colour}; orientation {} applied once; straight scene-linear Rec2020 alpha; associated={}", raster.detail, raster.orientation, raster.associated);
+    let detail = format!(
+        "{}; {colour}; orientation {} applied once; straight scene-linear Rec2020 alpha; associated={}",
+        raster.detail, raster.orientation, raster.associated
+    );
     Ok((
         LinearFrame::new(w, h, pixels, limits)?.with_reservation(output_charge)?,
         profile,
@@ -765,6 +768,41 @@ extern "C" {
         roi_height: u32,
         output: *mut u8,
         count: usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_jpeg_read_bgra8(
+        data: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        scale: u32,
+        output: *mut u8,
+        count: usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_jpeg_read_region_bgra8(
+        data: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        scale: u32,
+        roi_x: u32,
+        roi_y: u32,
+        roi_width: u32,
+        roi_height: u32,
+        output: *mut u8,
+        count: usize,
+        cancelled: CodecCancel,
+        token: *const std::ffi::c_void,
+    ) -> i32;
+    fn vy_lcms_bgra8_to_srgb(
+        profile: *const u8,
+        length: usize,
+        gray: i32,
+        pixels: *mut u8,
+        count: u32,
         cancelled: CodecCancel,
         token: *const std::ffi::c_void,
     ) -> i32;
@@ -1552,12 +1590,28 @@ fn decode_jpeg_rgb8(
     limits: &ResourceLimits,
     cancel: &CancelToken,
 ) -> Result<CompactSrgb8, FormatError> {
-    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
-    let [width, height] = header.dimensions;
     let scale = jpeg_scale(header.dimensions, edge);
-    let dimensions = [width.div_ceil(scale), height.div_ceil(scale)];
+    let dimensions = header.dimensions.map(|n| n.div_ceil(scale));
     let size = limits.image_bytes(dimensions[0], dimensions[1], 3, 1)?;
     let charge = limits.resources().cpu.reserve(size)?;
+    let mut samples = vec![0; size];
+    read_jpeg_8::<false>(bytes, header, scale, &mut samples, limits, cancel)?;
+    Ok(CompactSrgb8 {
+        dimensions,
+        channels: 3,
+        samples: owned(samples, charge)?,
+    })
+}
+
+fn read_jpeg_8<const BGRA: bool>(
+    bytes: &[u8],
+    header: &JpegHeader<'_>,
+    scale: u32,
+    samples: &mut [u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<(), FormatError> {
+    let _permit = limits.resources().decode.acquire_cancel(cancel)?;
     let _native = jpeg_scratch(
         header.dimensions,
         header.progressive || header.multiscan,
@@ -1567,18 +1621,23 @@ fn decode_jpeg_rgb8(
     if let Some(probe) = JPEG_DECODE_PROBE.take() {
         probe();
     }
-    let mut samples = vec![0; size];
+    let [width, height] = header.dimensions;
+    let read = if BGRA {
+        vy_jpeg_read_bgra8
+    } else {
+        vy_jpeg_read_rgb8
+    };
     codec_status(
-        // SAFETY: both slices and the cancellation token remain live; the bridge checks dimensions and length.
+        // SAFETY: slices and the cancellation token remain live; the bridge checks dimensions and length.
         unsafe {
-            vy_jpeg_read_rgb8(
+            read(
                 bytes.as_ptr(),
                 bytes.len(),
                 width,
                 height,
                 scale,
                 samples.as_mut_ptr(),
-                size,
+                samples.len(),
                 cancelled,
                 std::ptr::from_ref(cancel).cast(),
             )
@@ -1586,12 +1645,60 @@ fn decode_jpeg_rgb8(
         cancel,
         "JPEG truncated/malformed pixel data",
         "JPEG unsupported colour/coding",
-    )?;
-    Ok(CompactSrgb8 {
-        dimensions,
-        channels: 3,
-        samples: owned(samples, charge)?,
-    })
+    )
+}
+
+pub(crate) fn transform_bgra8_to_srgb(
+    profile: &[u8],
+    gray: bool,
+    pixels: &mut [u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<(), FormatError> {
+    cancel.check()?;
+    let count = u32::try_from(pixels.len() / 4).map_err(|_| CoreError::SizeOverflow)?;
+    let scratch = profile
+        .len()
+        .checked_mul(4)
+        .and_then(|size| size.checked_add(4 << 20))
+        .ok_or(CoreError::SizeOverflow)?;
+    let _scratch = limits.resources().scratch.reserve(scratch)?;
+    // SAFETY: all buffers and the cancellation token remain live; count is in four-byte pixels.
+    let code = unsafe {
+        vy_lcms_bgra8_to_srgb(
+            profile.as_ptr(),
+            profile.len(),
+            i32::from(gray),
+            pixels.as_mut_ptr(),
+            count,
+            cancelled,
+            std::ptr::from_ref(cancel).cast(),
+        )
+    };
+    cancel.check()?;
+    crate::status(crate::NativeLibrary::LittleCms, code)
+}
+
+fn jpeg_display_profile<const BGRA: bool>(
+    profile: &[u8],
+    gray: bool,
+    bytes: &mut [u8],
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<bool, FormatError> {
+    if profile.is_empty() {
+        return Ok(true);
+    }
+    let transformed = if BGRA {
+        transform_bgra8_to_srgb(profile, gray, bytes, limits, cancel)
+    } else {
+        crate::icc::transform_rgba8_to_srgb_in(profile, gray, bytes, limits.resources(), cancel)
+    };
+    match transformed {
+        Ok(()) => Ok(true),
+        Err(error @ FormatError::Core(CoreError::Cancelled)) => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 fn assemble_jpeg_icc(
@@ -1649,6 +1756,88 @@ pub(crate) fn decode_jpeg_detail_srgb8(
     limits: &ResourceLimits,
     cancel: &CancelToken,
 ) -> Result<Option<crate::Srgb8Fit>, FormatError> {
+    Ok(
+        decode_jpeg_detail_8::<false>(bytes, expected_dimensions, roi, mip, limits, cancel)?.map(
+            |(dimensions, pixels, reservation)| crate::Srgb8Fit {
+                dimensions,
+                rgba: pixels,
+                reservation,
+            },
+        ),
+    )
+}
+
+pub(crate) fn decode_jpeg_detail_bgra8(
+    bytes: &[u8],
+    expected_dimensions: [u32; 2],
+    roi: RectI,
+    mip: u8,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<crate::Bgra8Fit>, FormatError> {
+    Ok(
+        decode_jpeg_detail_8::<true>(bytes, expected_dimensions, roi, mip, limits, cancel)?.map(
+            |(dimensions, pixels, reservation)| crate::Bgra8Fit {
+                dimensions,
+                bgra: pixels,
+                reservation,
+            },
+        ),
+    )
+}
+
+pub(crate) fn decode_jpeg_fit_srgb8(
+    bytes: &[u8],
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(crate::Srgb8Fit, [u32; 2])>, FormatError> {
+    Ok(
+        decode_jpeg_fit_8::<false>(bytes, edge, limits, cancel)?.map(
+            |((dimensions, pixels, reservation), source)| {
+                (
+                    crate::Srgb8Fit {
+                        dimensions,
+                        rgba: pixels,
+                        reservation,
+                    },
+                    source,
+                )
+            },
+        ),
+    )
+}
+
+pub(crate) fn decode_jpeg_fit_bgra8(
+    bytes: &[u8],
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(crate::Bgra8Fit, [u32; 2])>, FormatError> {
+    Ok(decode_jpeg_fit_8::<true>(bytes, edge, limits, cancel)?.map(
+        |((dimensions, pixels, reservation), source)| {
+            (
+                crate::Bgra8Fit {
+                    dimensions,
+                    bgra: pixels,
+                    reservation,
+                },
+                source,
+            )
+        },
+    ))
+}
+
+type JpegDisplay8 = ([u32; 2], Vec<u8>, limits::Reservation);
+
+fn decode_jpeg_detail_8<const BGRA: bool>(
+    bytes: &[u8],
+    expected_dimensions: [u32; 2],
+    roi: RectI,
+    mip: u8,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<JpegDisplay8>, FormatError> {
     if mip > 3 || roi.x < 0 || roi.y < 0 || roi.width == 0 || roi.height == 0 {
         return Ok(None);
     }
@@ -1699,20 +1888,23 @@ pub(crate) fn decode_jpeg_detail_srgb8(
         orientation,
     );
     let profile = assemble_jpeg_icc(&header, limits)?;
-    let rgb = {
+    let channels = if BGRA { 4 } else { 3 };
+    let read_region = |samples: &mut [u8]| {
         let _permit = limits.resources().decode.acquire_cancel(cancel)?;
-        let size = limits.image_bytes(raw_w, raw_h, 3, 1)?;
-        let charge = limits.resources().cpu.reserve(size)?;
         let _native = jpeg_scratch(
             header.dimensions,
             header.progressive || header.multiscan,
             limits,
         )?;
-        let mut samples = vec![0u8; size];
+        let read = if BGRA {
+            vy_jpeg_read_region_bgra8
+        } else {
+            vy_jpeg_read_region_rgb8
+        };
         codec_status(
-            // SAFETY: input/output slices and cancel token stay live; C++ validates all bounds.
+            // SAFETY: slices and cancel token stay live; C++ validates all bounds.
             unsafe {
-                vy_jpeg_read_region_rgb8(
+                read(
                     bytes.as_ptr(),
                     bytes.len(),
                     header.dimensions[0],
@@ -1723,7 +1915,7 @@ pub(crate) fn decode_jpeg_detail_srgb8(
                     raw_w,
                     raw_h,
                     samples.as_mut_ptr(),
-                    size,
+                    samples.len(),
                     cancelled,
                     std::ptr::from_ref(cancel).cast(),
                 )
@@ -1732,79 +1924,47 @@ pub(crate) fn decode_jpeg_detail_srgb8(
             "JPEG truncated/malformed pixel data",
             "JPEG unsupported colour/coding",
         )?;
-        owned(samples, charge)?
+        Ok::<_, FormatError>(())
     };
     let rgba_size = limits.image_bytes(out_w, out_h, 4, 1)?;
     let reservation = limits.resources().ui.reserve(rgba_size)?;
-    let mut rgba = vec![0u8; rgba_size];
-    if orientation == 1 {
-        let row_rgb = raw_w as usize * 3;
-        let row_rgba = out_w as usize * 4;
-        for (src_row, dst_row) in rgb
-            .chunks_exact(row_rgb)
-            .zip(rgba.chunks_exact_mut(row_rgba))
-        {
-            cancel.check()?;
-            for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-        }
+    let mut pixels = vec![0; rgba_size];
+    if BGRA && orientation == 1 {
+        read_region(&mut pixels)?;
     } else {
-        let scaled_w = scaled_raw[0] as usize;
-        let scaled_h = scaled_raw[1] as usize;
-        let raw_x0 = raw_x as usize;
-        let raw_y0 = raw_y as usize;
-        let raw_stride = raw_w as usize;
-        for (dy, dst_row) in rgba.chunks_exact_mut(out_w as usize * 4).enumerate() {
+        let size = limits.image_bytes(raw_w, raw_h, channels, 1)?;
+        let _charge = limits.resources().cpu.reserve(size)?;
+        let mut samples = vec![0; size];
+        read_region(&mut samples)?;
+        let raw_stride = raw_w as usize * channels;
+        for (dy, row) in pixels.chunks_exact_mut(out_w as usize * 4).enumerate() {
             cancel.check()?;
-            for (dx, dst) in dst_row.chunks_exact_mut(4).enumerate() {
+            for (dx, dst) in row.chunks_exact_mut(4).enumerate() {
                 let (sx, sy) = unorient_xy(
                     out_x as usize + dx,
                     out_y as usize + dy,
-                    scaled_w,
-                    scaled_h,
+                    scaled_raw[0] as usize,
+                    scaled_raw[1] as usize,
                     orientation,
                 );
-                let at = ((sy - raw_y0) * raw_stride + (sx - raw_x0)) * 3;
-                dst[0] = rgb[at];
-                dst[1] = rgb[at + 1];
-                dst[2] = rgb[at + 2];
+                let at = (sy - raw_y as usize) * raw_stride + (sx - raw_x as usize) * channels;
+                dst[..channels].copy_from_slice(&samples[at..at + channels]);
                 dst[3] = 255;
             }
         }
     }
-    drop(rgb);
-    if !profile.is_empty() {
-        match crate::icc::transform_rgba8_to_srgb_in(
-            &profile,
-            header.gray,
-            &mut rgba,
-            limits.resources(),
-            cancel,
-        ) {
-            Ok(()) => {}
-            Err(FormatError::Core(CoreError::Cancelled)) => {
-                return Err(FormatError::Core(CoreError::Cancelled));
-            }
-            Err(_) => return Ok(None),
-        }
+    if !jpeg_display_profile::<BGRA>(&profile, header.gray, &mut pixels, limits, cancel)? {
+        return Ok(None);
     }
-    Ok(Some(crate::Srgb8Fit {
-        dimensions: [out_w, out_h],
-        rgba,
-        reservation,
-    }))
+    Ok(Some(([out_w, out_h], pixels, reservation)))
 }
 
-pub(crate) fn decode_jpeg_fit_srgb8(
+fn decode_jpeg_fit_8<const BGRA: bool>(
     bytes: &[u8],
     edge: u32,
     limits: &ResourceLimits,
     cancel: &CancelToken,
-) -> Result<Option<(crate::Srgb8Fit, [u32; 2])>, FormatError> {
+) -> Result<Option<(JpegDisplay8, [u32; 2])>, FormatError> {
     let header = jpeg_header(bytes, limits, cancel)?;
     let orientation = header.orientation.unwrap_or(1);
     let other_colour = header.parts == 0 && header.colour.is_some_and(|c| c != 1);
@@ -1813,104 +1973,76 @@ pub(crate) fn decode_jpeg_fit_srgb8(
     }
     let oriented_full = crate::import::oriented_dimensions(header.dimensions, orientation);
     // Keep small full-resolution JPEGs on the standard retained viewing path.
-    if oriented_full[0].max(oriented_full[1]) <= edge {
+    if !BGRA && oriented_full[0].max(oriented_full[1]) <= edge {
         return Ok(None);
     }
     let profile = assemble_jpeg_icc(&header, limits)?;
-    let compact = decode_jpeg_rgb8(bytes, &header, Some(edge), limits, cancel)?;
-    let source = crate::import::oriented_dimensions(compact.dimensions, orientation);
+    let scale = jpeg_scale(header.dimensions, Some(edge));
+    let raw = header.dimensions.map(|n| n.div_ceil(scale));
+    let source = crate::import::oriented_dimensions(raw, orientation);
     let dimensions = fit_dimensions(source, edge)?;
     let size = limits.image_bytes(dimensions[0], dimensions[1], 4, 1)?;
     let reservation = limits.resources().ui.reserve(size)?;
-    let has_icc = !profile.is_empty();
-    let mut rgba = if source == dimensions && orientation == 1 {
-        let mut out = vec![0u8; size];
-        for (src, dst) in compact.samples.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = 255;
-        }
-        out
-    } else if source == dimensions {
-        let mut out = vec![0u8; size];
-        let raw_w = compact.dimensions[0] as usize;
-        let raw_h = compact.dimensions[1] as usize;
-        for (dy, dst_row) in out.chunks_exact_mut(dimensions[0] as usize * 4).enumerate() {
-            cancel.check()?;
-            for (dx, dst) in dst_row.chunks_exact_mut(4).enumerate() {
+    let mut pixels = if BGRA && source == dimensions && orientation == 1 {
+        let mut pixels = vec![0; size];
+        read_jpeg_8::<true>(bytes, &header, scale, &mut pixels, limits, cancel)?;
+        pixels
+    } else {
+        let compact = decode_jpeg_rgb8(bytes, &header, Some(edge), limits, cancel)?;
+        let [r, g, b] = if BGRA { [2, 1, 0] } else { [0, 1, 2] };
+        let raw_w = raw[0] as usize;
+        let raw_h = raw[1] as usize;
+        let samples = &compact.samples[..];
+        if source == dimensions {
+            let mut pixels = vec![0; size];
+            for (dy, row) in pixels
+                .chunks_exact_mut(dimensions[0] as usize * 4)
+                .enumerate()
+            {
+                cancel.check()?;
+                for (dx, dst) in row.chunks_exact_mut(4).enumerate() {
+                    let (sx, sy) = unorient_xy(dx, dy, raw_w, raw_h, orientation);
+                    let at = (sy * raw_w + sx) * 3;
+                    dst.copy_from_slice(&[samples[at + r], samples[at + g], samples[at + b], 255]);
+                }
+            }
+            pixels
+        } else {
+            let linear = srgb8_linear_table();
+            let oriented_sample = |dx, dy| {
                 let (sx, sy) = unorient_xy(dx, dy, raw_w, raw_h, orientation);
                 let at = (sy * raw_w + sx) * 3;
-                dst[0] = compact.samples[at];
-                dst[1] = compact.samples[at + 1];
-                dst[2] = compact.samples[at + 2];
-                dst[3] = 255;
+                [
+                    linear[samples[at] as usize],
+                    linear[samples[at + 1] as usize],
+                    linear[samples[at + 2] as usize],
+                    1.0,
+                ]
+            };
+            let linear_sample = compact.sampler::<true>();
+            if orientation == 1 {
+                pack_reduced_display8::<true, false, BGRA>(
+                    source,
+                    dimensions,
+                    size,
+                    linear_sample,
+                    cancel,
+                )?
+            } else {
+                pack_reduced_display8::<true, false, BGRA>(
+                    source,
+                    dimensions,
+                    size,
+                    oriented_sample,
+                    cancel,
+                )?
             }
-        }
-        out
-    } else if orientation == 1 {
-        if has_icc {
-            pack_reduced_srgb8::<true, true>(
-                source,
-                dimensions,
-                size,
-                compact.sampler::<true>(),
-                cancel,
-            )?
-        } else {
-            pack_reduced_srgb8::<true, false>(
-                source,
-                dimensions,
-                size,
-                compact.sampler::<true>(),
-                cancel,
-            )?
-        }
-    } else {
-        let linear = srgb8_linear_table();
-        let raw_w = compact.dimensions[0] as usize;
-        let raw_h = compact.dimensions[1] as usize;
-        let samples = &compact.samples[..];
-        let sampler = move |dx: usize, dy: usize| {
-            let (sx, sy) = unorient_xy(dx, dy, raw_w, raw_h, orientation);
-            let at = (sy * raw_w + sx) * 3;
-            [
-                linear[samples[at] as usize],
-                linear[samples[at + 1] as usize],
-                linear[samples[at + 2] as usize],
-                1.0,
-            ]
-        };
-        if has_icc {
-            pack_reduced_srgb8::<true, true>(source, dimensions, size, sampler, cancel)?
-        } else {
-            pack_reduced_srgb8::<true, false>(source, dimensions, size, sampler, cancel)?
         }
     };
-    drop(compact);
-    if has_icc {
-        match crate::icc::transform_rgba8_to_srgb_in(
-            &profile,
-            header.gray,
-            &mut rgba,
-            limits.resources(),
-            cancel,
-        ) {
-            Ok(()) => {}
-            Err(FormatError::Core(CoreError::Cancelled)) => {
-                return Err(FormatError::Core(CoreError::Cancelled));
-            }
-            Err(_) => return Ok(None),
-        }
+    if !jpeg_display_profile::<BGRA>(&profile, header.gray, &mut pixels, limits, cancel)? {
+        return Ok(None);
     }
-    Ok(Some((
-        crate::Srgb8Fit {
-            dimensions,
-            rgba,
-            reservation,
-        },
-        oriented_full,
-    )))
+    Ok(Some(((dimensions, pixels, reservation), oriented_full)))
 }
 
 fn exif_thumbnail(exif: &[u8]) -> Option<&[u8]> {
@@ -2668,6 +2800,38 @@ pub(crate) fn pack_srgb8_fit(
 
 fn pack_reduced_srgb8<const OPAQUE: bool, const STRAIGHT: bool>(
     source: [u32; 2],
+    dimensions: [u32; 2],
+    size: usize,
+    sample: impl Fn(usize, usize) -> [f32; 4] + Sync,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, FormatError> {
+    pack_reduced_display8::<OPAQUE, STRAIGHT, false>(source, dimensions, size, sample, cancel)
+}
+
+pub(crate) fn pack_reduced_bgra8_from_straight_bgra(
+    source: [u32; 2],
+    dimensions: [u32; 2],
+    size: usize,
+    bgra: &[u8],
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, FormatError> {
+    let linear = srgb8_linear_table();
+    let width = source[0] as usize;
+    let sample = move |x: usize, y: usize| {
+        let at = (y * width + x) * 4;
+        let pixel = &bgra[at..at + 4];
+        [
+            linear[pixel[2] as usize],
+            linear[pixel[1] as usize],
+            linear[pixel[0] as usize],
+            f32::from(pixel[3]) / 255.0,
+        ]
+    };
+    pack_reduced_display8::<false, false, true>(source, dimensions, size, sample, cancel)
+}
+
+fn pack_reduced_display8<const OPAQUE: bool, const STRAIGHT: bool, const BGRA: bool>(
+    source: [u32; 2],
     dimensions @ [width, height]: [u32; 2],
     size: usize,
     sample: impl Fn(usize, usize) -> [f32; 4] + Sync,
@@ -2693,7 +2857,12 @@ fn pack_reduced_srgb8<const OPAQUE: bool, const STRAIGHT: bool>(
             dimensions,
             start as u32..end as u32,
             &sample,
-            |pixel| pixels.next().unwrap().copy_from_slice(&pixel),
+            |mut pixel| {
+                if BGRA {
+                    pixel.swap(0, 2);
+                }
+                pixels.next().unwrap().copy_from_slice(&pixel);
+            },
             cancel,
         )
     };
@@ -3863,6 +4032,74 @@ mod viewing_tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn jpeg_bgra_fit_and_detail_match_rgba8_with_icc_orientation_and_native_scaling() {
+        let limits = ResourceLimits::default();
+        let cancel = CancelToken::default();
+        let profile = crate::icc::rgb_profile(RgbSpace::LinearRec2020).unwrap();
+        let with_profile = |jpeg: &[u8]| {
+            let mut tagged = jpeg[..2].to_vec();
+            tagged.extend([0xff, 0xe2]);
+            tagged.extend(((profile.len() + 16) as u16).to_be_bytes());
+            tagged.extend(b"ICC_PROFILE\0\x01\x01");
+            tagged.extend_from_slice(&profile);
+            tagged.extend(&jpeg[2..]);
+            tagged
+        };
+        let assert_swizzled = |bgra: &[u8], rgba: &[u8]| {
+            assert_eq!(bgra.len(), rgba.len());
+            for (actual, expected) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+                assert_eq!(actual, [expected[2], expected[1], expected[0], expected[3]]);
+            }
+        };
+        for orientation in 1..=8u16 {
+            let jpeg = encode_test_jpeg(104, 80, Some(orientation));
+            for jpeg in [&jpeg, &with_profile(&jpeg)] {
+                let source = crate::import::oriented_dimensions([104, 80], u32::from(orientation));
+                for edge in [52, 51, 104] {
+                    let (bgra, dimensions) = decode_jpeg_fit_bgra8(jpeg, edge, &limits, &cancel)
+                        .unwrap()
+                        .unwrap();
+                    let rgba = if edge < 104 {
+                        let (fit, _) = decode_jpeg_fit_srgb8(jpeg, edge, &limits, &cancel)
+                            .unwrap()
+                            .unwrap();
+                        fit
+                    } else {
+                        let roi = RectI {
+                            x: 0,
+                            y: 0,
+                            width: source[0],
+                            height: source[1],
+                        };
+                        decode_jpeg_detail_srgb8(jpeg, source, roi, 0, &limits, &cancel)
+                            .unwrap()
+                            .unwrap()
+                    };
+                    assert_eq!(dimensions, source);
+                    assert_eq!(bgra.dimensions, rgba.dimensions);
+                    assert_swizzled(&bgra.bgra, &rgba.rgba);
+                }
+                let roi = RectI {
+                    x: 8,
+                    y: 16,
+                    width: 47,
+                    height: 39,
+                };
+                for mip in 0..=3 {
+                    let bgra = decode_jpeg_detail_bgra8(jpeg, source, roi, mip, &limits, &cancel)
+                        .unwrap()
+                        .unwrap();
+                    let rgba = decode_jpeg_detail_srgb8(jpeg, source, roi, mip, &limits, &cancel)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(bgra.dimensions, rgba.dimensions);
+                    assert_swizzled(&bgra.bgra, &rgba.rgba);
+                }
+            }
+        }
     }
 
     #[test]

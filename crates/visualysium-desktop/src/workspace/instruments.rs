@@ -445,9 +445,12 @@ impl Workspace {
         grip.set_halign(gtk::Align::Start);
         grip.set_valign(gtk::Align::Start);
         grip.update_property(&[gtk::accessible::Property::Label("Comparison wipe grip")]);
-        grip.set_tooltip_text(Some(
-            "Drag anywhere along divider · arrows 1%, Shift 10%, Home/End, double-click resets",
-        ));
+        set_tooltip_if_changed(
+            grip,
+            Some(
+                "Drag anywhere along divider · arrows 1%, Shift 10%, Home/End, double-click resets",
+            ),
+        );
         let puck = gtk::DrawingArea::new();
         puck.set_content_width(24);
         puck.set_content_height(24);
@@ -628,7 +631,7 @@ impl Workspace {
         if let Some(child) = self.comparison_grip.child() {
             child.queue_draw();
         }
-        self.comparison_grip.set_tooltip_text(Some(&format!(
+        set_tooltip_if_changed(&self.comparison_grip, Some(&format!(
             "Opening / Current · {:.0}% · drag divider, arrows 1%, Shift 10%, Home/End, double-click resets",
             tab.wipe * 100.
         )));
@@ -706,14 +709,6 @@ impl Workspace {
             }
         });
         self.canvas.add_controller(clicks);
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(ui) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            ui.selection_tick();
-            glib::ControlFlow::Continue
-        });
         // This overlay only draws. GTK still routes input to the canvas.
         self.canvas_overlay.add_overlay(overlay);
         self.install_comparison_grip();
@@ -740,6 +735,71 @@ impl Workspace {
         });
     }
 
+    fn animates_selection(&self) -> bool {
+        if !self.canvas.is_mapped()
+            || self.viewer.get()
+            || !self.is_single_view()
+            || self.provisional.ticket().is_some()
+            || self.selection_mode.get() != 0
+            || !self.canvas.settings().is_gtk_enable_animations()
+        {
+            return false;
+        }
+        self.tabs.borrow().active().is_some_and(|tab| {
+            tab.selection_display.as_ref().is_some_and(|(id, _, _)| {
+                tab.accepts(id)
+                    && tab.session.as_ref().is_some_and(|session| {
+                        let snapshot = session.document.snapshot();
+                        let canvas = snapshot.state.canvas();
+                        snapshot.document == id.document
+                            && snapshot.revision == id.revision
+                            && snapshot.state_id == id.state
+                            && session.view.render_region(
+                                [canvas.width, canvas.height],
+                                [
+                                    f64::from(self.canvas.width().max(1)),
+                                    f64::from(self.canvas.height().max(1)),
+                                ],
+                                self.canvas.scale_factor(),
+                            ) == id.region
+                    })
+            })
+        })
+    }
+
+    pub(super) fn sync_selection_timer(&self) {
+        if self.selection_timer.get() || !self.animates_selection() {
+            return;
+        }
+        self.selection_timer.set(true);
+        let weak = self.weak_self.clone();
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return glib::ControlFlow::Break;
+            };
+            if !ui.animates_selection() {
+                ui.selection_timer.set(false);
+                return glib::ControlFlow::Break;
+            }
+            ui.selection_tick();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pub(super) fn apply_ready_selection(&self) {
+        let ready = self.tabs.borrow().active().is_some_and(|t| {
+            t.selection_apply_pending
+                && t.selection_preview
+                    .as_ref()
+                    .is_some_and(|p| std::sync::Arc::strong_count(p) == 1)
+        });
+        if ready {
+            if let Some(ui) = self.weak_self.upgrade() {
+                ui.apply_selection_preview();
+            }
+        }
+    }
+
     pub(super) fn update_local_overlay(&self) {
         if self.local.borrow().tab != self.tabs.borrow().active {
             self.local.replace(LocalDraft {
@@ -763,11 +823,14 @@ impl Workspace {
                 match widget.widget_name().as_str() {
                     "draft-path-add" => {
                         widget.set_sensitive(!at_limit);
-                        widget.set_tooltip_text(Some(if at_limit {
-                            &reason
-                        } else {
-                            "Add another ordered point"
-                        }));
+                        set_tooltip_if_changed(
+                            &widget,
+                            Some(if at_limit {
+                                &reason
+                            } else {
+                                "Add another ordered point"
+                            }),
+                        );
                     }
                     "draft-path-limit" => {
                         widget
@@ -2199,9 +2262,10 @@ impl Workspace {
 
         let toggle = gtk::ToggleButton::with_label("Before / after");
         toggle.set_widget_name("comparison-toggle");
-        toggle.set_tooltip_text(Some(
+        set_deferred_tooltip(
+            &toggle,
             "Toggle Before / after split · drag divider anywhere, or hold \\ to peek",
-        ));
+        );
         let weak = Rc::downgrade(self);
         toggle.connect_toggled(move |button| {
             if let Some(ui) = weak.upgrade() {
@@ -2226,7 +2290,7 @@ impl Workspace {
         let mode_menu = gtk::MenuButton::new();
         mode_menu.set_widget_name("comparison-mode-menu");
         mode_menu.set_icon_name("pan-down-symbolic");
-        mode_menu.set_tooltip_text(Some("Before / after modes"));
+        set_deferred_tooltip(&mode_menu, "Before / after modes");
         let mode_pop = gtk::Popover::new();
         mode_pop.add_css_class("comparison-menu");
         let mode_list = gtk::Box::new(gtk::Orientation::Vertical, 2);

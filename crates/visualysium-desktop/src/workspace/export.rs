@@ -259,7 +259,7 @@ impl Workspace {
         picture.set_size_request(120, 80);
         picture.set_hexpand(false);
         picture.set_halign(gtk::Align::Start);
-        picture.set_tooltip_text(Some("Editor preview"));
+        set_deferred_tooltip(&picture, "Editor preview");
         reference.append(&picture);
         let facts = gtk::Box::new(gtk::Orientation::Vertical, 4);
         facts.set_hexpand(true);
@@ -279,15 +279,17 @@ impl Workspace {
         refresh_source.set_visible(false);
         facts.append(&refresh_source);
         let reference = reference.downgrade();
-        dialog.add_tick_callback(move |window, _| {
+        observe_layout(&dialog, move |window| {
             if let Some(reference) = reference.upgrade() {
-                reference.set_orientation(if window.width() < 480 {
+                let orientation = if window.width() < 480 {
                     gtk::Orientation::Vertical
                 } else {
                     gtk::Orientation::Horizontal
-                });
+                };
+                if reference.orientation() != orientation {
+                    reference.set_orientation(orientation);
+                }
             }
-            glib::ControlFlow::Continue
         });
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
         fields.set_widget_name("export-columns");
@@ -382,7 +384,7 @@ impl Workspace {
         ));
         matte.update_property(&[gtk::accessible::Property::Label("Background colour")]);
         matte.set_rgba(&gdk::RGBA::WHITE);
-        matte.set_tooltip_text(Some("Opaque sRGB matte when flattening transparency"));
+        set_deferred_tooltip(&matte, "Opaque sRGB matte when flattening transparency");
         fields.append(&matte);
         let matte_note = body("Transparent areas use this colour.");
         fields.append(&matte_note);

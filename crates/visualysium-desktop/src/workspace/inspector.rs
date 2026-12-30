@@ -1120,7 +1120,7 @@ impl Workspace {
             name.set_xalign(0.);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name.add_css_class("photo-target-subtitle");
-            name.set_tooltip_text(Some(subtitle));
+            set_deferred_tooltip(&name, subtitle);
             target_row.append(&name);
         }
         if !editable {
@@ -1166,7 +1166,7 @@ impl Workspace {
                 enabled.set_widget_name(&format!("adjustment-enabled-{:?}", op.id));
                 enabled.set_active(op.enabled);
                 enabled.set_sensitive(editable);
-                enabled.set_tooltip_text(Some("Enable / bypass this adjustment"));
+                set_deferred_tooltip(&enabled, "Enable / bypass this adjustment");
                 enabled.update_property(&[gtk::accessible::Property::Label(&format!(
                     "Enable {title}, position {}, target {target}",
                     at + 1
@@ -1189,10 +1189,10 @@ impl Workspace {
                     "pan-end-symbolic"
                 }));
                 disclosure.set_child(Some(&caption));
-                disclosure.set_tooltip_text(Some(&format!(
-                    "{title} · position {} · target {target}",
-                    at + 1
-                )));
+                set_deferred_tooltip(
+                    &disclosure,
+                    &format!("{title} · position {} · target {target}", at + 1),
+                );
                 disclosure.update_property(&[gtk::accessible::Property::Label(&format!(
                     "{title}, position {}, target {target}",
                     at + 1
@@ -1202,7 +1202,7 @@ impl Workspace {
                 let menu = gtk::MenuButton::builder()
                     .icon_name("view-more-symbolic")
                     .build();
-                menu.set_tooltip_text(Some(&format!("{title} actions")));
+                set_deferred_tooltip(&menu, &format!("{title} actions"));
                 let popover = gtk::Popover::new();
                 let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
                 for (action, label) in [
@@ -1223,7 +1223,7 @@ impl Workspace {
                                 || editor::reset_operation(&op.kind).is_some()),
                     );
                     if boundary {
-                        button.set_tooltip_text(Some("Already at this stack boundary"));
+                        set_deferred_tooltip(&button, "Already at this stack boundary");
                     }
                     let weak = Rc::downgrade(self);
                     let layer = selected;
@@ -1301,7 +1301,7 @@ impl Workspace {
                         let channel =
                             gtk::DropDown::from_strings(&["Master", "Red", "Green", "Blue"]);
                         channel.set_selected(self.levels_channel.get());
-                        channel.set_tooltip_text(Some("Levels channel"));
+                        set_deferred_tooltip(&channel, "Levels channel");
                         parameters.append(&channel);
                         let weak = Rc::downgrade(self);
                         channel.connect_selected_notify(move |d| {
@@ -1457,7 +1457,7 @@ impl Workspace {
                 let visible = gtk::CheckButton::new();
                 visible.set_active(layer.visible);
                 visible.set_sensitive(!editor::effectively_locked(&snapshot.state, id));
-                visible.set_tooltip_text(Some("Layer visibility"));
+                set_deferred_tooltip(&visible, "Layer visibility");
                 visible.update_property(&[gtk::accessible::Property::Label(&format!(
                     "Show {}",
                     layer.name
@@ -1473,16 +1473,19 @@ impl Workspace {
                 label.set_xalign(0.);
                 label.set_hexpand(true);
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                label.set_tooltip_text(Some(&format!(
-                    "{kind} · {}{}{}",
-                    layer.name,
-                    if layer.mask.is_some() { " · Mask" } else { "" },
-                    if layer.clipped_to.is_some() {
-                        " · Clipped"
-                    } else {
-                        ""
-                    }
-                )));
+                set_deferred_tooltip(
+                    &label,
+                    &format!(
+                        "{kind} · {}{}{}",
+                        layer.name,
+                        if layer.mask.is_some() { " · Mask" } else { "" },
+                        if layer.clipped_to.is_some() {
+                            " · Clipped"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
                 line.append(&label);
                 let type_label = gtk::Label::new(Some(kind));
                 type_label.add_css_class("muted");
@@ -1500,11 +1503,14 @@ impl Workspace {
                     .and_then(|(parent, _)| parent)
                     .is_some_and(|p| editor::effectively_locked(&snapshot.state, p));
                 lock.set_sensitive(!ancestor_locked);
-                lock.set_tooltip_text(Some(if ancestor_locked {
-                    "An ancestor is locked"
-                } else {
-                    "Lock / unlock this layer explicitly"
-                }));
+                set_deferred_tooltip(
+                    &lock,
+                    if ancestor_locked {
+                        "An ancestor is locked"
+                    } else {
+                        "Lock / unlock this layer explicitly"
+                    },
+                );
                 line.append(&lock);
                 row.set_child(Some(&line));
                 layers.append(&row);
@@ -1609,7 +1615,14 @@ impl Workspace {
                 );
                 let adjustment_layer = matches!(layer.kind, LayerKind::Adjustment { .. });
                 blend.set_sensitive(editable && !adjustment_layer);
-                blend.set_tooltip_text(Some(if adjustment_layer{"Adjustment layers require Normal blend. All 16 modes are available for raster, group and text layers."}else{"Layer blend mode · all 16 Core modes"}));
+                set_deferred_tooltip(
+                    &blend,
+                    if adjustment_layer {
+                        "Adjustment layers require Normal blend. All 16 modes are available for raster, group and text layers."
+                    } else {
+                        "Layer blend mode · all 16 Core modes"
+                    },
+                );
                 let id = layer.id;
                 let weak = Rc::downgrade(self);
                 blend.connect_selected_notify(move |dropdown| {
@@ -1886,7 +1899,7 @@ impl Workspace {
         let extended = gtk::CheckButton::with_label("±4 Y");
         extended.set_widget_name("curve-extended");
         extended.set_active(self.curve_extended.get());
-        extended.set_tooltip_text(Some("Extended Y · −4 to 4"));
+        set_deferred_tooltip(&extended, "Extended Y · −4 to 4");
         selectors.insert(&extended, -1);
         let selected_point = self.curve_selected_point.clone();
         let curve = &scopes[scope][channel];
@@ -2041,9 +2054,9 @@ impl Workspace {
         summary.set_widget_name("curve-selection-summary");
         host.append(&summary);
         plot.update_property(&[gtk::accessible::Property::Description(&summary.text())]);
-        plot.set_tooltip_text(Some(
+        set_deferred_tooltip(&plot,
             "Click and drag anywhere to add or move a point. Right-click, double-click or press Delete to remove an interior point.",
-        ));
+        );
         let reset_btn = gtk::Button::with_label("Reset curve");
         reset_btn.set_widget_name("curve-reset");
         reset_btn.set_sensitive(editable && curve.nodes != Curve::default().nodes);
@@ -2122,9 +2135,10 @@ impl Workspace {
                 let remove = gtk::DropDown::from_strings(
                     &remove_labels.iter().map(String::as_str).collect::<Vec<_>>(),
                 );
-                remove.set_tooltip_text(Some(
+                set_deferred_tooltip(
+                    &remove,
                     "Interior point to remove; endpoint inputs remain fixed",
-                ));
+                );
                 numbers.append(&remove);
                 let interval_labels: Vec<String> = (0..curve.nodes.len() - 1)
                     .map(|i| format!("Interval {} → {}", i + 1, i + 2))
@@ -2135,9 +2149,9 @@ impl Workspace {
                         .map(String::as_str)
                         .collect::<Vec<_>>(),
                 );
-                interval.set_tooltip_text(Some(
+                set_deferred_tooltip(&interval,
                     "Add Point inserts at the midpoint of this interval; output uses the numeric value below.",
-                ));
+                );
                 numbers.append(&interval);
                 let output = stepper::CenteredStepper::with_range(-4., 4., 0.01);
                 output.set_digits(2);
@@ -2153,9 +2167,9 @@ impl Workspace {
                     |_, _| {},
                 );
                 output.set_value(0.5);
-                output.set_tooltip_text(Some(
+                output.set_deferred_tooltip(
                     "New point output · no interpolation is performed by the UI",
-                ));
+                );
                 output.set_accessible_label("New curve point output");
                 numbers.append(output.root());
                 numbers.append(&note);
@@ -2183,11 +2197,16 @@ impl Workspace {
                                     .is_some()
                                 });
                                 button.set_sensitive(editable && nodes.len() < 64 && gap);
-                                button.set_tooltip_text(Some(match (nodes.len() < 64, gap) {
-                                    (false, _) => "64 point limit. Remove a point to add another.",
-                                    (_, false) => "Choose a wider interval to insert a point.",
-                                    _ => "Insert at the selected interval midpoint.",
-                                }));
+                                set_tooltip_if_changed(
+                                    &button,
+                                    Some(match (nodes.len() < 64, gap) {
+                                        (false, _) => {
+                                            "64 point limit. Remove a point to add another."
+                                        }
+                                        (_, false) => "Choose a wider interval to insert a point.",
+                                        _ => "Insert at the selected interval midpoint.",
+                                    }),
+                                );
                             }
                         };
                         update(&interval);
@@ -2788,7 +2807,7 @@ impl Workspace {
         if photo {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_can_target(true);
-            label.set_tooltip_text(Some(&p.label));
+            set_deferred_tooltip(&label, &p.label);
         } else {
             label.set_wrap(true);
         }
@@ -2813,12 +2832,12 @@ impl Workspace {
         }
         spin.set_value(p.value);
         spin.set_sensitive(editable);
-        spin.set_tooltip_text(Some(&format!(
+        spin.set_deferred_tooltip(&format!(
             "{} · {} to {} · Enter commits, Escape restores",
             p.label,
             numeric_readout(p.low, digits),
             numeric_readout(p.high, digits)
-        )));
+        ));
         spin.set_accessible_label(&p.label);
         row.append(spin.root());
         box_.append(&row);
@@ -2912,13 +2931,13 @@ impl Workspace {
                 let bounds = scale.adjustment();
                 if !(bounds.lower()..=bounds.upper()).contains(&to_scale(spin.value())) {
                     scale.add_css_class("outside-quick-range");
-                    scale.set_tooltip_text(Some("Outside slider range"));
+                    set_tooltip_if_changed(scale, Some("Outside slider range"));
                     scale.update_property(&[gtk::accessible::Property::Description(
                         "Outside slider range",
                     )]);
                 } else {
                     scale.remove_css_class("outside-quick-range");
-                    scale.set_tooltip_text(Some("Quick slider range"));
+                    set_tooltip_if_changed(scale, Some("Quick slider range"));
                     scale.update_property(&[gtk::accessible::Property::Description(
                         "Quick slider range",
                     )]);

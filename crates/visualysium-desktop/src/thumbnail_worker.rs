@@ -1,7 +1,7 @@
 //! Optional previews own an independent shared budget and bounded channels.
 use crate::{
     browser::Entry,
-    canvas::DisplayFrame,
+    canvas::{rgba_to_bgra_in_place, DisplayFrame},
     thumbnail_cache::{Cache, Stamp},
 };
 use std::{
@@ -13,7 +13,7 @@ use visualysium_core::{
     limits::{Reservation, ResourcePool, Resources},
     CancelToken, CoreError, LimitKind, ResourceLimits,
 };
-use visualysium_formats::FormatError;
+use visualysium_formats::{Bgra8Fit, FormatError, FormatId, Srgb8Fit, ThumbnailSrgb8};
 
 pub(crate) const UI_FULL: &str = "Browse thumbnail display budget is full";
 // The caller supplies only tiles intersecting a mapped viewport.
@@ -622,8 +622,8 @@ fn decode_image_observed(
     }
 
     let mut persist_cache = false;
-    let image = if let Some(image) = cache_hit {
-        image
+    let (image, source_dimensions, detail) = if let Some(image) = cache_hit {
+        unpack_thumbnail(image)
     } else {
         let limits = make_limits(&active_lane)?;
         let file = file.as_mut().expect("decode opens file");
@@ -640,15 +640,31 @@ fn decode_image_observed(
             return Err("Thumbnail unavailable: RAW filename and content disagree".into());
         }
         let started = std::time::Instant::now();
-        let decoded = visualysium_formats::thumbnail_srgb8(file, edge, &limits, &request.cancel);
+        let decoded = if format == FormatId::WebP && (1..=2560).contains(&edge) {
+            visualysium_formats::decode_webp_fit_bgra8(file, edge, &limits, &request.cancel)
+        } else {
+            Ok(None)
+        };
+        let decoded = decoded.and_then(|fast| {
+            if let Some((fit, source_dimensions)) = fast {
+                Ok((
+                    ThumbnailPixels::Bgra(fit),
+                    source_dimensions,
+                    "WebP 8-bit sRGB Fit".into(),
+                ))
+            } else {
+                visualysium_formats::thumbnail_srgb8(file, edge, &limits, &request.cancel)
+                    .map(unpack_thumbnail)
+            }
+        });
         super::loading_stage("browse_thumbnail_fit", started);
         match decoded {
-            Ok(image) => {
-                let tiny_jpeg = format == visualysium_formats::FormatId::Jpeg
+            Ok((pixels, source, detail)) => {
+                let tiny_jpeg = format == FormatId::Jpeg
                     && observed_len <= 64 * 1024
-                    && image.source_dimensions.into_iter().all(|side| side <= edge);
+                    && source.into_iter().all(|side| side <= edge);
                 persist_cache = !tiny_jpeg;
-                image
+                (pixels, source, detail)
             }
             Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
                 if active_tier != Tier::Large && request.cancel.check().is_ok() =>
@@ -665,7 +681,7 @@ fn decode_image_observed(
                                 fallback,
                                 (observed_len, observed_modified),
                             ))
-                            .ok_or_else(|| CHANGED.into())
+                            .ok_or_else(|| CHANGED.into());
                     }
                     Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
                         if active_tier != Tier::Large && request.cancel.check().is_ok() =>
@@ -678,14 +694,22 @@ fn decode_image_observed(
             Err(error) => return Err(format!("Thumbnail unavailable: {error}")),
         }
     };
-    let visualysium_formats::Srgb8Fit {
-        dimensions: [width, height],
-        rgba,
-        reservation,
-    } = image.pixels;
+    let (dimensions, mut pixels, reservation, native_bgra) = match image {
+        ThumbnailPixels::Bgra(Bgra8Fit {
+            dimensions,
+            bgra,
+            reservation,
+        }) => (dimensions, bgra, reservation, true),
+        ThumbnailPixels::Rgba(Srgb8Fit {
+            dimensions,
+            rgba,
+            reservation,
+        }) => (dimensions, rgba, reservation, false),
+    };
+    let [width, height] = dimensions;
     let display = resources
         .ui
-        .reserve(rgba.len())
+        .reserve(pixels.len())
         .map_err(|_| UI_FULL.to_string())?;
     drop(reservation);
     let still_valid = if let Some(file) = file.as_ref() {
@@ -698,22 +722,43 @@ fn decode_image_observed(
     }
     if persist_cache {
         if let Some((cache, stamp)) = cache {
+            let mut rgba = pixels.clone();
+            if native_bgra {
+                rgba_to_bgra_in_place(&mut rgba);
+            }
             cache.write_async(
                 stamp,
                 edge,
-                image.source_dimensions,
-                [width, height],
-                image.detail.clone(),
-                rgba.clone(),
+                source_dimensions,
+                dimensions,
+                detail.clone(),
+                rgba,
             );
         }
     }
+    if !native_bgra {
+        rgba_to_bgra_in_place(&mut pixels);
+    }
+    request.cancel.check().map_err(|error| error.to_string())?;
     let frame =
-        DisplayFrame::reserved_premultiplied(width, height, width as usize * 4, rgba, display)?;
+        DisplayFrame::reserved_premultiplied(width, height, width as usize * 4, pixels, display)?;
     Ok(DecodeStep::Complete(
-        (frame, image.source_dimensions, image.detail),
+        (frame, source_dimensions, detail),
         (observed_len, observed_modified),
     ))
+}
+
+enum ThumbnailPixels {
+    Bgra(Bgra8Fit),
+    Rgba(Srgb8Fit),
+}
+
+fn unpack_thumbnail(image: ThumbnailSrgb8) -> (ThumbnailPixels, [u32; 2], String) {
+    (
+        ThumbnailPixels::Rgba(image.pixels),
+        image.source_dimensions,
+        image.detail,
+    )
 }
 
 #[cfg(test)]
@@ -858,6 +903,72 @@ mod tests {
     }
 
     #[test]
+    fn webp_thumbnail_vyt_round_trip_keeps_red_and_blue_in_opaque_and_alpha_records() {
+        let Some(root) = isolated_cache_root(
+            "webp_thumbnail_vyt_round_trip_keeps_red_and_blue_in_opaque_and_alpha_records",
+        ) else {
+            return;
+        };
+        // Lossless 32×16 WebPs with an opaque red left half and blue right half.
+        let opaque = b"RIFF&\0\0\0WEBPVP8L\x19\0\0\0/\x1f\xc0\x03\0\x0f\x10\xf3\xbf\xff\xf3\x1f\x0e\x04\x02I\xfe\xd2\x03,\x10\xd1\xff(^\0";
+        let translucent = b"RIFF&\0\0\0WEBPVP8L\x1a\0\0\0/\x1f\xc0\x03\x10\x0f\x10\xfb?\xff\x0f\xfc\x8f\x0a\x02\x81$\x7f\xe9\x01\x16\x88\xe8\x7fP/";
+        for (name, bytes, alpha) in [
+            ("opaque.webp", opaque, 255),
+            ("translucent.webp", translucent, 128),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let request = Request {
+                entry: Arc::new(Entry {
+                    path,
+                    name: name.into(),
+                    kind: "WEBP".into(),
+                    directory: false,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                }),
+                ..request(1)
+            };
+            let photo = super::super::viewing::WarmFits::default()
+                .open(
+                    &request.entry.path,
+                    16,
+                    true,
+                    &mut super::super::viewing::FitRenderer::new(),
+                    &request.cancel,
+                )
+                .unwrap()
+                .expect("scaled WebP viewer fit");
+            assert_eq!(photo.source.dimensions, [32, 16]);
+            assert_eq!(photo.fit.dimensions(), [16, 8]);
+            assert_eq!(photo.fit.pixel_rgb(3, 4), Some([255, 0, 0]));
+            assert_eq!(photo.fit.pixel_rgb(13, 4), Some([0, 0, 255]));
+            assert!(photo.decoded.is_none());
+            let resources = Resources::default();
+            let (cold, source, _) = decode_image(&request, &resources, Tier::Light)
+                .unwrap()
+                .expect("cold WebP thumbnail");
+            assert_eq!(source, [32, 16]);
+            assert_eq!(cold.pixel_rgb(6, 8), Some([255, 0, 0]));
+            assert_eq!(cold.pixel_rgb(25, 8), Some([0, 0, 255]));
+            assert_eq!(cold.bgra_rows().nth(8).unwrap()[25 * 4 + 3], alpha);
+            crate::thumbnail_cache::flush_writes();
+            let (warm, _, _) = decode_image(&request, &resources, Tier::CacheOnly)
+                .unwrap()
+                .expect("persisted .vyt cache hit");
+            if alpha == 128 {
+                assert_eq!(warm.as_ref(), cold.as_ref());
+            }
+            for x in [6, 25] {
+                let cold = cold.pixel_rgb(x, 8).unwrap();
+                let warm = warm.pixel_rgb(x, 8).unwrap();
+                assert!(cold.into_iter().zip(warm).all(|(a, b)| a.abs_diff(b) <= 3));
+            }
+        }
+    }
+
+    #[test]
     fn warm_large_file_completes_in_cache_only_lane() {
         let Some(root) = isolated_cache_root("warm_large_file_completes_in_cache_only_lane") else {
             return;
@@ -904,7 +1015,7 @@ mod tests {
             };
             let (frame, dimensions, _) = finished.result.unwrap();
             assert_eq!(dimensions, [320, 64]);
-            assert_eq!(frame.rgba_rows().next().unwrap().len(), 256 * 4);
+            assert_eq!(frame.bgra_rows().next().unwrap().len(), 256 * 4);
             let tiers: Vec<_> = starts.try_iter().collect();
             if serial == 0 {
                 // Single-hop cold miss upgrades inline without returning through GTK.
@@ -944,8 +1055,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         let (frame, original, _) = result.unwrap().unwrap();
         assert_eq!(original, [768, 512]);
-        assert_eq!(frame.rgba_rows().next().unwrap().len(), 384 * 4);
-        assert_eq!(frame.rgba_rows().count(), 256);
+        assert_eq!(frame.bgra_rows().next().unwrap().len(), 384 * 4);
+        assert_eq!(frame.bgra_rows().count(), 256);
     }
 
     #[test]
@@ -1022,10 +1133,10 @@ mod tests {
         assert_eq!(finished.request.serial, 1);
         let (frame, dimensions, _) = finished.result.unwrap();
         assert_eq!(dimensions, [width, height]);
-        assert_eq!(frame.rgba_rows().count(), 170);
-        let row = frame.rgba_rows().next().unwrap();
+        assert_eq!(frame.bgra_rows().count(), 170);
+        let row = frame.bgra_rows().next().unwrap();
         assert_eq!(row.len(), 256 * 4);
-        assert_eq!(&row[..4], &[255, 0, 0, 255]);
+        assert_eq!(&row[..4], &[0, 0, 255, 255]);
     }
 
     #[test]
@@ -1112,7 +1223,7 @@ mod tests {
                             .result
                             .unwrap_or_else(|error| panic!("{codec}: {error}"));
                         assert_eq!(dimensions, [6000, 4000]);
-                        assert_eq!(frame.rgba_rows().next().unwrap().len(), 256 * 4);
+                        assert_eq!(frame.bgra_rows().next().unwrap().len(), 256 * 4);
                         break;
                     }
                     assert!(Instant::now() < deadline, "{codec} decode completion");

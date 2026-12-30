@@ -25,6 +25,11 @@ int vy_jpeg_read_rgb8(const unsigned char*, std::size_t, unsigned int, unsigned 
 int vy_jpeg_read_region_rgb8(const unsigned char*, std::size_t, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
     unsigned char*, std::size_t, Cancel, const void*) noexcept;
+int vy_jpeg_read_bgra8(const unsigned char*, std::size_t, unsigned int, unsigned int,
+    unsigned int, unsigned char*, std::size_t, Cancel, const void*) noexcept;
+int vy_jpeg_read_region_bgra8(const unsigned char*, std::size_t, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+    unsigned char*, std::size_t, Cancel, const void*) noexcept;
 int vy_jpeg_write_thumb(const unsigned char*, std::size_t, unsigned int, unsigned int,
     unsigned char*, std::size_t, std::size_t*, Cancel, const void*) noexcept;
 int vy_raw_thumbnail(const unsigned char*, std::size_t, unsigned int, std::size_t,
@@ -46,6 +51,10 @@ int vy_webp_read_icc(const unsigned char*, std::size_t, unsigned char*, std::siz
     std::size_t*) noexcept;
 int vy_webp_decode_rgba8(const unsigned char*, std::size_t, unsigned int, unsigned int,
     unsigned char*, std::size_t) noexcept;
+int vy_webp_decode_bgra8(const unsigned char*, std::size_t, unsigned int, unsigned int,
+    unsigned int, unsigned char*, std::size_t) noexcept;
+int vy_lcms_bgra8_to_srgb(const unsigned char*, std::size_t, int, unsigned char*,
+    unsigned int, Cancel, const void*) noexcept;
 int vy_webp_encode(const unsigned char*, unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned char*, std::size_t, std::size_t*) noexcept;
 }

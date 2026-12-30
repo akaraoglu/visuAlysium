@@ -3,6 +3,9 @@
 
 fn srgb(v: f32) -> f32 {
     let x = clamp(v, 0.0, 1.0);
+    if x == 1.0 {
+        return 1.0;
+    }
     if x <= 0.0031308 {
         return 12.92 * x;
     }
@@ -27,8 +30,8 @@ fn pack_fit(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let r = dot(p.rgb, vec3<f32>(1.6604910021, -0.5876411388, -0.0728498633));
     let g = dot(p.rgb, vec3<f32>(-0.1245504745, 1.1328998971, -0.0083494226));
     let b = dot(p.rgb, vec3<f32>(-0.0181507634, -0.1005788980, 1.1187296614));
-    display[index] = byte(srgb(r) * p.a)
+    display[index] = byte(srgb(b) * p.a)
         | (byte(srgb(g) * p.a) << 8u)
-        | (byte(srgb(b) * p.a) << 16u)
+        | (byte(srgb(r) * p.a) << 16u)
         | (byte(p.a) << 24u);
 }

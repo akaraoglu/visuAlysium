@@ -492,7 +492,12 @@ pub fn export(
             )?;
             cancel.check()?;
             output.write_all(&bytes)?;
-            return Ok(ExportReceipt { bytes: bytes.len(), detail: format!("RGB16 explicit clip, ties-even, straight alpha; embedded ICC {space:?}; metadata removed") });
+            return Ok(ExportReceipt {
+                bytes: bytes.len(),
+                detail: format!(
+                    "RGB16 explicit clip, ties-even, straight alpha; embedded ICC {space:?}; metadata removed"
+                ),
+            });
         }
         ExportFormat::Heif { av1, depth } => {
             let (bytes, detail) = crate::heif::encode(&tile, av1, depth, &settings.limits)?;
@@ -702,8 +707,13 @@ fn encode_common(
             .reservation
             .take()
             .unwrap_or(limits.resources().cpu.reserve(0)?);
-        return Ok((limits::OwnedBuffer::new(bytes.inner.into_inner(), charge)?,
-            format!("PNG {}-bit; alpha={alpha}; SDR explicit clip, ties-even; embedded ICC {space:?}; descriptive metadata removed; orientation normalized", depth.bits())));
+        return Ok((
+            limits::OwnedBuffer::new(bytes.inner.into_inner(), charge)?,
+            format!(
+                "PNG {}-bit; alpha={alpha}; SDR explicit clip, ties-even; embedded ICC {space:?}; descriptive metadata removed; orientation normalized",
+                depth.bits()
+            ),
+        ));
     }
     let cap = size
         .checked_mul(if jpeg.is_some() { 4 } else { 1 })
@@ -770,7 +780,12 @@ fn encode_common(
     } else {
         format!("TIFF {}-bit straight alpha={alpha}", depth.bits())
     };
-    Ok((limits::OwnedBuffer::new(bytes, charge)?, format!("{detail}; SDR explicit clip, ties-even; embedded ICC {space:?}; descriptive metadata removed; orientation normalized")))
+    Ok((
+        limits::OwnedBuffer::new(bytes, charge)?,
+        format!(
+            "{detail}; SDR explicit clip, ties-even; embedded ICC {space:?}; descriptive metadata removed; orientation normalized"
+        ),
+    ))
 }
 
 struct LimitedCursor {

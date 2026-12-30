@@ -219,7 +219,7 @@ impl Workspace {
                         &labels.iter().map(String::as_str).collect::<Vec<_>>(),
                     );
                     choice.set_selected(selected as u32);
-                    choice.set_tooltip_text(Some("Saved adjustment instance"));
+                    set_deferred_tooltip(&choice, "Saved adjustment instance");
                     let ids = instances.iter().map(|(_, op)| op.id).collect::<Vec<_>>();
                     let weak = Rc::downgrade(self);
                     choice.connect_selected_notify(move |choice| {
@@ -251,11 +251,14 @@ impl Workspace {
                 reset.set_child(Some(&face));
                 reset.add_css_class("flat");
                 reset.add_css_class("photo-reset-btn");
-                reset.set_tooltip_text(Some(if family == 11 {
-                    "Reset all curves"
-                } else {
-                    "Reset values"
-                }));
+                set_deferred_tooltip(
+                    &reset,
+                    if family == 11 {
+                        "Reset all curves"
+                    } else {
+                        "Reset values"
+                    },
+                );
                 reset.update_property(&[gtk::accessible::Property::Label(&format!(
                     "Reset {}",
                     if family == 11 {
@@ -310,7 +313,7 @@ impl Workspace {
                         let channel =
                             gtk::DropDown::from_strings(&["Master", "Red", "Green", "Blue"]);
                         channel.set_selected(self.levels_channel.get());
-                        channel.set_tooltip_text(Some("Levels channel"));
+                        set_deferred_tooltip(&channel, "Levels channel");
                         control.append(&channel);
                         let weak = Rc::downgrade(self);
                         channel.connect_selected_notify(move |channel| {

@@ -376,7 +376,7 @@ pub(super) fn number(
     if geometry {
         text.add_css_class("geometry-field-label");
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.set_tooltip_text(Some(label));
+        set_deferred_tooltip(&text, label);
     } else {
         text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     }
@@ -400,7 +400,7 @@ pub(super) fn number(
     spin.set_value(value);
     let lower = numeric_readout(low, digits);
     let upper = numeric_readout(high, digits);
-    spin.set_tooltip_text(Some(&format!("{label} · {lower} to {upper}")));
+    spin.set_deferred_tooltip(&format!("{label} · {lower} to {upper}"));
     spin.set_accessible_label(label);
     row.append(&text);
     row.append(spin.root());
@@ -411,7 +411,7 @@ pub(super) fn number(
 pub(super) fn choice(panel: &gtk::Box, label: &str, values: &[&str]) -> gtk::DropDown {
     panel.append(&body(label));
     let dropdown = gtk::DropDown::from_strings(values);
-    dropdown.set_tooltip_text(Some(label));
+    set_tooltip_if_changed(&dropdown, Some(label));
     dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
     panel.append(&dropdown);
     dropdown
@@ -429,7 +429,7 @@ pub(super) fn unavailable(panel: &gtk::Box, label: &str, reason: &str) {
         label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     }
     button.set_sensitive(false);
-    button.set_tooltip_text(Some(reason));
+    set_deferred_tooltip(&button, reason);
     button.update_property(&[gtk::accessible::Property::Description(reason)]);
     panel.append(&button);
     panel.append(&body(reason));
@@ -780,7 +780,7 @@ impl Workspace {
         let swap_btn = gtk::ToggleButton::with_label("⇄ Swap");
         swap_btn.set_widget_name("crop-swap-button");
         swap_btn.add_css_class("compact-action");
-        swap_btn.set_tooltip_text(Some("Swap portrait / landscape orientation (X)"));
+        set_deferred_tooltip(&swap_btn, "Swap portrait / landscape orientation (X)");
         chip_header.append(&chip_title);
         chip_header.append(&swap_btn);
         panel.append(&chip_header);
@@ -993,7 +993,7 @@ impl Workspace {
             let button = gtk::Button::new();
             button.set_widget_name(name);
             button.add_css_class("orientation-button");
-            button.set_tooltip_text(Some(tooltip));
+            set_deferred_tooltip(&button, tooltip);
             let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
             content.set_halign(gtk::Align::Center);
             content.set_valign(gtk::Align::Center);
@@ -1083,9 +1083,10 @@ impl Workspace {
         // Default ON: preserves original width × height with ZERO shrinking and ZERO black corners!
         let auto_fill = check(panel, "Auto-fill (keep size)", true);
         auto_fill.set_widget_name("straighten-auto-fill");
-        auto_fill.set_tooltip_text(Some(
+        set_deferred_tooltip(
+            &auto_fill,
             "Keeps original photo dimensions and removes corner wedges without shrinking the image",
-        ));
+        );
         {
             let weak = Rc::downgrade(self);
             auto_fill.connect_toggled(move |_| {
@@ -1242,7 +1243,7 @@ impl Workspace {
         panel.append(&note);
 
         let apply = gtk::Button::with_label("Apply resize");
-        apply.set_tooltip_text(Some("Apply Lanczos3 canvas resize"));
+        set_deferred_tooltip(&apply, "Apply Lanczos3 canvas resize");
         panel.append(&apply);
         self.geometry_buttons.borrow_mut().push(apply.clone());
         let weak = Rc::downgrade(self);
@@ -1569,7 +1570,7 @@ impl Workspace {
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         footer.add_css_class("geometry-footer");
         let reset = gtk::Button::with_label("Reset");
-        reset.set_tooltip_text(Some("Reset staged adjustments"));
+        set_deferred_tooltip(&reset, "Reset staged adjustments");
         let weak = Rc::downgrade(self);
         reset.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
@@ -1578,7 +1579,7 @@ impl Workspace {
         });
         footer.append(&reset);
         let cancel = gtk::Button::with_label("Cancel");
-        cancel.set_tooltip_text(Some("Discard staged changes (Esc)"));
+        set_deferred_tooltip(&cancel, "Discard staged changes (Esc)");
         footer.append(&cancel);
         footer.append(&apply);
         panel.append(&footer);
@@ -2169,11 +2170,14 @@ impl Workspace {
                                 && !self.redo_prompt.get()
                                 && matches!(result, Ok(true)),
                         );
-                        button.set_tooltip_text(Some(match &result {
-                            Ok(true) => "Apply validated geometry (Enter)",
-                            Ok(false) => "No geometry changes",
-                            Err(_) => "Invalid geometry or locked target; correct the draft",
-                        }));
+                        set_tooltip_if_changed(
+                            button,
+                            Some(match &result {
+                                Ok(true) => "Apply validated geometry (Enter)",
+                                Ok(false) => "No geometry changes",
+                                Err(_) => "Invalid geometry or locked target; correct the draft",
+                            }),
+                        );
                     }
                 }
             }
@@ -2390,7 +2394,7 @@ impl Workspace {
                     .and_then(|i| editor::siblings(state, parent).get(i).copied())
             });
             clip.set_sensitive(editable && (base.is_some() || layer.clipped_to.is_some()));
-            clip.set_tooltip_text(Some("Requires a valid preceding base in the same sibling stack. Core validates the clipping relationship."));
+            set_deferred_tooltip(&clip, "Requires a valid preceding base in the same sibling stack. Core validates the clipping relationship.");
             let id = layer.id;
             let weak = Rc::downgrade(self);
             clip.connect_toggled(move |c| {

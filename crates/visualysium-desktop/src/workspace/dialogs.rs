@@ -294,6 +294,7 @@ impl Workspace {
         self.worker.borrow_mut().cancel_tab(id);
         self.tabs.borrow_mut().remove(id);
         self.refresh(true);
+        self.sync_hud_visibility();
         if self.quit_pending.get() {
             self.continue_quit();
         }
@@ -610,7 +611,7 @@ impl Workspace {
                         reason_label.set_xalign(0.);
                         reason_label.add_css_class("muted");
                         box_.append(&reason_label);
-                        row.set_tooltip_text(Some(&reason));
+                        set_tooltip_if_changed(&row, Some(&reason));
                     }
                     row.set_child(Some(&box_));
                     list.append(&row);
@@ -710,7 +711,9 @@ impl Workspace {
     }
     pub(super) fn help_dialog(self: &Rc<Self>) {
         let (dialog, content, _) = self.workflow_window("Keyboard shortcuts and help", 760, 640);
-        let text=gtk::Label::new(Some("Native text and spin editing keeps its own undo and navigation. Enter commits a numeric value; Escape restores its pre-edit value. Canvas drag / Space pans; wheel zooms at the pointer. The opening snapshot is pinned for this session. Native saves retain source float data and undo history."));
+        let text = gtk::Label::new(Some(
+            "Native text and spin editing keeps its own undo and navigation. Enter commits a numeric value; Escape restores its pre-edit value. Canvas drag / Space pans; wheel zooms at the pointer. The opening snapshot is pinned for this session. Native saves retain source float data and undo history.",
+        ));
         text.set_wrap(true);
         text.set_xalign(0.);
         content.append(&text);

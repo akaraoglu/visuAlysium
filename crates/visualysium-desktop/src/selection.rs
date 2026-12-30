@@ -177,9 +177,9 @@ pub fn display(
             let i = (y * w + x) as usize;
             let a = (values[i] * 0.35 * 255.).round() as u8;
             overlay[i * 4..i * 4 + 4].copy_from_slice(&[
-                (f32::from(a) * 0.25) as u8,
-                (f32::from(a) * 0.65) as u8,
                 a,
+                (f32::from(a) * 0.65) as u8,
+                (f32::from(a) * 0.25) as u8,
                 a,
             ]);
             let inside = values[i] >= 0.5;

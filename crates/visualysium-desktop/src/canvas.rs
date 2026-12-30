@@ -9,7 +9,7 @@ use visualysium_core::*;
 
 pub(crate) const MAX_DISPLAY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Immutable owned SDR bytes, encoded first then premultiplied; no checker pixels.
+/// Immutable premultiplied BGRA8 sRGB pixels in display byte order.
 #[derive(Clone, Debug)]
 pub struct DisplayFrame {
     width: u32,
@@ -30,7 +30,7 @@ impl AsRef<[u8]> for DisplayBytes {
 }
 
 impl DisplayFrame {
-    pub(crate) fn rgba_rows(&self) -> impl Iterator<Item = &[u8]> {
+    pub(crate) fn bgra_rows(&self) -> impl Iterator<Item = &[u8]> {
         self.bytes
             .chunks_exact(self.stride)
             .map(|row| &row[..self.width as usize * 4])
@@ -87,10 +87,10 @@ impl DisplayFrame {
                 }
                 let half = count / 2;
                 let a = ((sum[3] + half) / count).min(255) as u8;
-                let r = (((sum[0] + half) / count).min(u32::from(a))) as u8;
+                let b = (((sum[0] + half) / count).min(u32::from(a))) as u8;
                 let g = (((sum[1] + half) / count).min(u32::from(a))) as u8;
-                let b = (((sum[2] + half) / count).min(u32::from(a))) as u8;
-                dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&[r, g, b, a]);
+                let r = (((sum[2] + half) / count).min(u32::from(a))) as u8;
+                dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&[b, g, r, a]);
             }
         }
         Self::reserved_premultiplied(dw, dh, dw as usize * 4, out, reservation).ok()
@@ -110,6 +110,7 @@ impl DisplayFrame {
             }),
         })
     }
+    /// Validate premultiplied BGRA8 pixels and optional zero row padding.
     pub fn new(width: u32, height: u32, stride: usize, bytes: Vec<u8>) -> Result<Self, String> {
         let reservation = limits::Resources::default()
             .ui
@@ -117,6 +118,7 @@ impl DisplayFrame {
             .map_err(|e| e.to_string())?;
         Self::reserved(width, height, stride, bytes, reservation)
     }
+    /// Adopt tightly packed BGRA8 bytes from a producer that premultiplies its output.
     pub(crate) fn reserved_premultiplied(
         width: u32,
         height: u32,
@@ -213,7 +215,7 @@ impl DisplayFrame {
         for p in tile.pixels().chunks_exact(4) {
             bytes.extend(display_pixel(p));
         }
-        Self::reserved(
+        Self::reserved_premultiplied(
             tile.width(),
             tile.height(),
             tile.width() as usize * 4,
@@ -237,9 +239,9 @@ impl DisplayFrame {
             return Some([0, 0, 0]);
         }
         if alpha == 255 {
-            return Some([pixel[0], pixel[1], pixel[2]]);
+            return Some([pixel[2], pixel[1], pixel[0]]);
         }
-        Some([0, 1, 2].map(|c| ((u32::from(pixel[c]) * 255 + alpha / 2) / alpha).min(255) as u8))
+        Some([2, 1, 0].map(|c| ((u32::from(pixel[c]) * 255 + alpha / 2) / alpha).min(255) as u8))
     }
     pub fn texture(self) -> gdk::MemoryTexture {
         assert!(
@@ -250,17 +252,24 @@ impl DisplayFrame {
         gdk::MemoryTexture::new(
             width,
             height,
-            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
             &self.bytes,
             stride,
         )
     }
 }
 pub(crate) fn display_pixel(p: &[f32]) -> [u8; 4] {
-    display_srgb8(
+    let [r, g, b, a] = display_srgb8(
         from_working([p[0], p[1], p[2]], RgbSpace::LinearRec709),
         p[3],
-    )
+    );
+    [b, g, r, a]
+}
+
+pub(crate) fn rgba_to_bgra_in_place(bytes: &mut [u8]) {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
 }
 impl AsRef<[u8]> for DisplayFrame {
     fn as_ref(&self) -> &[u8] {
@@ -1049,7 +1058,7 @@ mod tests {
                     .map(|v| (v.clamp(0.0, 1.0) * alpha * 255.0).round_ties_even() as u8);
                 assert_eq!(
                     display_pixel(&[rgb[0], rgb[1], rgb[2], alpha]),
-                    [r, g, b, (alpha * 255.0).round_ties_even() as u8]
+                    [b, g, r, (alpha * 255.0).round_ties_even() as u8]
                 );
             }
         }
@@ -1069,7 +1078,7 @@ mod tests {
             let alpha = source[3] as f32 / 65535.0;
             for c in 0..3 {
                 let expected = (source[c] as f32 / 65535.0 * alpha * 255.0).round_ties_even() as u8;
-                assert!(actual[c].abs_diff(expected) <= 1);
+                assert!(actual[2 - c].abs_diff(expected) <= 1);
             }
             assert_eq!(actual[3], (alpha * 255.0).round_ties_even() as u8);
         }
@@ -1105,16 +1114,24 @@ mod tests {
     }
 
     #[test]
+    fn opaque_red_uses_bgra_bytes_and_rgb_cursor_readout() {
+        let bytes = display_pixel(&[1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(bytes, [0, 0, 255, 255]);
+        let frame = DisplayFrame::new(1, 1, 4, bytes.to_vec()).unwrap();
+        assert_eq!(frame.pixel_rgb(0, 0), Some([255, 0, 0]));
+    }
+
+    #[test]
     fn pixel_rgb_reads_opaque_unpremultiplies_alpha_and_checks_bounds() {
         let frame = DisplayFrame::new(
             2,
             2,
             8,
             vec![
-                12, 34, 56, 255, // (0,0) opaque
-                64, 32, 0, 128, // (1,0) ~50% premultiplied -> (128, 64, 0)
+                56, 34, 12, 255, // (0,0) opaque
+                0, 32, 64, 128, // (1,0) ~50% premultiplied -> (128, 64, 0)
                 0, 0, 0, 0, // (0,1) transparent
-                200, 100, 50, 255, // (1,1) opaque
+                50, 100, 200, 255, // (1,1) opaque
             ],
         )
         .unwrap();

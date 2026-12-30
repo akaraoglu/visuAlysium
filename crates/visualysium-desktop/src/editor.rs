@@ -954,7 +954,7 @@ pub fn reset_operation(kind: &OperationKind) -> Option<OperationKind> {
                 tint: *baseline_tint,
                 baseline_kelvin: *baseline_kelvin,
                 baseline_tint: *baseline_tint,
-            })
+            });
         }
         OperationKind::HueSaturation { .. } => 9,
         OperationKind::Vibrance { .. } => 10,

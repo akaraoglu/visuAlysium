@@ -16,14 +16,15 @@ static void progress_jpeg(j_common_ptr c) {
  auto progress=reinterpret_cast<JpegProgress*>(c->progress);
  if(progress->cancelled(progress->token))fail_jpeg(c);
 }
-template<bool Compact, typename Sample>
+template<bool Compact, bool Bgra = false, typename Sample>
 static int read_jpeg(const unsigned char* bytes, std::size_t length,
  unsigned int width, unsigned int height, unsigned int scale, Sample* output, std::size_t count,
  Cancel cancelled, const void* token) noexcept {
   if(!bytes || !length || !output || !width || !height || length > ULONG_MAX ||
      (scale!=1 && scale!=2 && scale!=4 && scale!=8) || !cancelled) return VY_INVALID;
   const auto out_width=1+(width-1)/scale, out_height=1+(height-1)/scale;
-  constexpr std::size_t channels=Compact?3:4;
+  constexpr std::size_t channels=Compact && !Bgra ? 3 : 4;
+  constexpr int decoded_channels=Bgra ? 4 : 3;
   if(SIZE_MAX/channels/out_width < out_height ||
      count != std::size_t(out_width)*out_height*channels) return VY_INVALID;
  jpeg_decompress_struct c{}; JpegError error{}; JpegProgress progress{};
@@ -39,17 +40,17 @@ static int read_jpeg(const unsigned char* bytes, std::size_t length,
     jpeg_destroy_decompress(&c); return -2;
  }
  // Progressive coefficient storage is included in the Rust scratch reservation.
- c.mem->max_memory_to_use=LONG_MAX; c.out_color_space=JCS_RGB;
+ c.mem->max_memory_to_use=LONG_MAX; c.out_color_space=Bgra ? JCS_EXT_BGRA : JCS_RGB;
   c.scale_num=1; c.scale_denom=scale;
  jpeg_start_decompress(&c);
  if(cancelled(token)) { jpeg_destroy_decompress(&c); return -3; }
-  if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=3) { jpeg_destroy_decompress(&c); return -2; }
+  if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=decoded_channels) { jpeg_destroy_decompress(&c); return -2; }
   const auto row=Compact?nullptr:(*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,out_width*3,1);
   while(c.output_scanline<out_height) {
     if(cancelled(token)) { jpeg_destroy_decompress(&c); return -3; }
     const auto y=c.output_scanline;
     if constexpr(Compact) {
-        auto direct=output+std::size_t(y)*out_width*3;
+        auto direct=output+std::size_t(y)*out_width*channels;
         if(jpeg_read_scanlines(&c,&direct,1)!=1) { jpeg_destroy_decompress(&c); return -1; }
     } else {
     if(jpeg_read_scanlines(&c,row,1)!=1) { jpeg_destroy_decompress(&c); return -1; }
@@ -75,7 +76,14 @@ extern "C" int vy_jpeg_read_rgb8(const unsigned char* bytes, std::size_t length,
  return read_jpeg<true>(bytes,length,width,height,scale,output,count,cancelled,token);
 }
 
-extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t length,
+extern "C" int vy_jpeg_read_bgra8(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale, unsigned char* output,
+ std::size_t count, Cancel cancelled, const void* token) noexcept {
+ return read_jpeg<true, true>(bytes,length,width,height,scale,output,count,cancelled,token);
+}
+
+template<bool Bgra>
+static int read_jpeg_region8(const unsigned char* bytes, std::size_t length,
  unsigned int width, unsigned int height, unsigned int scale,
  unsigned int roi_x, unsigned int roi_y, unsigned int roi_width, unsigned int roi_height,
  unsigned char* output, std::size_t count, Cancel cancelled, const void* token) noexcept {
@@ -85,8 +93,9 @@ extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t 
   const auto out_width=1+(width-1)/scale, out_height=1+(height-1)/scale;
   if(roi_x >= out_width || roi_y >= out_height ||
      roi_width > out_width - roi_x || roi_height > out_height - roi_y) return VY_INVALID;
-  if(SIZE_MAX/3/roi_width < roi_height ||
-     count != std::size_t(roi_width)*roi_height*3) return VY_INVALID;
+  constexpr int channels=Bgra ? 4 : 3;
+  if(SIZE_MAX/channels/roi_width < roi_height ||
+     count != std::size_t(roi_width)*roi_height*channels) return VY_INVALID;
   jpeg_decompress_struct c{}; JpegError error{}; JpegProgress progress{};
   c.err=jpeg_std_error(&error.base); error.base.error_exit=fail_jpeg; error.base.emit_message=warning_jpeg;
   if(setjmp(error.jump)) { jpeg_destroy_decompress(&c); return -1; }
@@ -99,11 +108,11 @@ extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t 
      (c.jpeg_color_space!=JCS_GRAYSCALE && c.jpeg_color_space!=JCS_RGB && c.jpeg_color_space!=JCS_YCbCr)) {
      jpeg_destroy_decompress(&c); return -2;
   }
-  c.mem->max_memory_to_use=LONG_MAX; c.out_color_space=JCS_RGB;
+  c.mem->max_memory_to_use=LONG_MAX; c.out_color_space=Bgra ? JCS_EXT_BGRA : JCS_RGB;
   c.scale_num=1; c.scale_denom=scale;
   jpeg_start_decompress(&c);
   if(cancelled(token)) { jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -3; }
-  if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=3) {
+  if(c.output_width!=out_width || c.output_height!=out_height || c.output_components!=channels) {
      jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -2;
   }
   const JDIMENSION pad_x = roi_x > 0 ? roi_x - 1 : 0;
@@ -120,20 +129,39 @@ extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t 
         jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -1;
      }
   }
-  const auto row=(*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,crop_w*3,1);
-  const std::size_t left_trim = std::size_t(roi_x - crop_x) * 3;
-  const std::size_t row_bytes = std::size_t(roi_width) * 3;
+  const bool direct = crop_x == roi_x && crop_w == roi_width;
+  const auto row=direct ? nullptr :
+      (*c.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&c),JPOOL_IMAGE,crop_w*channels,1);
+  const std::size_t left_trim = std::size_t(roi_x - crop_x) * channels;
+  const std::size_t row_bytes = std::size_t(roi_width) * channels;
   for(unsigned int dy=0; dy<roi_height; ++dy) {
      if(cancelled(token)) { jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -3; }
-     if(jpeg_read_scanlines(&c, row, 1) != 1) {
+     auto destination = output + std::size_t(dy) * row_bytes;
+     if(jpeg_read_scanlines(&c, direct ? &destination : row, 1) != 1) {
         jpeg_abort_decompress(&c); jpeg_destroy_decompress(&c); return -1;
      }
-     std::memcpy(output + std::size_t(dy) * row_bytes, row[0] + left_trim, row_bytes);
+     if (!direct) std::memcpy(destination, row[0] + left_trim, row_bytes);
   }
   if(c.output_scanline < out_height) jpeg_abort_decompress(&c);
   else jpeg_finish_decompress(&c);
   jpeg_destroy_decompress(&c);
   return cancelled(token) ? -3 : 0;
+}
+
+extern "C" int vy_jpeg_read_region_rgb8(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale,
+ unsigned int roi_x, unsigned int roi_y, unsigned int roi_width, unsigned int roi_height,
+ unsigned char* output, std::size_t count, Cancel cancelled, const void* token) noexcept {
+ return read_jpeg_region8<false>(bytes,length,width,height,scale,roi_x,roi_y,roi_width,roi_height,
+    output,count,cancelled,token);
+}
+
+extern "C" int vy_jpeg_read_region_bgra8(const unsigned char* bytes, std::size_t length,
+ unsigned int width, unsigned int height, unsigned int scale,
+ unsigned int roi_x, unsigned int roi_y, unsigned int roi_width, unsigned int roi_height,
+ unsigned char* output, std::size_t count, Cancel cancelled, const void* token) noexcept {
+ return read_jpeg_region8<true>(bytes,length,width,height,scale,roi_x,roi_y,roi_width,roi_height,
+    output,count,cancelled,token);
 }
 
 struct BoundedDestination { jpeg_destination_mgr base; unsigned char* output; std::size_t capacity; };

@@ -67,59 +67,74 @@ int vy_webp_read_icc(const unsigned char* bytes, std::size_t length,
     return result;
 }
 
-int vy_webp_decode_rgba8(const unsigned char* bytes, std::size_t length,
-    unsigned int width, unsigned int height,
+static bool decode_fragment(const WebPIterator& frame, WEBP_CSP_MODE mode,
+    unsigned char* output, std::size_t output_length, int stride) noexcept {
+    WebPDecoderConfig config{};
+    if (!WebPInitDecoderConfig(&config)) return false;
+    config.options.use_threads = 1;
+    config.output.colorspace = mode;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA = {output, stride, output_length};
+    const auto status = WebPDecode(frame.fragment.bytes, frame.fragment.size, &config);
+    WebPFreeDecBuffer(&config.output);
+    return status == VP8_STATUS_OK;
+}
+
+static int decode_webp(const unsigned char* bytes, std::size_t length,
+    unsigned int width, unsigned int height, WEBP_CSP_MODE mode,
     unsigned char* output, std::size_t output_length) noexcept {
-    if (!bytes || !length || !output || !width || !height) {
-        return VY_INVALID;
-    }
-    if (SIZE_MAX / 4 / width < height) {
-        return VY_INVALID;
-    }
-    const std::size_t expected = std::size_t(width) * height * 4;
-    if (output_length != expected || width > static_cast<unsigned int>(INT_MAX / 4)) {
+    if (!bytes || !length || !output || !width || !height ||
+        width > static_cast<unsigned int>(INT_MAX / 4) ||
+        height > static_cast<unsigned int>(INT_MAX) ||
+        SIZE_MAX / 4 / width < height || output_length != std::size_t(width) * height * 4) {
         return VY_INVALID;
     }
     WebPData data{bytes, length};
     WebPDemuxer* demux = WebPDemux(&data);
-    if (!demux) {
-        return -1;
-    }
-    const uint32_t canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
-    const uint32_t canvas_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
+    if (!demux) return -1;
+    const auto canvas_w = WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
+    const auto canvas_h = WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
     if (canvas_w != width || canvas_h != height) {
         WebPDemuxDelete(demux);
         return -2;
     }
-    WebPIterator iter{};
-    if (!WebPDemuxGetFrame(demux, 1, &iter)) {
+    WebPIterator frame{};
+    if (!WebPDemuxGetFrame(demux, 1, &frame)) {
         WebPDemuxDelete(demux);
         return -3;
     }
     const int stride = static_cast<int>(width * 4);
-    int result = 0;
-    if (iter.x_offset == 0 && iter.y_offset == 0 &&
-        iter.width == static_cast<int>(width) && iter.height == static_cast<int>(height)) {
-        if (!WebPDecodeRGBAInto(iter.fragment.bytes, iter.fragment.size, output, output_length, stride)) {
-            result = -4;
-        }
-    } else if (iter.x_offset >= 0 && iter.y_offset >= 0 && iter.width > 0 && iter.height > 0 &&
-               static_cast<unsigned int>(iter.x_offset) + static_cast<unsigned int>(iter.width) <= width &&
-               static_cast<unsigned int>(iter.y_offset) + static_cast<unsigned int>(iter.height) <= height) {
+    int result;
+    if (frame.x_offset == 0 && frame.y_offset == 0 &&
+        static_cast<unsigned int>(frame.width) == canvas_w &&
+        static_cast<unsigned int>(frame.height) == canvas_h) {
+        result = decode_fragment(frame, mode, output, output_length, stride) ? 0 : -4;
+    } else if (frame.x_offset >= 0 && frame.y_offset >= 0 && frame.width > 0 && frame.height > 0 &&
+               static_cast<unsigned int>(frame.x_offset) + static_cast<unsigned int>(frame.width) <= width &&
+               static_cast<unsigned int>(frame.y_offset) + static_cast<unsigned int>(frame.height) <= height) {
         std::memset(output, 0, output_length);
-        const std::size_t offset =
-            (std::size_t(iter.y_offset) * width + std::size_t(iter.x_offset)) * 4;
-        if (!WebPDecodeRGBAInto(
-                iter.fragment.bytes, iter.fragment.size,
-                output + offset, output_length - offset, stride)) {
-            result = -4;
-        }
+        const std::size_t offset = (std::size_t(frame.y_offset) * width + frame.x_offset) * 4;
+        result = decode_fragment(frame, mode, output + offset,
+                                 output_length - offset, stride) ? 0 : -4;
     } else {
         result = -5;
     }
-    WebPDemuxReleaseIterator(&iter);
+    WebPDemuxReleaseIterator(&frame);
     WebPDemuxDelete(demux);
     return result;
+}
+
+int vy_webp_decode_rgba8(const unsigned char* bytes, std::size_t length,
+    unsigned int width, unsigned int height,
+    unsigned char* output, std::size_t output_length) noexcept {
+    return decode_webp(bytes, length, width, height, MODE_RGBA, output, output_length);
+}
+
+int vy_webp_decode_bgra8(const unsigned char* bytes, std::size_t length,
+    unsigned int width, unsigned int height, unsigned int premultiply,
+    unsigned char* output, std::size_t output_length) noexcept {
+    return decode_webp(bytes, length, width, height, premultiply ? MODE_bgrA : MODE_BGRA,
+                       output, output_length);
 }
 
 int vy_webp_encode(const unsigned char* pixels, unsigned int width, unsigned int height,

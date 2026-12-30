@@ -15,7 +15,7 @@ const WORKGROUP: u32 = 128;
 const BATCH_PIXELS: usize = 1024 * 1024;
 
 pub struct PackedFit {
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
     pub reservation: Reservation,
     pub upload: Duration,
     pub compute_and_copy: Duration,
@@ -23,7 +23,7 @@ pub struct PackedFit {
 }
 
 /// Worker-local conversion of prepared linear Rec.2020 pixels to GTK's
-/// premultiplied SDR bytes. The GPU device is reused across viewport frames.
+/// premultiplied BGRA8 bytes. The GPU device is reused across viewport frames.
 pub struct FitPacker {
     gpu: VulkanDevice,
     pipeline: wgpu::ComputePipeline,
@@ -100,7 +100,7 @@ impl FitPacker {
             .map_err(|e| e.to_string())?;
         scoped(device, || {
             let mut packed = PackedFit {
-                rgba: Vec::with_capacity(rgba.len()),
+                bgra: Vec::with_capacity(rgba.len()),
                 reservation,
                 upload: Duration::ZERO,
                 compute_and_copy: Duration::ZERO,
@@ -121,7 +121,7 @@ impl FitPacker {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             let output = buffer(
-                "Viewer premultiplied RGBA",
+                "Viewer premultiplied BGRA",
                 dst_size,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
@@ -181,7 +181,7 @@ impl FitPacker {
                 cancel.check().map_err(|e| e.to_string())?;
                 let readback_started = Instant::now();
                 with_mapped_bytes(device, &staging, |bytes| {
-                    packed.rgba.extend_from_slice(&bytes[..batch.len()]);
+                    packed.bgra.extend_from_slice(&bytes[..batch.len()]);
                 })?;
                 packed.readback += readback_started.elapsed();
                 #[cfg(test)]
@@ -238,15 +238,15 @@ mod tests {
         let quantize = |value: f32| (value * 255.0).round_ties_even() as u8;
         let [red, green, blue] = from_working([pixel[0], pixel[1], pixel[2]], RgbSpace::Srgb)
             .map(|value| quantize(value.clamp(0.0, 1.0) * pixel[3]));
-        [red, green, blue, quantize(pixel[3])]
+        [blue, green, red, quantize(pixel[3])]
     }
 
     fn assert_exact_cpu_parity(frame: &LinearFrame, packed: &PackedFit) {
-        assert_eq!(packed.rgba.len(), frame.pixels().len());
+        assert_eq!(packed.bgra.len(), frame.pixels().len());
         for (index, (pixel, actual)) in frame
             .pixels()
             .chunks_exact(4)
-            .zip(packed.rgba.chunks_exact(4))
+            .zip(packed.bgra.chunks_exact(4))
             .enumerate()
         {
             assert_eq!(actual, cpu_fit_pixel(pixel), "pixel {index}");
@@ -278,7 +278,7 @@ mod tests {
     #[ignore = "requires Vulkan; software adapters are allowed"]
     fn fit_batches_cancellation_releases_reservations_and_allows_reuse() {
         let limits = ResourceLimits::default();
-        let resources = limits.resources();
+        let resources = Resources::new(128 << 20, 128 << 20, 128 << 20, 128 << 20).unwrap();
         let frame = odd_two_batch_frame(&limits);
         let gpu = FitPacker::with_device(block_on(VulkanDevice::request(false)).unwrap()).unwrap();
         let _existing_gpu = resources.gpu.reserve(64).unwrap();
@@ -289,16 +289,16 @@ mod tests {
         let cancel = CancelToken::default();
         gpu.cancel_after_batch.set(true);
         assert_eq!(
-            gpu.pack(&frame, resources, &cancel).err().as_deref(),
+            gpu.pack(&frame, &resources, &cancel).err().as_deref(),
             Some(CoreError::Cancelled.to_string().as_str())
         );
         assert_eq!(usage(), baseline);
 
         let packed = gpu
-            .pack(&frame, resources, &CancelToken::default())
+            .pack(&frame, &resources, &CancelToken::default())
             .unwrap();
         assert_exact_cpu_parity(&frame, &packed);
-        assert_eq!(usage(), (baseline.0, baseline.1 + packed.rgba.len()));
+        assert_eq!(usage(), (baseline.0, baseline.1 + packed.bgra.len()));
         drop(packed);
         assert_eq!(usage(), baseline);
     }
@@ -322,11 +322,11 @@ mod tests {
         let packed = gpu
             .pack(&input, limits.resources(), &CancelToken::default())
             .unwrap();
-        assert_eq!(packed.rgba.len(), input.pixels().len());
+        assert_eq!(packed.bgra.len(), input.pixels().len());
         for (pixel, actual) in input
             .pixels()
             .chunks_exact(4)
-            .zip(packed.rgba.chunks_exact(4))
+            .zip(packed.bgra.chunks_exact(4))
         {
             let expected = cpu_fit_pixel(pixel);
             assert_eq!(actual[3], expected[3]);

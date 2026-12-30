@@ -248,7 +248,11 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
         ("presets", "Presets", "No preset store"),
         ("batch", "Batch queue", "No inputs selected"),
         ("export", "Export photograph", "Editor preview"),
-        ("preferences", "Preferences", "Applies until you quit."),
+        (
+            "preferences",
+            "Preferences",
+            "Your theme is saved across launches.",
+        ),
         ("shortcuts", "Shortcuts", "Changes apply until you quit."),
         ("recovery", "Recovery", "Recovery hasn’t been checked yet."),
         (
@@ -299,8 +303,8 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     });
     assert_eq!(category.selected(), 0);
     let categories = category.model().and_downcast::<gtk::StringList>().unwrap();
-    assert_eq!(categories.n_items(), 3);
-    for (index, name) in ["Appearance", "Shortcuts", "Recovery"]
+    assert_eq!(categories.n_items(), 4);
+    for (index, name) in ["Appearance", "Shortcuts", "Recovery", "Performance"]
         .into_iter()
         .enumerate()
     {
@@ -310,6 +314,9 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     assert!(button(&prefs, "Open shortcut editor…").is_mapped());
     category.set_selected(2);
     assert!(button(&prefs, "Inspect recovery…").is_mapped());
+    category.set_selected(3);
+    assert!(named(&prefs, "preferences-ui-renderer").is_mapped());
+    assert!(named(&prefs, "preferences-edit-acceleration").is_mapped());
     category.set_selected(0);
     assert_eq!(theme.selected(), 3);
     for (at, scheme, class) in [

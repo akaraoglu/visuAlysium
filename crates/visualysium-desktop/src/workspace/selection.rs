@@ -142,7 +142,9 @@ impl Workspace {
                 value.connect_value_changed(move |value| original.set_value(value.value()));
             }
         }
-        let note=gtk::Label::new(Some("Preview retains document and undo history. Apply commits one selection edit. Cancel keeps the previous selection."));
+        let note = gtk::Label::new(Some(
+            "Preview retains document and undo history. Apply commits one selection edit. Cancel keeps the previous selection.",
+        ));
         note.set_wrap(true);
         content.append(&note);
         for (label, operation) in [("Preview", 0), ("Apply", 1), ("Cancel", 2)] {

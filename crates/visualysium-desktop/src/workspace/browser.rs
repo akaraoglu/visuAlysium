@@ -194,7 +194,7 @@ pub(super) type PreviewPixels = (gdk::Texture, [u32; 2], String);
 struct PreviewDecode {
     target: Option<(FileSignature, u32)>,
     since: Option<Instant>,
-    wake: Option<glib::SourceId>,
+    deadline: Option<Instant>,
     active: Option<(u64, CancelToken)>,
     pixels: Option<(FileSignature, PreviewPixels)>,
     failed: bool,
@@ -950,6 +950,7 @@ pub(super) struct Browser {
     metadata_preview: gtk::Picture,
     preview_decode: RefCell<PreviewDecode>,
     thumb_frame_pending: Cell<Option<u64>>,
+    thumb_bind_pending: Cell<bool>,
     selection_count: gtk::Label,
     pub selection_revealer: gtk::Revealer,
     selection_tools: gtk::Box,
@@ -990,7 +991,6 @@ struct ScrollState {
     last_schedule: Cell<Option<Instant>>,
     tooltips_dirty: Cell<bool>,
     tiles_dirty: Cell<bool>,
-    settle_source: RefCell<Option<glib::SourceId>>,
 }
 
 impl ScrollState {
@@ -1098,7 +1098,7 @@ fn sync_view_switch_button(
     } else {
         icon.set_icon_name(Some(icon_name));
     }
-    button.set_tooltip_text(Some(label));
+    set_tooltip_if_changed(button, Some(label));
     button.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
@@ -1161,7 +1161,7 @@ impl Browser {
         location_row.add_css_class("browser-location");
         let nav_toggle = gtk::Button::from_icon_name("sidebar-show-symbolic");
         nav_toggle.set_action_name(Some("win.browser-nav"));
-        nav_toggle.set_tooltip_text(Some("Show / hide sidebar"));
+        set_deferred_tooltip(&nav_toggle, "Show / hide sidebar");
         nav_toggle.update_property(&[gtk::accessible::Property::Label("Show or hide sidebar")]);
         nav_toggle.add_css_class("flat");
         nav_toggle.add_css_class("browser-bar-icon");
@@ -1176,7 +1176,7 @@ impl Browser {
         ] {
             let b = gtk::Button::from_icon_name(icon);
             b.set_action_name(Some(&format!("win.{id}")));
-            b.set_tooltip_text(Some(tip));
+            set_deferred_tooltip(&b, tip);
             b.update_property(&[gtk::accessible::Property::Label(tip)]);
             b.add_css_class("flat");
             b.add_css_class("browser-bar-icon");
@@ -1249,7 +1249,7 @@ impl Browser {
         folder_menu.set_widget_name("browser-folder-menu");
         folder_menu.add_css_class("flat");
         folder_menu.add_css_class("path-pill-menu");
-        folder_menu.set_tooltip_text(Some("Folder actions"));
+        set_deferred_tooltip(&folder_menu, "Folder actions");
         folder_menu.update_property(&[gtk::accessible::Property::Label("Folder actions")]);
 
         let path_pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1317,7 +1317,7 @@ impl Browser {
             .build();
         sort_menu.set_widget_name("browser-sort-menu");
         sort_menu.add_css_class("view-sort-chevron");
-        sort_menu.set_tooltip_text(Some("View and sort"));
+        set_deferred_tooltip(&sort_menu, "View and sort");
         sort_menu.update_property(&[gtk::accessible::Property::Label("View and sort")]);
 
         let view_switch = gtk::Button::new();
@@ -1363,12 +1363,12 @@ impl Browser {
         selection_tools.append(&selection_count);
         let open_selection = gtk::Button::with_label("Open");
         open_selection.set_action_name(Some("win.open-selected"));
-        open_selection.set_tooltip_text(Some("Open the primary selected photo"));
+        set_deferred_tooltip(&open_selection, "Open the primary selected photo");
         open_selection.update_property(&[gtk::accessible::Property::Label("Open selected")]);
         selection_tools.append(&open_selection);
         let compare = gtk::Button::with_label("Compare (P)");
         compare.set_action_name(Some("win.compare-selected"));
-        compare.set_tooltip_text(Some("Select 2–4 files to compare"));
+        set_deferred_tooltip(&compare, "Select 2–4 files to compare");
         selection_tools.append(&compare);
         let selection_revealer = gtk::Revealer::new();
         selection_revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
@@ -1557,7 +1557,7 @@ impl Browser {
         preview_toggle.set_valign(gtk::Align::Center);
         preview_toggle.set_active(true);
         preview_toggle.set_icon_name("pan-down-symbolic");
-        preview_toggle.set_tooltip_text(Some("Hide preview"));
+        set_deferred_tooltip(&preview_toggle, "Hide preview");
         preview_toggle.update_property(&[gtk::accessible::Property::Label("Hide preview")]);
         preview_header.append(&preview_title);
         preview_header.append(&preview_toggle);
@@ -1657,7 +1657,7 @@ impl Browser {
                 } else {
                     "Show preview"
                 };
-                toggle.set_tooltip_text(Some(label));
+                set_tooltip_if_changed(&toggle, Some(label));
                 toggle.update_property(&[gtk::accessible::Property::Label(label)]);
                 let both = upper_open && preview_open;
                 let mut child = pane.first_child();
@@ -1710,7 +1710,7 @@ impl Browser {
         let thumb_zoom_dec = gtk::Button::from_icon_name("list-remove-symbolic");
         thumb_zoom_dec.add_css_class("flat");
         thumb_zoom_dec.add_css_class("thumb-zoom-btn");
-        thumb_zoom_dec.set_tooltip_text(Some("Smaller thumbnails"));
+        set_deferred_tooltip(&thumb_zoom_dec, "Smaller thumbnails");
         thumb_zoom_dec.update_property(&[gtk::accessible::Property::Label("Smaller thumbnails")]);
         let thumb_zoom = gtk::Scale::with_range(
             gtk::Orientation::Horizontal,
@@ -1723,12 +1723,12 @@ impl Browser {
         thumb_zoom.set_valign(gtk::Align::Center);
         thumb_zoom.set_value((GRID_WIDTHS.len() - 1 - BrowserZoom::default().last_grid) as f64);
         thumb_zoom.add_css_class("thumb-zoom-scale");
-        thumb_zoom.set_tooltip_text(Some("Thumbnail size"));
+        set_deferred_tooltip(&thumb_zoom, "Thumbnail size");
         thumb_zoom.update_property(&[gtk::accessible::Property::Label("Thumbnail size")]);
         let thumb_zoom_inc = gtk::Button::from_icon_name("list-add-symbolic");
         thumb_zoom_inc.add_css_class("flat");
         thumb_zoom_inc.add_css_class("thumb-zoom-btn");
-        thumb_zoom_inc.set_tooltip_text(Some("Larger thumbnails"));
+        set_deferred_tooltip(&thumb_zoom_inc, "Larger thumbnails");
         thumb_zoom_inc.update_property(&[gtk::accessible::Property::Label("Larger thumbnails")]);
         thumb_zoom_box.append(&thumb_zoom_dec);
         thumb_zoom_box.append(&thumb_zoom);
@@ -1746,9 +1746,10 @@ impl Browser {
         filmstrip_handle.set_size_request(112, 7);
         filmstrip_handle.set_halign(gtk::Align::Center);
         filmstrip_handle.set_cursor_from_name(Some("ns-resize"));
-        filmstrip_handle.set_tooltip_text(Some(
+        set_deferred_tooltip(
+            &filmstrip_handle,
             "Drag up or down to resize filmstrip · double-click to reset",
-        ));
+        );
         let grip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         grip.add_css_class("filmstrip-resize-grip");
         grip.set_halign(gtk::Align::Center);
@@ -1793,7 +1794,6 @@ impl Browser {
             .margin_end(12)
             .width_request(36)
             .height_request(24)
-            .tooltip_text("Hide filmstrip (F9)")
             .build();
         filmstrip_toggle_tab.add_css_class("filmstrip-toggle-tab");
         filmstrip_toggle_tab.add_css_class("expanded");
@@ -1896,6 +1896,7 @@ impl Browser {
             metadata_preview,
             preview_decode: RefCell::default(),
             thumb_frame_pending: Cell::default(),
+            thumb_bind_pending: Cell::new(false),
             location_row,
             selection_count,
             selection_revealer,
@@ -2132,17 +2133,26 @@ impl Browser {
     pub(super) fn sync_thumb_zoom(&self, on_browser: bool) {
         let zoom = self.zoom.get();
         let grid_mode = on_browser && self.show.selected() == 0;
-        self.thumb_zoom_box.set_visible(grid_mode);
+        set_visible(&self.thumb_zoom_box, grid_mode);
         let show_sel = on_browser && self.selection.selection().size() > 0;
-        self.selection_revealer.set_visible(show_sel);
-        self.selection_revealer.set_reveal_child(show_sel);
+        set_visible(&self.selection_revealer, show_sel);
+        if self.selection_revealer.reveals_child() != show_sel {
+            self.selection_revealer.set_reveal_child(show_sel);
+        }
         let slider_val = (GRID_WIDTHS.len() - 1 - zoom.last_grid) as f64;
-        self.thumb_zoom_sync.set(true);
-        self.thumb_zoom.set_value(slider_val);
-        self.thumb_zoom_sync.set(false);
-        self.thumb_zoom_dec
-            .set_sensitive(zoom.last_grid + 1 < GRID_WIDTHS.len());
-        self.thumb_zoom_inc.set_sensitive(zoom.last_grid > 0);
+        if self.thumb_zoom.value() != slider_val {
+            self.thumb_zoom_sync.set(true);
+            self.thumb_zoom.set_value(slider_val);
+            self.thumb_zoom_sync.set(false);
+        }
+        for (button, enabled) in [
+            (&self.thumb_zoom_dec, zoom.last_grid + 1 < GRID_WIDTHS.len()),
+            (&self.thumb_zoom_inc, zoom.last_grid > 0),
+        ] {
+            if button.get_sensitive() != enabled {
+                button.set_sensitive(enabled);
+            }
+        }
     }
     pub fn escape(&self) -> bool {
         if self.close_menus() {
@@ -2578,7 +2588,7 @@ impl Workspace {
         content.append(&icon);
         content.append(&text);
         button.set_child(Some(&content));
-        button.set_tooltip_text(Some(&path.display().to_string()));
+        set_tooltip_if_changed(&button, Some(&path.display().to_string()));
         let weak = Rc::downgrade(self);
         let destination = path.to_path_buf();
         button.connect_clicked(move |_| {
@@ -2710,6 +2720,9 @@ impl Workspace {
         };
         self.mark_folder_tree(path.as_deref());
         let Some(path) = path else { return };
+        if !self.is_browser() {
+            return;
+        }
         let visible = self.browser.tree_rows.borrow().iter().any(|item| {
             let Some(widget) = item.upgrade().and_then(|item| item.child()) else {
                 return false;
@@ -2776,6 +2789,7 @@ impl Workspace {
             });
         }
         self.browser.tree_reveal.replace(row);
+        self.window.queue_draw();
     }
 
     pub(super) fn browse_pictures(self: &Rc<Self>) {
@@ -2862,7 +2876,7 @@ impl Workspace {
                 let menu = browser_menu("…", &options);
                 menu.add_css_class("flat");
                 menu.add_css_class("crumb-overflow");
-                menu.set_tooltip_text(Some("More parent folders"));
+                set_deferred_tooltip(&menu, "More parent folders");
                 for hidden in &parts[hidden_start..hidden_end] {
                     let button = self.crumb_button(hidden, &display_path(hidden), false, false);
                     let weak = menu.downgrade();
@@ -2922,7 +2936,7 @@ impl Workspace {
             button.set_child(Some(&label));
         }
         let full = display_path(path);
-        button.set_tooltip_text(Some(&full));
+        set_tooltip_if_changed(&button, Some(&full));
         let accessible = if current {
             format!("Current folder: {full}")
         } else {
@@ -2968,6 +2982,7 @@ impl Workspace {
                 smooth.input(dy / 48., now);
                 ui.browser.smooth.set(smooth);
                 ui.pump_smooth_zoom(now);
+                ui.schedule_pulse();
             }
             glib::Propagation::Stop
         });
@@ -3050,21 +3065,122 @@ impl Workspace {
         }
     }
 
+    fn enqueue_listing(&self, request: bw::Request) -> Vec<u64> {
+        let mut slot = self.browser_worker.borrow_mut();
+        slot.enqueue(
+            || {
+                let weak = self.weak_self.clone();
+                self.browser.listing_listener.replace(Some(
+                    glib::MainContext::default().spawn_local(async move {
+                        while let Some(notification) = weak.upgrade().and_then(|ui| {
+                            ui.browser_worker
+                                .borrow()
+                                .as_ref()
+                                .map(bw::BrowserWorker::notification)
+                        }) {
+                            notification.await;
+                            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                                break;
+                            };
+                            ui.drain_browser_listing();
+                        }
+                    }),
+                ));
+                bw::BrowserWorker::new()
+            },
+            |worker| worker.enqueue(request),
+        )
+    }
+
+    fn enqueue_thumbnail(&self, request: tw::Request) -> bool {
+        let mut slot = self.thumbnail_worker.borrow_mut();
+        slot.enqueue(
+            || {
+                let weak = self.weak_self.clone();
+                self.thumbnail_listener.replace(Some(
+                    glib::MainContext::default().spawn_local_with_priority(
+                        glib::Priority::DEFAULT_IDLE,
+                        async move {
+                            while let Some(notification) = weak.upgrade().and_then(|ui| {
+                                ui.thumbnail_worker
+                                    .borrow()
+                                    .as_ref()
+                                    .map(tw::ThumbnailWorker::notification)
+                            }) {
+                                notification.await;
+                                loop {
+                                    let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get())
+                                    else {
+                                        return;
+                                    };
+                                    if !ui.drain_thumbnails() {
+                                        ui.schedule_browser_thumbnails();
+                                        break;
+                                    }
+                                    let delay = if ui.browser.is_scrolling() { 4 } else { 2 };
+                                    drop(ui);
+                                    glib::timeout_future_with_priority(
+                                        glib::Priority::DEFAULT_IDLE,
+                                        Duration::from_millis(delay),
+                                    )
+                                    .await;
+                                }
+                            }
+                        },
+                    ),
+                ));
+                tw::ThumbnailWorker::new()
+            },
+            |worker| worker.enqueue(request),
+        )
+    }
+
+    fn cancel_thumbnails(&self) {
+        if let Some(worker) = self.thumbnail_worker.borrow_mut().as_mut() {
+            worker.cancel();
+        }
+    }
+
     pub(super) fn connect_browser(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.browser
-            .listing_listener
-            .replace(Some(glib::MainContext::default().spawn_local(async move {
-                loop {
-                    let notification = match weak.upgrade() {
-                        Some(ui) => ui.browser_worker.borrow().notification(),
-                        None => break,
-                    };
-                    notification.await;
-                    let Some(ui) = weak.upgrade() else { break };
-                    ui.drain_browser_listing();
-                }
-            })));
+        let last = Cell::new(None);
+        observe_layout(&self.window, move |_| {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            let b = &ui.browser;
+            let key = (
+                ui.window.width(),
+                b.root.is_mapped(),
+                b.crumb_viewport.width(),
+                b.details_header
+                    .is_mapped()
+                    .then(|| b.details_header.pango_context().serial()),
+                b.scroll.width(),
+                b.rows.width(),
+                (b.preview_pane.width(), b.preview_pane.height()),
+                (
+                    b.metadata_preview.is_mapped(),
+                    b.metadata_preview.width(),
+                    b.metadata_preview.height(),
+                    b.metadata_preview.scale_factor(),
+                ),
+                (
+                    b.tree_scroll.is_mapped(),
+                    b.tree_scroll.height(),
+                    b.tree_reveal.borrow().is_some(),
+                ),
+                (
+                    b.filmstrip.is_mapped(),
+                    b.filmstrip.width(),
+                    b.film_reveal.get(),
+                ),
+            );
+            if last.replace(Some(key)) != Some(key) {
+                ui.browser_layout();
+                ui.warm_adjacent_photos();
+            }
+        });
         let weak = Rc::downgrade(self);
         self.browser
             .scroll
@@ -3923,6 +4039,7 @@ impl Workspace {
                         ui.browser_metadata();
                         ui.update_actions();
                         ui.update_status();
+                        ui.schedule_bound_thumbnails();
                     }
                 }
             });
@@ -4021,7 +4138,7 @@ impl Workspace {
                 .and_downcast::<gtk::Label>()
                 .expect("folder label");
             label.set_text(&path_leaf_name(&node.path));
-            label.set_tooltip_text(Some(&display_path(&node.path)));
+            set_tooltip_if_changed(&label, Some(&display_path(&node.path)));
             if let Some(ui) = weak.upgrade() {
                 ui.browser
                     .tree_rows
@@ -4120,7 +4237,7 @@ impl Workspace {
             task: bw::Task::Tree,
         };
         drop(directory);
-        let evicted = self.browser_worker.borrow_mut().enqueue(request);
+        let evicted = self.enqueue_listing(request);
         self.reset_tree_requests(evicted);
     }
     fn reset_tree_requests(&self, serials: Vec<u64>) {
@@ -4209,6 +4326,7 @@ impl Workspace {
                     .borrow_mut()
                     .insert(item.as_ptr() as usize, item.downgrade());
                 ui.paint_tile(item);
+                ui.schedule_bound_thumbnails();
             }
         });
         let weak = Rc::downgrade(self);
@@ -4272,9 +4390,7 @@ impl Workspace {
                 ui.browser.scroll_state.tooltips_dirty.set(true);
             } else {
                 let tooltip = entry.path.to_string_lossy();
-                if row.tooltip_text().as_deref() != Some(tooltip.as_ref()) {
-                    row.set_tooltip_text(Some(tooltip.as_ref()));
-                }
+                set_tooltip_if_changed(&row, Some(tooltip.as_ref()));
             }
             if details {
                 let modified = entry
@@ -4302,6 +4418,7 @@ impl Workspace {
                 }
             }
             ui.browser.tiles.borrow_mut().insert(key, item.downgrade());
+            ui.schedule_bound_thumbnails();
         });
         let weak = Rc::downgrade(self);
         factory.connect_unbind(move |_, object| {
@@ -4355,7 +4472,7 @@ impl Workspace {
         if previous == "browser" && name != "browser" {
             // Stop off-screen Browse grid thumbnail work immediately so opening a photo
             // gets full CPU/I/O priority without fighting hidden grid decodes.
-            self.thumbnail_worker.borrow_mut().cancel();
+            self.cancel_thumbnails();
             self.browser.state.borrow_mut().thumb_pending.clear();
         }
         if name == "browser" {
@@ -4378,7 +4495,6 @@ impl Workspace {
             self.layout_inspector();
             self.show_inspector(!self.viewer.get() && !self.split.is_collapsed());
         }
-        self.hud.set_visible(name == "editor");
         self.reveal_hud();
         if previous == "browser" && name == "editor" && self.browser.film_items.model().is_none() {
             // Paint the Viewer canvas on frame 0 without blocking on synchronous Filmstrip
@@ -4427,6 +4543,7 @@ impl Workspace {
                     };
                     if let Some(serial) = ready {
                         self.wait_for_browser_paint(serial);
+                        self.sync_folder_tree();
                     }
                 }
                 let saved = self.browser.file_focus.borrow().clone();
@@ -4463,6 +4580,9 @@ impl Workspace {
                 self.canvas.grab_focus();
             }
         }
+        self.browser_layout();
+        self.warm_adjacent_photos();
+        self.schedule_queued_open();
         self.update_status();
         self.update_actions();
         if name != "compare" {
@@ -4490,6 +4610,8 @@ impl Workspace {
                         Ok(file) => {
                             if let Some(path) = file.path() {
                                 ui.open_folder(path);
+                            } else {
+                                ui.message("Choose a local folder. Copy the remote folder to this device first.");
                             }
                         }
                         Err(e)
@@ -4675,8 +4797,9 @@ impl Workspace {
                 task: bw::Task::View { refresh, view },
             }
         };
-        let evicted = self.browser_worker.borrow_mut().enqueue(request);
+        let evicted = self.enqueue_listing(request);
         self.reset_tree_requests(evicted);
+        self.update_status();
     }
     fn hide_browser_rows(&self) {
         if self.browser.listing_hidden.replace(true) {
@@ -4692,9 +4815,7 @@ impl Workspace {
         if let Some(listener) = self.browser.listing_listener.take() {
             listener.abort();
         }
-        if let Some(wake) = self.browser.preview_decode.borrow_mut().wake.take() {
-            wake.remove();
-        }
+        self.browser.preview_decode.borrow_mut().deadline.take();
         if let Some((theme, handler)) = self.browser.icon_theme_handler.take() {
             theme.disconnect(handler);
         }
@@ -4769,7 +4890,11 @@ impl Workspace {
     }
     fn drain_browser_listing(self: &Rc<Self>) {
         loop {
-            let done = self.browser_worker.borrow_mut().poll();
+            let done = self
+                .browser_worker
+                .borrow_mut()
+                .as_mut()
+                .and_then(bw::BrowserWorker::poll);
             let Some(done) = done else { break };
             match done.result {
                 Ok(bw::Output::Tree(snapshot)) => {
@@ -4793,6 +4918,7 @@ impl Workspace {
                                 });
                         }
                     }
+                    self.schedule_pulse();
                 }
                 result if matches!(done.request.task, bw::Task::View { .. }) => {
                     if self.browser.state.borrow().accepts(done.request.serial) {
@@ -4858,48 +4984,67 @@ impl Workspace {
             }
         }
     }
-    fn browser_results(self: &Rc<Self>) {
+    pub(super) fn browser_deadline(&self, now: Instant) -> Option<Instant> {
+        let smooth = self.browser.smooth.get();
+        let zoom = smooth.pending.then(|| {
+            smooth
+                .last_step
+                .map_or(now, |last| last + Duration::from_millis(80))
+        });
+        let tree = (!self.browser.tree_staging.borrow().is_empty()
+            || !self.browser.retired_directories.borrow().is_empty())
+        .then(|| now + Duration::from_millis(16));
+        [
+            zoom,
+            tree,
+            self.browser.scroll_state.active_until.get(),
+            self.browser.preview_decode.borrow().deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(super) fn browser_pulse(self: &Rc<Self>) {
+        self.pump_smooth_zoom(Instant::now());
         self.stage_tree();
-        self.drain_thumbnails();
         self.retire_browser_models();
+        let preview_due = self
+            .browser
+            .preview_decode
+            .borrow_mut()
+            .deadline
+            .take_if(|deadline| Instant::now() >= *deadline)
+            .is_some();
+        if preview_due {
+            self.schedule_browser_thumbnails();
+        }
+        if self
+            .browser
+            .scroll_state
+            .active_until
+            .get()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.browser.scroll_state.active_until.set(None);
+            self.browser.scroll_state.last_schedule.set(None);
+            let tiles_dirty = self.browser.scroll_state.tiles_dirty.replace(false);
+            let tooltips_dirty = self.browser.scroll_state.tooltips_dirty.replace(false);
+            if tiles_dirty || tooltips_dirty {
+                self.paint_tiles();
+                self.refresh_row_tooltips();
+                self.browser_metadata();
+            }
+            self.schedule_browser_thumbnails();
+        }
     }
 
     fn mark_browser_scrolling(self: &Rc<Self>) {
-        let now = Instant::now();
-        self.browser
-            .scroll_state
-            .active_until
-            .set(Some(now + Duration::from_millis(SCROLL_SETTLE_MS)));
+        self.browser.scroll_state.active_until.set(Some(
+            Instant::now() + Duration::from_millis(SCROLL_SETTLE_MS),
+        ));
         self.schedule_browser_thumbnails();
-        if let Some(source) = self.browser.scroll_state.settle_source.borrow_mut().take() {
-            source.remove();
-        }
-        let weak = Rc::downgrade(self);
-        let source =
-            glib::timeout_add_local_once(Duration::from_millis(SCROLL_SETTLE_MS + 10), move || {
-                let Some(ui) = weak.upgrade() else { return };
-                ui.browser.scroll_state.settle_source.borrow_mut().take();
-                ui.browser.scroll_state.active_until.set(None);
-                ui.browser.scroll_state.last_schedule.set(None);
-                if ui.closed.get() {
-                    return;
-                }
-                let tiles_dirty = ui.browser.scroll_state.tiles_dirty.replace(false);
-                let tooltips_dirty = ui.browser.scroll_state.tooltips_dirty.replace(false);
-                if tiles_dirty || tooltips_dirty {
-                    ui.paint_tiles();
-                    ui.refresh_row_tooltips();
-                    ui.browser_metadata();
-                }
-                let more = ui.drain_thumbnails();
-                if !more {
-                    ui.schedule_browser_thumbnails();
-                }
-            });
-        self.browser
-            .scroll_state
-            .settle_source
-            .replace(Some(source));
+        self.schedule_pulse();
     }
 
     fn refresh_row_tooltips(&self) {
@@ -4909,9 +5054,7 @@ impl Workspace {
                 continue;
             };
             let tooltip = entry.path.to_string_lossy();
-            if row.tooltip_text().as_deref() != Some(tooltip.as_ref()) {
-                row.set_tooltip_text(Some(tooltip.as_ref()));
-            }
+            set_tooltip_if_changed(&row, Some(tooltip.as_ref()));
         }
     }
 
@@ -4929,7 +5072,11 @@ impl Workspace {
             if started.elapsed() >= budget {
                 break;
             }
-            let done = self.thumbnail_worker.borrow_mut().poll();
+            let done = self
+                .thumbnail_worker
+                .borrow_mut()
+                .as_mut()
+                .and_then(tw::ThumbnailWorker::poll);
             let Some(done) = done else {
                 more = false;
                 break;
@@ -5179,7 +5326,7 @@ impl Workspace {
         let film_scroll = self.browser.filmstrip.hadjustment().value();
         self.browser.changing.set(true);
         if changed {
-            self.thumbnail_worker.borrow_mut().cancel();
+            self.cancel_thumbnails();
         }
         {
             let mut state = self.browser.state.borrow_mut();
@@ -5358,6 +5505,7 @@ impl Workspace {
                     .scroll_to_with_flags(at, gtk::ListScrollFlags::FOCUS);
             }
         }
+        self.browser_layout();
         if !self.is_browser() {
             self.warm_adjacent_photos();
         }
@@ -5407,7 +5555,12 @@ impl Workspace {
             scheduled.push(entry.clone());
         }
         for entry in scheduled {
-            if !self.thumbnail_worker.borrow().can_start_visible() {
+            if !self
+                .thumbnail_worker
+                .borrow()
+                .as_ref()
+                .is_none_or(tw::ThumbnailWorker::can_start_visible)
+            {
                 break;
             }
             state.serial += 1;
@@ -5421,7 +5574,7 @@ impl Workspace {
                 speculative: false,
                 cancel: cancel.clone(),
             };
-            if !self.thumbnail_worker.borrow_mut().enqueue(request) {
+            if !self.enqueue_thumbnail(request) {
                 break;
             }
             state
@@ -5457,6 +5610,21 @@ impl Workspace {
         clock.request_phase(gdk::FrameClockPhase::AFTER_PAINT);
     }
 
+    fn schedule_bound_thumbnails(&self) {
+        if self.closed.get() || self.browser.thumb_bind_pending.replace(true) {
+            return;
+        }
+        let weak = self.weak_self.clone();
+        self.after_browser_paint(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.browser.thumb_bind_pending.set(false);
+                if !ui.closed.get() {
+                    ui.schedule_browser_thumbnails();
+                }
+            }
+        });
+    }
+
     fn wait_for_browser_paint(self: &Rc<Self>, serial: u64) {
         self.browser.thumb_frame_pending.set(Some(serial));
         let weak = Rc::downgrade(self);
@@ -5489,6 +5657,7 @@ impl Workspace {
         self.browser.changing.set(false);
         self.browser_metadata();
         self.update_actions();
+        self.update_status();
     }
 
     fn active_film_source(&self) -> Option<PathBuf> {
@@ -5590,9 +5759,10 @@ impl Workspace {
                 .filmstrip_toggle_tab
                 .set_valign(gtk::Align::Start);
             self.browser.filmstrip_toggle_tab.set_margin_bottom(0);
-            self.browser
-                .filmstrip_toggle_tab
-                .set_tooltip_text(Some("Hide filmstrip (F9)"));
+            set_tooltip_if_changed(
+                &self.browser.filmstrip_toggle_tab,
+                Some("Hide filmstrip (F9)"),
+            );
             self.browser
                 .filmstrip_toggle_tab
                 .update_property(&[gtk::accessible::Property::Label("Hide filmstrip")]);
@@ -5608,9 +5778,10 @@ impl Workspace {
                 .filmstrip_toggle_tab
                 .set_valign(gtk::Align::End);
             self.browser.filmstrip_toggle_tab.set_margin_bottom(6);
-            self.browser
-                .filmstrip_toggle_tab
-                .set_tooltip_text(Some("Show filmstrip (F9)"));
+            set_tooltip_if_changed(
+                &self.browser.filmstrip_toggle_tab,
+                Some("Show filmstrip (F9)"),
+            );
             self.browser
                 .filmstrip_toggle_tab
                 .update_property(&[gtk::accessible::Property::Label("Show filmstrip")]);
@@ -5664,6 +5835,7 @@ impl Workspace {
                 self.browser.film_source.replace(anchor_source) != desired.first().cloned();
             if changed || !was_expanded || model_changed {
                 self.browser.film_reveal.set(position);
+                self.window.queue_draw();
             }
             self.repaint_film_tiles();
         } else {
@@ -6387,13 +6559,11 @@ impl Workspace {
             if unavailable {
                 let warn_text = text.as_deref().unwrap_or("");
                 if !scrolling {
-                    if warning.tooltip_text().as_deref() != Some(warn_text) {
-                        warning.set_tooltip_text(Some(warn_text));
-                    }
+                    set_tooltip_if_changed(&warning, Some(warn_text));
                     warning.update_property(&[gtk::accessible::Property::Label(warn_text)]);
                 }
             } else if warning.tooltip_text().is_some() {
-                warning.set_tooltip_text(None);
+                set_tooltip_if_changed(&warning, None);
                 warning.update_property(&[gtk::accessible::Property::Label("")]);
             }
         }
@@ -6421,9 +6591,7 @@ impl Workspace {
                     text.as_deref().unwrap_or("")
                 )
             };
-            if tile.tooltip_text().as_deref() != Some(tooltip.as_str()) {
-                tile.set_tooltip_text(Some(&tooltip));
-            }
+            set_tooltip_if_changed(&tile, Some(&tooltip));
         }
     }
     /// Lightweight scroll-time texture bind: updates only the picture and non-measuring
@@ -6481,7 +6649,7 @@ impl Workspace {
             self.paint_tile(&item);
         }
     }
-    pub(super) fn browser_pulse(self: &Rc<Self>) {
+    fn browser_layout(self: &Rc<Self>) {
         if let Some(list) = self
             .browser
             .tree_scroll
@@ -6507,14 +6675,6 @@ impl Workspace {
                 film.scroll_to(position, gtk::ListScrollFlags::NONE, None);
             }
         }
-        let location = {
-            let state = self.browser.state.borrow();
-            state.requested.clone().or_else(|| state.path.clone())
-        };
-        if *self.browser.drawn_location.borrow() != location {
-            self.refresh_breadcrumbs();
-            self.mark_folder_tree(location.as_deref());
-        }
         let width = self.window.width();
         if width > 0
             && self.is_browser()
@@ -6523,10 +6683,6 @@ impl Workspace {
         {
             self.toggle_browser_nav();
         }
-        if self.browser.recent_folder_open.borrow().is_some() {
-            self.update_open_progress(false);
-        }
-        self.pump_smooth_zoom(Instant::now());
         if self.browser.breadcrumbs.is_mapped()
             && self.browser.crumb_width.get() != self.browser.crumb_viewport.width()
         {
@@ -6559,7 +6715,10 @@ impl Workspace {
                     child = column.next_sibling();
                 }
             }
-            header.set_margin_end((self.browser.scroll.width() - self.browser.rows.width()).max(0));
+            let margin = (self.browser.scroll.width() - self.browser.rows.width()).max(0);
+            if header.margin_end() != margin {
+                header.set_margin_end(margin);
+            }
         }
         let pane = &self.browser.preview_pane;
         if pane.is_mapped() && pane.height() > 0 {
@@ -6585,7 +6744,6 @@ impl Workspace {
                 pane.set_position((pane.height() - preview_height - separator).max(100));
             }
         }
-        self.browser_results();
         self.sync_grid_max_columns();
         self.schedule_browser_thumbnails();
     }
@@ -6759,8 +6917,7 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
-        {
-            let mut worker = self.thumbnail_worker.borrow_mut();
+        if let Some(worker) = self.thumbnail_worker.borrow_mut().as_mut() {
             for serial in promote_serials {
                 worker.promote_speculative(serial);
             }
@@ -6778,13 +6935,22 @@ impl Workspace {
             }
             // Immediately evict cancelled offscreen jobs from the worker's pending
             // queue so new viewport tiles are never starved during rapid scrolling.
-            let pruned = self.thumbnail_worker.borrow_mut().prune_cancelled();
+            let pruned = self
+                .thumbnail_worker
+                .borrow_mut()
+                .as_mut()
+                .map_or_else(Vec::new, tw::ThumbnailWorker::prune_cancelled);
             for req in pruned {
                 state.thumb_pending.remove(&req.entry.path);
             }
         }
         for entry in tw::visible_candidates(candidates) {
-            if !self.thumbnail_worker.borrow().can_start_visible() {
+            if !self
+                .thumbnail_worker
+                .borrow()
+                .as_ref()
+                .is_none_or(tw::ThumbnailWorker::can_start_visible)
+            {
                 break;
             }
             state.serial += 1;
@@ -6798,7 +6964,7 @@ impl Workspace {
                 speculative: false,
                 cancel: cancel.clone(),
             };
-            if !self.thumbnail_worker.borrow_mut().enqueue(request) {
+            if !self.enqueue_thumbnail(request) {
                 break;
             }
             state
@@ -6809,7 +6975,12 @@ impl Workspace {
         if !scrolling {
             self.update_preview_decode(preview.as_ref());
         }
-        if !self.thumbnail_worker.borrow().can_speculate() {
+        if !self
+            .thumbnail_worker
+            .borrow()
+            .as_ref()
+            .is_none_or(tw::ThumbnailWorker::can_speculate)
+        {
             return;
         }
         let Some((first, last, columns, forward)) = view else {
@@ -6817,7 +6988,12 @@ impl Workspace {
         };
         let mut state = self.browser.state.borrow_mut();
         for at in scroll_ring(first, last, columns, forward, state.visible.len()) {
-            if !self.thumbnail_worker.borrow().can_speculate() {
+            if !self
+                .thumbnail_worker
+                .borrow()
+                .as_ref()
+                .is_none_or(tw::ThumbnailWorker::can_speculate)
+            {
                 break;
             }
             let entry = state.visible[at].clone();
@@ -6838,7 +7014,7 @@ impl Workspace {
             state.serial += 1;
             let serial = state.serial;
             let cancel = CancelToken::default();
-            if self.thumbnail_worker.borrow_mut().enqueue(tw::Request {
+            if self.enqueue_thumbnail(tw::Request {
                 serial,
                 folder: state.published_folder_epoch,
                 entry: entry.clone(),
@@ -6891,9 +7067,7 @@ impl Workspace {
             )
         });
         if decode.target != target {
-            if let Some(wake) = decode.wake.take() {
-                wake.remove();
-            }
+            decode.deadline = None;
             if let Some((_, cancel)) = decode.active.take() {
                 cancel.cancel();
             }
@@ -6936,30 +7110,17 @@ impl Workspace {
         {
             return;
         }
-        if let Some(remaining) = decode
-            .since
-            .and_then(|since| Duration::from_millis(45).checked_sub(since.elapsed()))
-            .filter(|remaining| !remaining.is_zero())
-        {
-            if decode.wake.is_none() {
-                let weak = Rc::downgrade(self);
-                decode.wake = Some(glib::timeout_add_local_once(
-                    remaining.max(Duration::from_millis(1)),
-                    move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.browser.preview_decode.borrow_mut().wake.take();
-                            if !ui.closed.get() {
-                                ui.browser_pulse();
-                            }
-                        }
-                    },
-                ));
-            }
+        let deadline = decode.since.map(|since| since + Duration::from_millis(45));
+        decode.deadline = deadline.filter(|deadline| *deadline > Instant::now());
+        if decode.deadline.is_some() {
+            drop(decode);
+            drop(state);
+            self.schedule_pulse();
             return;
         }
         state.serial += 1;
         let cancel = CancelToken::default();
-        if self.thumbnail_worker.borrow_mut().enqueue(tw::Request {
+        if self.enqueue_thumbnail(tw::Request {
             serial: state.serial,
             folder: state.published_folder_epoch,
             entry: entry.clone(),
@@ -7022,16 +7183,14 @@ impl Workspace {
             .metadata_preview
             .set_paintable(texture.map(|(texture, _, _)| texture));
         let Some(entry) = entry else {
-            self.browser.metadata_preview.set_tooltip_text(None);
+            set_tooltip_if_changed(&self.browser.metadata_preview, None);
             self.browser
                 .preview_empty
                 .set_text("Select an image to preview");
             self.browser.preview_empty.set_visible(true);
             return;
         };
-        self.browser
-            .metadata_preview
-            .set_tooltip_text(Some(&entry.name));
+        set_tooltip_if_changed(&self.browser.metadata_preview, Some(&entry.name));
         if has_texture {
             self.browser.preview_empty.set_visible(false);
             return;
@@ -7372,19 +7531,18 @@ impl Workspace {
             let leaf_cap = adw::Clamp::builder().child(&leaf).build();
             labels.set_start_widget(Some(&leaf_cap));
             labels.set_end_widget(Some(&parent));
-            labels.add_tick_callback(move |labels, _| {
+            observe_layout(&labels, move |labels| {
                 let cap = (labels.width() * 48 / 100).max(1);
                 if leaf_cap.maximum_size() != cap {
                     leaf_cap.set_maximum_size(cap);
                     leaf_cap.set_tightening_threshold(cap);
                 }
-                glib::ControlFlow::Continue
             });
             content.append(&labels);
             open.set_child(Some(&content));
             open.set_hexpand(true);
             let name = format!("Open {}", path.display());
-            open.set_tooltip_text(Some(&name));
+            set_deferred_tooltip(&open, &name);
             open.update_property(&[gtk::accessible::Property::Label(&name)]);
             let weak = Rc::downgrade(self);
             let p = path.clone();
@@ -7406,7 +7564,7 @@ impl Workspace {
             remove.add_css_class("flat");
             remove.set_valign(gtk::Align::Center);
             let remove_label = format!("Remove recent location {}", path.display());
-            remove.set_tooltip_text(Some(&remove_label));
+            set_deferred_tooltip(&remove, &remove_label);
             remove.update_property(&[gtk::accessible::Property::Label(&remove_label)]);
             let weak = Rc::downgrade(self);
             remove.connect_clicked(move |_| {

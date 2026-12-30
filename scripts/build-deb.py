@@ -242,6 +242,12 @@ def main() -> int:
             desktop_bytes,
             0o644,
         )
+        service_template = repo_root / "packaging" / "linux" / f"{APP_ID}.service.in"
+        write_file(
+            stage / "usr" / "share" / "dbus-1" / "services" / f"{APP_ID}.service",
+            service_template.read_bytes(),
+            0o644,
+        )
 
         # 3. Hicolor icons (16..512)
         for size in identity.ICON_SIZES:

@@ -90,7 +90,7 @@ pub fn preview(
         _ => {
             return Err(FormatError::Unsupported(
                 "content has no bounded Browser preview route; open in Editor",
-            ))
+            ));
         }
     };
     let original_dimensions = if raster.orientation >= 5 {
@@ -132,6 +132,13 @@ pub struct ViewingRaster {
 pub struct Srgb8Fit {
     pub dimensions: [u32; 2],
     pub rgba: Vec<u8>,
+    pub reservation: limits::Reservation,
+}
+
+/// Tightly packed premultiplied sRGB pixels in BGRA byte order.
+pub struct Bgra8Fit {
+    pub dimensions: [u32; 2],
+    pub bgra: Vec<u8>,
     pub reservation: limits::Reservation,
 }
 
@@ -465,31 +472,36 @@ pub fn decode_jpeg_detail_srgb8(
     limits: &ResourceLimits,
     cancel: &CancelToken,
 ) -> Result<Option<Srgb8Fit>, FormatError> {
-    cancel.check()?;
-    let start = input.stream_position()?;
-    let mut magic = [0u8; 2];
-    if input.read_exact(&mut magic).is_err() || magic != [0xff, 0xd8] {
-        input.seek(SeekFrom::Start(start))?;
-        return Ok(None);
-    }
-    input.seek(SeekFrom::Start(start))?;
-    let (bytes, _charge) = read_bounded(input, limits, cancel)?;
-    if identify(&bytes)? != FormatId::Jpeg {
-        input.seek(SeekFrom::Start(start))?;
-        return Ok(None);
-    }
-    let decoded = crate::raster::decode_jpeg_detail_srgb8(
-        &bytes,
-        expected_dimensions,
-        roi,
-        mip,
-        limits,
-        cancel,
-    )?;
-    if decoded.is_none() {
-        input.seek(SeekFrom::Start(start))?;
-    }
-    Ok(decoded)
+    read_display_fast(input, FormatId::Jpeg, limits, cancel, |bytes| {
+        crate::raster::decode_jpeg_detail_srgb8(
+            bytes,
+            expected_dimensions,
+            roi,
+            mip,
+            limits,
+            cancel,
+        )
+    })
+}
+
+pub fn decode_jpeg_detail_bgra8(
+    input: &mut dyn ReadSeek,
+    expected_dimensions: [u32; 2],
+    roi: RectI,
+    mip: u8,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<Bgra8Fit>, FormatError> {
+    read_display_fast(input, FormatId::Jpeg, limits, cancel, |bytes| {
+        crate::raster::decode_jpeg_detail_bgra8(
+            bytes,
+            expected_dimensions,
+            roi,
+            mip,
+            limits,
+            cancel,
+        )
+    })
 }
 
 pub fn decode_jpeg_fit_srgb8(
@@ -501,20 +513,65 @@ pub fn decode_jpeg_fit_srgb8(
     if edge == 0 {
         return Err(CoreError::InvalidParameter("preview edge must be positive").into());
     }
+    read_display_fast(input, FormatId::Jpeg, limits, cancel, |bytes| {
+        crate::raster::decode_jpeg_fit_srgb8(bytes, edge, limits, cancel)
+    })
+}
+
+pub fn decode_jpeg_fit_bgra8(
+    input: &mut dyn ReadSeek,
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(Bgra8Fit, [u32; 2])>, FormatError> {
+    if edge == 0 {
+        return Err(CoreError::InvalidParameter("preview edge must be positive").into());
+    }
+    read_display_fast(input, FormatId::Jpeg, limits, cancel, |bytes| {
+        crate::raster::decode_jpeg_fit_bgra8(bytes, edge, limits, cancel)
+    })
+}
+
+/// Decode directly to display pixels, or rewind for the general viewing route.
+pub fn decode_webp_fit_bgra8(
+    input: &mut dyn ReadSeek,
+    edge: u32,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+) -> Result<Option<(Bgra8Fit, [u32; 2])>, FormatError> {
+    if edge == 0 {
+        return Err(CoreError::InvalidParameter("preview edge must be positive").into());
+    }
+    read_display_fast(input, FormatId::WebP, limits, cancel, |bytes| {
+        crate::extra_formats::decode_webp_fit_bgra8(bytes, edge, limits, cancel)
+    })
+}
+
+fn read_display_fast<T>(
+    input: &mut dyn ReadSeek,
+    format: FormatId,
+    limits: &ResourceLimits,
+    cancel: &CancelToken,
+    decode: impl FnOnce(&[u8]) -> Result<Option<T>, FormatError>,
+) -> Result<Option<T>, FormatError> {
     cancel.check()?;
     let start = input.stream_position()?;
-    let mut magic = [0u8; 2];
-    if input.read_exact(&mut magic).is_err() || magic != [0xff, 0xd8] {
-        input.seek(SeekFrom::Start(start))?;
-        return Ok(None);
-    }
+    let mut magic = [0u8; 12];
+    let matches = if format == FormatId::Jpeg {
+        input.read_exact(&mut magic[..2]).is_ok() && magic[..2] == [0xff, 0xd8]
+    } else {
+        input.read_exact(&mut magic).is_ok() && &magic[..4] == b"RIFF" && &magic[8..] == b"WEBP"
+    };
     input.seek(SeekFrom::Start(start))?;
-    let (bytes, _charge) = read_bounded(input, limits, cancel)?;
-    if identify(&bytes)? != FormatId::Jpeg {
-        input.seek(SeekFrom::Start(start))?;
+    if !matches {
         return Ok(None);
     }
-    let decoded = crate::raster::decode_jpeg_fit_srgb8(&bytes, edge, limits, cancel)?;
+    let (bytes, _charge) = read_bounded(input, limits, cancel)?;
+    let decoded = if identify(&bytes)? == format {
+        decode(&bytes)?
+    } else {
+        None
+    };
     if decoded.is_none() {
         input.seek(SeekFrom::Start(start))?;
     }
@@ -782,7 +839,13 @@ pub fn import(
                 },
                 options.limits.resources(),
             )?);
-            (t,format!("libheif {:?}; YCbCr/range conversion by decoder, transfer decoded once; PQ reference white=203 nits; HLG scene reference=.75",o))
+            (
+                t,
+                format!(
+                    "libheif {:?}; YCbCr/range conversion by decoder, transfer decoded once; PQ reference white=203 nits; HLG scene reference=.75",
+                    o
+                ),
+            )
         }
         FormatId::Tiff16
         | FormatId::Png

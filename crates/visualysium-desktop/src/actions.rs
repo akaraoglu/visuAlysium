@@ -356,20 +356,22 @@ mod tests {
     #[test]
     fn image_readout_actions_use_exif_and_exclude_retired_chrome() {
         assert_eq!(get("properties").label, "EXIF");
-        assert!(INVENTORY.iter().all(|action| ![
-            "hud-pin",
-            "reset-layout",
-            "browser-metadata",
-            "curve-visibility",
-            "brush",
-            "eraser",
-            "gradient",
-            "clone",
-            "heal",
-            "sampler",
-            "text",
-        ]
-        .contains(&action.id)));
+        assert!(INVENTORY.iter().all(|action| {
+            ![
+                "hud-pin",
+                "reset-layout",
+                "browser-metadata",
+                "curve-visibility",
+                "brush",
+                "eraser",
+                "gradient",
+                "clone",
+                "heal",
+                "sampler",
+                "text",
+            ]
+            .contains(&action.id)
+        }));
     }
 
     #[test]

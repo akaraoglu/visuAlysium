@@ -9,6 +9,15 @@ mod info_overlay;
 mod input;
 mod inspector;
 mod instruments;
+
+pub(crate) fn is_document_render_tab(tab: crate::worker::TabId) -> bool {
+    tab != instruments::HISTOGRAM_RENDER_TAB && !comparison::is_comparison(tab)
+}
+
+pub(crate) fn initial_view_fit_edge(scale: i32) -> u32 {
+    controller::initial_view_fit_edge(scale)
+}
+
 mod photo;
 mod preferences;
 #[path = "workspace/canvas.rs"]
@@ -29,12 +38,41 @@ use crate::{
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
 use visualysium_core::*;
+
+pub(crate) fn set_tooltip_if_changed(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
+    if widget.tooltip_text().as_deref() != text {
+        widget.set_tooltip_text(text);
+    }
+}
+
+pub(crate) fn set_deferred_tooltip(widget: &impl IsA<gtk::Widget>, text: &str) {
+    if widget.is_mapped() {
+        set_tooltip_if_changed(widget, Some(text));
+    } else {
+        let pending = Rc::new(Cell::new(Some(text.to_owned())));
+        let explicit = pending.clone();
+        let notify = Cell::new(Some(widget.connect_notify_local(
+            Some("tooltip-text"),
+            move |_, _| {
+                explicit.take();
+            },
+        )));
+        widget.connect_map(move |widget| {
+            if let Some(notify) = notify.take() {
+                widget.disconnect(notify);
+            }
+            if let Some(text) = pending.take().filter(|_| widget.tooltip_text().is_none()) {
+                set_tooltip_if_changed(widget, Some(&text));
+            }
+        });
+    }
+}
 
 /// Returns true when `widget` is the editable center entry of a `CenteredStepper`.
 pub fn is_stepper(widget: &impl IsA<gtk::Widget>) -> bool {
@@ -94,7 +132,7 @@ fn constrain_dropdown(dropdown: &gtk::DropDown) {
             let value = item.item().and_downcast::<gtk::StringObject>().unwrap();
             let label = item.child().and_downcast::<gtk::Label>().unwrap();
             label.set_text(&value.string());
-            label.set_tooltip_text(Some(&value.string()));
+            set_tooltip_if_changed(&label, Some(&value.string()));
         });
         if selected {
             dropdown.set_factory(Some(&factory));
@@ -144,8 +182,78 @@ struct ReplacementSource {
     drafts: [bool; 4],
 }
 
+// GTK widgets without a resize signal can read the completed allocation from
+// their frame clock. Connecting to after-paint does not request any frames.
+fn observe_layout<W: IsA<gtk::Widget> + Clone + 'static>(
+    widget: &W,
+    update: impl Fn(&W) + 'static,
+) {
+    let update = Rc::new(update);
+    let handler = Rc::new(RefCell::new(
+        None::<(gdk::FrameClock, glib::SignalHandlerId)>,
+    ));
+    let attach = {
+        let handler = handler.clone();
+        let update = update.clone();
+        move |widget: &W| {
+            if let Some((clock, signal)) = handler.take() {
+                clock.disconnect(signal);
+            }
+            if let Some(clock) = widget.frame_clock() {
+                let weak = widget.downgrade();
+                let update = update.clone();
+                let signal = clock.connect_after_paint(move |_| {
+                    if let Some(widget) = weak.upgrade().filter(|widget| widget.is_mapped()) {
+                        update(&widget);
+                    }
+                });
+                handler.replace(Some((clock, signal)));
+            }
+            let weak = widget.downgrade();
+            let update = update.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(widget) = weak.upgrade().filter(|widget| widget.is_mapped()) {
+                    update(&widget);
+                }
+            });
+        }
+    };
+    if widget.is_mapped() {
+        attach(widget);
+    }
+    widget.connect_map(attach);
+    widget.connect_unmap(move |_| {
+        if let Some((clock, signal)) = handler.take() {
+            clock.disconnect(signal);
+        }
+    });
+}
+
+#[derive(Default)]
+struct OpenGate {
+    value: Cell<bool>,
+    workspace: std::rc::Weak<Workspace>,
+}
+
+impl OpenGate {
+    fn get(&self) -> bool {
+        self.value.get()
+    }
+
+    fn set(&self, value: bool) {
+        if self.value.replace(value) && !value {
+            if let Some(ui) = self.workspace.upgrade() {
+                ui.schedule_queued_open();
+            }
+        }
+    }
+}
+
 struct Workspace {
-    replacement_pending: Cell<bool>,
+    weak_self: std::rc::Weak<Self>,
+    replacement_pending: OpenGate,
+    secondary_opens: RefCell<std::collections::VecDeque<PathBuf>>,
+    queued_open_scheduled: Cell<bool>,
     replacement_save: RefCell<Option<(TabId, Replacement)>>,
     replacement_load: Cell<Option<TabId>>,
     replacement_source: RefCell<Option<ReplacementSource>>,
@@ -169,9 +277,16 @@ struct Workspace {
     viewer_hold_timer: RefCell<Option<glib::SourceId>>,
     open_progress: gtk::ProgressBar,
     open_progress_pulse: Cell<Option<Instant>>,
+    open_progress_folder: Cell<Option<bool>>,
+    preview_status_since: Cell<Option<Instant>>,
+    pulse: RefCell<Option<(Instant, glib::SourceId)>>,
+    edit_backend_status: glib::WeakRef<gtk::Label>,
+    selection_timer: Cell<bool>,
+    worker_listener: RefCell<Option<glib::JoinHandle<()>>>,
+    thumbnail_listener: RefCell<Option<glib::JoinHandle<()>>>,
     worker: RefCell<Worker>,
-    browser_worker: RefCell<crate::worker::browser_worker::BrowserWorker>,
-    thumbnail_worker: RefCell<crate::worker::thumbnail_worker::ThumbnailWorker>,
+    browser_worker: RefCell<LazyWorker<crate::worker::browser_worker::BrowserWorker>>,
+    thumbnail_worker: RefCell<LazyWorker<crate::worker::thumbnail_worker::ThumbnailWorker>>,
     canvas: Canvas,
     canvas_overlay: gtk::Overlay,
     draft_overlay: gtk::DrawingArea,
@@ -293,19 +408,18 @@ struct Workspace {
     export_cancel: RefCell<Option<CancelToken>>,
     export_result: RefCell<String>,
     main_menu: gio::Menu,
-    close_prompt: Cell<bool>,
+    close_prompt: OpenGate,
     panels_hidden: Cell<bool>,
     zoom_sync: Cell<bool>,
     wipe_sync: Cell<bool>,
     last_size: Cell<(i32, i32, i32)>,
-    last_canvas: Cell<(i32, i32)>,
+    last_canvas: Cell<(i32, i32, i32)>,
     drag_origin: Cell<[f64; 2]>,
     drag_wipe: Cell<bool>,
     drag_active: Cell<bool>,
     drag_wipe_origin: Cell<f64>,
     holding_before: Cell<bool>,
     pointer: Cell<Option<[f64; 2]>>,
-    theme: Cell<u32>,
     shortcut_overrides: RefCell<std::collections::BTreeMap<&'static str, Vec<String>>>,
     batch_inputs: RefCell<Vec<PathBuf>>,
     batch_destination: RefCell<String>,
@@ -318,6 +432,14 @@ struct Workspace {
     selection_phase: Cell<bool>,
 }
 pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
+    create_window_with_predecode(application, None)
+}
+
+pub(crate) fn create_window_with_predecode(
+    application: &adw::Application,
+    predecode: Option<Predecode>,
+) -> adw::ApplicationWindow {
+    let cold_open = predecode.is_some();
     let window = adw::ApplicationWindow::builder()
         .application(application)
         .title("Visualysium")
@@ -443,7 +565,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
 
     let welcome_status_active = Rc::new(Cell::new(false));
     let welcome_drag_state = Rc::new(Cell::new(0u8));
-    let welcome_theme_cell = Rc::new(Cell::new(crate::app::DEFAULT_THEME as u32));
+    let welcome_theme_cell = Rc::new(Cell::new(crate::preferences::CURRENT.get().theme as u32));
 
     let welcome_plate = gtk::Box::new(gtk::Orientation::Vertical, 0);
     welcome_plate.add_css_class("welcome-plate");
@@ -453,8 +575,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let welcome_hero_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
     welcome_hero_slot.set_halign(gtk::Align::Center);
 
-    let app_emblem = gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::APP_ICON_RESOURCE)
-        .expect("bundled visuAlysium emblem");
+    let app_emblem = OnceCell::new();
     let welcome_logo = gtk::DrawingArea::new();
     welcome_logo.set_widget_name("welcome-logo");
     welcome_logo.add_css_class("welcome-emblem");
@@ -468,6 +589,10 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         if width <= 0 || height <= 0 {
             return;
         }
+        let app_emblem = app_emblem.get_or_init(|| {
+            gtk::gdk_pixbuf::Pixbuf::from_resource(crate::app::APP_ICON_RESOURCE)
+                .expect("bundled visuAlysium emblem")
+        });
         let (w, h) = (f64::from(width), f64::from(height));
         let (pw, ph) = (
             f64::from(app_emblem.width()),
@@ -478,7 +603,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         let dy = (h - ph * scale) * 0.5;
         cr.translate(dx, dy);
         cr.scale(scale, scale);
-        cr.set_source_pixbuf(&app_emblem, 0.0, 0.0);
+        cr.set_source_pixbuf(app_emblem, 0.0, 0.0);
         cr.source().set_filter(gtk::cairo::Filter::Best);
         let _ = cr.paint();
     });
@@ -521,7 +646,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     open.add_css_class("suggested-action");
     open.add_css_class("welcome-primary");
     open.set_action_name(Some("win.open"));
-    open.set_tooltip_text(Some("Open Photo… · Ctrl+O"));
+    set_deferred_tooltip(&open, "Open Photo… · Ctrl+O");
     open.set_halign(gtk::Align::Center);
     open.set_size_request(224, 44);
     open.set_margin_top(22);
@@ -534,15 +659,15 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     welcome_actions.set_margin_top(12);
     let pictures = gtk::Button::with_label("Browse Pictures");
     pictures.set_size_request(160, 36);
-    pictures.set_tooltip_text(Some("Browse Pictures"));
+    set_deferred_tooltip(&pictures, "Browse Pictures");
     let open_folder = gtk::Button::with_label("Open Folder…");
     open_folder.set_action_name(Some("win.open-folder"));
     open_folder.set_size_request(152, 36);
-    open_folder.set_tooltip_text(Some("Open Folder… · Ctrl+Shift+O"));
+    set_deferred_tooltip(&open_folder, "Open Folder… · Ctrl+Shift+O");
     let create = gtk::Button::with_label("New Canvas");
     create.set_action_name(Some("win.new"));
     create.set_size_request(136, 36);
-    create.set_tooltip_text(Some("New Canvas · Ctrl+N"));
+    set_deferred_tooltip(&create, "New Canvas · Ctrl+N");
     welcome_actions.append(&pictures);
     welcome_actions.append(&open_folder);
     welcome_actions.append(&create);
@@ -714,14 +839,15 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         let backdrop = welcome_backdrop.clone();
         let status_flag = welcome_status_active.clone();
         let last_layout = Cell::new((0i32, 0i32, 0u32, false, 255u8));
-        welcome.add_tick_callback(move |overlay, _| {
+        let recents = recents_box.observe_children();
+        observe_layout(&welcome, move |overlay| {
             let sw = overlay.width();
             let sh = overlay.height();
             if sw <= 0 || sh <= 0 {
-                return glib::ControlFlow::Continue;
+                return;
             }
             let recents_count = if recents_clamp.is_visible() {
-                recents_box.observe_children().n_items()
+                recents.n_items()
             } else {
                 0
             };
@@ -780,7 +906,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
                 plate.set_margin_top(top);
                 backdrop.queue_draw();
             }
-            glib::ControlFlow::Continue
         });
     }
     let stack = gtk::Stack::new();
@@ -811,7 +936,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     canvas_overlay.set_measure_overlay(&hud, false);
     let fullscreen_exit = gtk::Button::from_icon_name("view-restore-symbolic");
     fullscreen_exit.set_action_name(Some("win.fullscreen"));
-    fullscreen_exit.set_tooltip_text(Some("Exit fullscreen (F11 or Escape)"));
+    set_tooltip_if_changed(&fullscreen_exit, Some("Exit fullscreen (F11 or Escape)"));
     fullscreen_exit.set_halign(gtk::Align::Center);
     fullscreen_exit.set_valign(gtk::Align::Start);
     fullscreen_exit.set_visible(false);
@@ -910,7 +1035,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
             label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         }
     }
-    inspector_tabs.add_tick_callback(move |switcher, _| {
+    let last_tab_metrics = Cell::new(None);
+    observe_layout(&inspector_tabs, move |switcher| {
+        let metrics = (switcher.width(), switcher.pango_context().serial());
+        if last_tab_metrics.replace(Some(metrics)) == Some(metrics) {
+            return;
+        }
         let longest = ["Selected action", "History"]
             .iter()
             .map(|title| switcher.create_pango_layout(Some(title)).pixel_size().0)
@@ -924,7 +1054,6 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         if switcher.orientation() != orientation {
             switcher.set_orientation(orientation);
         }
-        glib::ControlFlow::Continue
     });
     let tabs_band = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabs_band.add_css_class("inspector-tab-band");
@@ -1010,13 +1139,14 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     notice.set_selectable(true);
     notice_bar.append(&notice);
     let dismiss = gtk::Button::from_icon_name("window-close-symbolic");
-    dismiss.set_tooltip_text(Some("Dismiss notification"));
+    set_deferred_tooltip(&dismiss, "Dismiss notification");
     notice_bar.append(&dismiss);
     root.append(&notice_bar);
     let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     status_row.add_css_class("status-bar");
     status_row.set_widget_name("status-bar");
     let status = gtk::Label::new(None);
+    status.set_widget_name("document-status");
     status.set_xalign(0.);
     status.set_hexpand(true);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1032,15 +1162,18 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let zoom = stepper::CenteredStepper::with_suffix(1., 6400., 10., "%");
     zoom.set_digits(0);
     zoom.set_width_chars(4);
-    zoom.set_tooltip_text(Some(
+    zoom.set_deferred_tooltip(
         "Zoom percentage · 100% maps source pixels to physical display pixels",
-    ));
+    );
     zoom.set_accessible_label("Zoom percent");
 
     root.append(&status_row);
     let adjust_kind = Cell::new(0);
     window.set_content(Some(&root));
-    let ui = Rc::new(Workspace {
+    let worker = Worker::with_predecode(crate::preferences::LAUNCH_ACCELERATION.get(), predecode);
+    worker.set_edit_viewport(None);
+    let ui = Rc::new_cyclic(|weak| Workspace {
+        weak_self: weak.clone(),
         window: window.clone(),
         tabs: RefCell::new(Tabs::default()),
         fit_frame: RefCell::new(None),
@@ -1061,9 +1194,16 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         viewer_hold_timer: RefCell::new(None),
         open_progress,
         open_progress_pulse: Cell::new(None),
-        worker: RefCell::new(Worker::new()),
-        browser_worker: RefCell::new(crate::worker::browser_worker::BrowserWorker::new()),
-        thumbnail_worker: RefCell::new(crate::worker::thumbnail_worker::ThumbnailWorker::new()),
+        open_progress_folder: Cell::new(None),
+        preview_status_since: Cell::new(None),
+        pulse: RefCell::default(),
+        edit_backend_status: glib::WeakRef::new(),
+        selection_timer: Cell::new(false),
+        worker_listener: RefCell::default(),
+        thumbnail_listener: RefCell::default(),
+        worker: RefCell::new(worker),
+        browser_worker: RefCell::default(),
+        thumbnail_worker: RefCell::default(),
         canvas,
         canvas_overlay,
         draft_overlay: gtk::DrawingArea::new(),
@@ -1076,7 +1216,12 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         image_histogram: gtk::ToggleButton::with_label("Histogram"),
         image_exif: gtk::ToggleButton::with_label("EXIF"),
         viewer: Cell::new(false),
-        replacement_pending: Cell::new(false),
+        replacement_pending: OpenGate {
+            value: Cell::new(false),
+            workspace: weak.clone(),
+        },
+        secondary_opens: RefCell::default(),
+        queued_open_scheduled: Cell::new(false),
         replacement_save: RefCell::new(None),
         replacement_load: Cell::new(None),
         replacement_source: RefCell::new(None),
@@ -1189,19 +1334,21 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
         export_cancel: RefCell::new(None),
         export_result: RefCell::new(String::new()),
         main_menu: gio::Menu::new(),
-        close_prompt: Cell::new(false),
+        close_prompt: OpenGate {
+            value: Cell::new(false),
+            workspace: weak.clone(),
+        },
         panels_hidden: Cell::new(false),
         zoom_sync: Cell::new(false),
         wipe_sync: Cell::new(false),
         last_size: Cell::new((0, 0, 0)),
-        last_canvas: Cell::new((0, 0)),
+        last_canvas: Cell::new((0, 0, 0)),
         drag_origin: Cell::new([0.; 2]),
         drag_wipe: Cell::new(false),
         drag_active: Cell::new(false),
         drag_wipe_origin: Cell::new(0.5),
         holding_before: Cell::new(false),
         pointer: Cell::new(None),
-        theme: Cell::new(crate::app::DEFAULT_THEME as u32),
         shortcut_overrides: RefCell::new(Default::default()),
         batch_inputs: RefCell::new(vec![]),
         batch_destination: RefCell::new(String::new()),
@@ -1258,7 +1405,16 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
             }
         }
     });
-    ui.refresh_recents();
+    if cold_open {
+        let weak = Rc::downgrade(&ui);
+        glib::idle_add_local_once(move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) {
+                ui.refresh_recents();
+            }
+        });
+    } else {
+        ui.refresh_recents();
+    }
     let weak = Rc::downgrade(&ui);
     pictures.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
@@ -1268,7 +1424,7 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     ui.connect_comparison();
     ui.set_mode("editor");
     ui.set_viewer(true);
-    ui.refresh_theme();
+    ui.refresh_theme_widgets();
     let weak = Rc::downgrade(&ui);
     adw::StyleManager::default().connect_high_contrast_notify(move |_| {
         if let Some(ui) = weak.upgrade() {
@@ -1278,7 +1434,9 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let weak = Rc::downgrade(&ui);
     adw::StyleManager::default().connect_dark_notify(move |style| {
         if let Some(ui) = weak.upgrade() {
-            if style.is_high_contrast() || ui.theme.get() == 3 {
+            if style.is_high_contrast()
+                || crate::preferences::CURRENT.get().theme == crate::preferences::Theme::System
+            {
                 ui.refresh_theme();
             }
         }
@@ -1286,7 +1444,9 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
     let weak = Rc::downgrade(&ui);
     if let Some(settings) = gtk::Settings::default() {
         settings.connect_gtk_theme_name_notify(move |_| {
-            if let Some(ui) = weak.upgrade().filter(|ui| ui.theme.get() == 3) {
+            if let Some(ui) = weak.upgrade().filter(|_| {
+                crate::preferences::CURRENT.get().theme == crate::preferences::Theme::System
+            }) {
                 ui.refresh_theme();
             }
         });
@@ -1356,9 +1516,13 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
             }
         }
     });
-    let weak = Rc::downgrade(&ui);
+    // The window owns the controller through its lifecycle handlers. On
+    // approved close, move that ownership to the retirement source.
+    let owner = Rc::new(RefCell::new(Some(ui.clone())));
+    let close_owner = owner.clone();
     window.connect_close_request(move |_| {
-        if let Some(ui) = weak.upgrade() {
+        let controller = close_owner.borrow().clone();
+        if let Some(ui) = controller {
             if ui.is_compare() && !ui.quit_pending.get() {
                 ui.comparison_fullscreen(false);
                 ui.set_mode("browser");
@@ -1375,96 +1539,194 @@ pub fn create_window(application: &adw::Application) -> adw::ApplicationWindow {
                 ui.continue_quit();
                 return glib::Propagation::Stop;
             }
-            ui.closed.set(true);
-            ui.close_browser();
-            ui.worker.borrow_mut().shutdown();
-            ui.browser_worker.borrow_mut().shutdown();
-            ui.thumbnail_worker.borrow_mut().shutdown();
+            close_owner.take();
+            let application = ui.window.application();
+            ui.retire(application);
         }
         glib::Propagation::Proceed
     });
-    let weak = Rc::downgrade(&ui);
-    window.connect_destroy(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            ui.closed.set(true);
-            ui.clear_viewer_arrow_hold();
-            ui.close_browser();
-            ui.worker.borrow_mut().shutdown();
-            ui.browser_worker.borrow_mut().shutdown();
-            ui.thumbnail_worker.borrow_mut().shutdown();
+    let app = application.downgrade();
+    window.connect_application_notify(move |window| {
+        if window.application().is_none() {
+            if let Some(ui) = owner.take() {
+                ui.retire(app.upgrade().map(|app| app.upcast()));
+            }
         }
     });
     let weak = Rc::downgrade(&ui);
-    glib::MainContext::default().spawn_local_with_priority(glib::Priority::HIGH_IDLE, async move {
-        while let Some(notification) = weak.upgrade().map(|ui| ui.worker.borrow().notification()) {
-            notification.await;
-            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
-                break;
-            };
-            ui.drain_worker();
-            ui.warm_adjacent_photos();
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    glib::MainContext::default().spawn_local_with_priority(
-        glib::Priority::DEFAULT_IDLE,
+    let listener = glib::MainContext::default().spawn_local_with_priority(
+        glib::Priority::HIGH_IDLE,
         async move {
-            while let Some(notification) = weak
-                .upgrade()
-                .map(|ui| ui.thumbnail_worker.borrow().notification())
+            while let Some(notification) =
+                weak.upgrade().map(|ui| ui.worker.borrow().notification())
             {
                 notification.await;
-                loop {
-                    let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
-                        return;
-                    };
-                    let more = ui.drain_thumbnails();
-                    if !more {
-                        ui.schedule_browser_thumbnails();
-                        break;
-                    }
-                    let delay = if ui.browser.is_scrolling() { 4 } else { 2 };
-                    drop(ui);
-                    glib::timeout_future_with_priority(
-                        glib::Priority::DEFAULT_IDLE,
-                        Duration::from_millis(delay),
-                    )
-                    .await;
-                }
+                let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                    break;
+                };
+                ui.drain_worker();
+                ui.warm_adjacent_photos();
+                ui.schedule_browser_thumbnails();
+                ui.update_status();
             }
         },
     );
-    // Signals retain Weak references. This one source owns the controller until
-    // the window closes and the cancelled worker has retired without blocking GTK.
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        if ui.closed.get() {
-            let retired = ui.retire_browser_models();
-            return if retired
-                && ui.worker.borrow().finished()
-                && ui.browser_worker.borrow().finished()
-                && ui.thumbnail_worker.borrow().finished()
+    ui.worker_listener.replace(Some(listener));
+    let weak = Rc::downgrade(&ui);
+    observe_layout(&window, move |_| {
+        if let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) {
+            ui.responsive();
+            ui.sync_selection_timer();
+        }
+    });
+    for property in ["default-width", "default-height", "scale-factor"] {
+        let weak = Rc::downgrade(&ui);
+        window.connect_notify_local(Some(property), move |_, _| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.window.is_mapped()) {
+                ui.responsive();
+            }
+        });
+    }
+    window
+}
+fn set_visible(widget: &impl IsA<gtk::Widget>, visible: bool) {
+    if widget.is_visible() != visible {
+        widget.set_visible(visible);
+    }
+}
+
+fn set_label(label: &gtk::Label, text: &str) {
+    if label.text() != text {
+        label.set_text(text);
+    }
+}
+
+impl Workspace {
+    fn retire(self: Rc<Self>, application: Option<gtk::Application>) {
+        let hold = application.map(|application| application.hold());
+        self.closed.set(true);
+        self.schedule_pulse();
+        self.clear_viewer_arrow_hold();
+        for listener in [&self.worker_listener, &self.thumbnail_listener] {
+            if let Some(listener) = listener.take() {
+                listener.abort();
+            }
+        }
+        self.close_browser();
+        self.worker.borrow_mut().shutdown();
+        self.browser_worker
+            .borrow_mut()
+            .shutdown(browser_worker::BrowserWorker::shutdown);
+        self.thumbnail_worker
+            .borrow_mut()
+            .shutdown(thumbnail_worker::ThumbnailWorker::shutdown);
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let _hold = &hold;
+            if self.retire_browser_models()
+                && self.worker.borrow().finished()
+                && self
+                    .browser_worker
+                    .borrow()
+                    .finished(browser_worker::BrowserWorker::finished)
+                && self
+                    .thumbnail_worker
+                    .borrow()
+                    .finished(thumbnail_worker::ThumbnailWorker::finished)
             {
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
-            };
+            }
+        });
+    }
+
+    fn schedule_pulse(&self) {
+        let next = if self.closed.get() {
+            None
+        } else {
+            self.next_pulse()
+        };
+        let mut pulse = self.pulse.borrow_mut();
+        if let Some((current, _)) = pulse.as_ref() {
+            if next.is_some_and(|next| *current <= next) {
+                return;
+            }
         }
-        ui.drain_worker();
-        ui.responsive();
-        ui.browser_pulse();
-        ui.warm_adjacent_photos();
-        ui.comparison_pulse();
-        ui.update_status();
-        glib::ControlFlow::Continue
-    });
-    window
-}
-impl Workspace {
+        if let Some((_, source)) = pulse.take() {
+            source.remove();
+        }
+        if let Some(next) = next {
+            let weak = self.weak_self.clone();
+            // Round up so deadline-based work never wakes early and rearms.
+            let remaining = next.saturating_duration_since(Instant::now());
+            let delay = Duration::from_millis(remaining.as_millis() as u64 + 1);
+            let source = glib::timeout_add_local_once(delay, move || {
+                let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                    return;
+                };
+                ui.pulse.take();
+                ui.browser_pulse();
+                ui.pulse_hud();
+                ui.update_status();
+            });
+            *pulse = Some((next, source));
+        }
+    }
+
+    fn next_pulse(&self) -> Option<Instant> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.active();
+        let now = Instant::now();
+        let photo = self.opening_photo.get().and_then(|(id, started)| {
+            (self.replacement_load.get() == Some(id)
+                || tab.is_some_and(|tab| self.photo_is_opening(tab)))
+            .then_some(started)
+        });
+        let folder = self
+            .browser
+            .recent_folder_open
+            .borrow()
+            .as_ref()
+            .map(|(_, started)| *started);
+        let reveal_progress = match self.open_progress_folder.get() {
+            None => [photo, folder].into_iter().flatten().min(),
+            Some(false) => folder,
+            Some(true) => None,
+        }
+        .map(|started| started + Duration::from_millis(240));
+        let animate_progress = if (photo.is_some() || folder.is_some())
+            && self.open_progress.settings().is_gtk_enable_animations()
+        {
+            self.open_progress_pulse
+                .get()
+                .map(|last| last + Duration::from_millis(90))
+        } else {
+            None
+        };
+        let preview = tab
+            .filter(|_| self.is_single_view())
+            .and_then(|tab| tab.pending_since)
+            .filter(|started| self.preview_status_since.get() != Some(*started))
+            .map(|started| started + Duration::from_millis(150));
+        drop(tabs);
+        [
+            reveal_progress,
+            animate_progress,
+            preview,
+            self.hud_deadline(),
+            self.browser_deadline(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn drain_worker(self: &Rc<Self>) {
         while !self.closed.get() {
             let done = self.worker.borrow_mut().poll();
             let Some(done) = done else { break };
             self.completed(done);
+            self.apply_ready_selection();
         }
     }
 
@@ -1476,7 +1738,12 @@ impl Workspace {
             gtk::Button::with_label(a.label)
         };
         b.set_action_name(Some(&format!("win.{id}")));
-        b.set_tooltip_text(Some(&self.action_hint(a)));
+        let weak = self.weak_self.clone();
+        b.connect_map(move |button| {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_action_hint(a.id, button);
+            }
+        });
         self.buttons.borrow_mut().push((id.into(), b.clone()));
         b
     }
@@ -1493,12 +1760,12 @@ impl Workspace {
         }
     }
     fn populate_chrome(self: &Rc<Self>) {
-        let brand = gtk::Image::from_resource(crate::app::APP_ICON_RESOURCE);
+        let brand = gtk::Image::from_resource(crate::app::SMALL_APP_ICON_RESOURCE);
         brand.set_widget_name("workspace-brand-icon");
         brand.add_css_class("workspace-brand-icon");
         brand.set_pixel_size(20);
         brand.set_accessible_role(gtk::AccessibleRole::Presentation);
-        brand.set_tooltip_text(Some("Visualysium"));
+        set_deferred_tooltip(&brand, "Visualysium");
         self.header.pack_start(&brand);
         let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         modes.add_css_class("workspace-modes");
@@ -1514,8 +1781,8 @@ impl Workspace {
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&self.main_menu)
-            .tooltip_text("Main menu")
             .build();
+        set_deferred_tooltip(&menu, "Main menu");
         menu.set_widget_name("main-menu");
         self.header.pack_end(&menu);
         self.populate_tool_chrome();
@@ -1569,10 +1836,7 @@ impl Workspace {
                         "Compare",
                         "before wipe hold-before compare-pane-1 compare-pane-2 compare-pane-3 compare-pane-4",
                     ),
-                    (
-                        "Display",
-                        "histogram properties smoothing fullscreen",
-                    ),
+                    ("Display", "histogram properties smoothing fullscreen"),
                 ],
             ),
             (
@@ -1595,10 +1859,7 @@ impl Workspace {
             (
                 "Workspace",
                 &[
-                    (
-                        "Navigation",
-                        "search panels focus-next focus-prev",
-                    ),
+                    ("Navigation", "search panels focus-next focus-prev"),
                     (
                         "Workflow",
                         "retry cancel-work history presets batch recovery",
@@ -1748,13 +2009,25 @@ impl Workspace {
         open.connect_activate(move |_, p| {
             if let (Some(ui), Some(uri)) = (weak.upgrade(), p.and_then(|v| v.get::<String>())) {
                 if let Some(path) = gio::File::for_uri(&uri).path() {
-                    if ui.is_compare() {
+                    let cold_open = ui.worker.borrow_mut().take_initial_open(&path);
+                    if cold_open {
+                        ui.open_path(path);
+                        ui.worker.borrow_mut().discard_unadopted_predecode();
+                        if ui.replacement_load.get().is_some() {
+                            ui.set_welcome_status(Some((
+                                "Opening your photograph…",
+                                "Decode and metadata run in the background. You can open another document while this one loads.",
+                            )));
+                        }
+                    } else if ui.is_compare() {
                         ui.comparison_add_paths(vec![path]);
                     } else {
-                        ui.open_path(path);
+                        ui.queue_secondary_open(path);
                     }
                 } else {
-                    ui.message("Only local files can be opened.");
+                    ui.message(
+                        "Choose a local file. Download or copy remote files to this device first.",
+                    );
                 }
             }
         });
@@ -1770,14 +2043,14 @@ impl Workspace {
         self.comparison_notice.set(None);
         self.notice_bar.set_visible(false);
         self.notice.set_text("");
-        self.notice.set_tooltip_text(None);
+        set_tooltip_if_changed(&self.notice, None);
     }
 
     fn message(&self, text: &str) {
         self.comparison_notice.set(None);
         self.numeric_error.set(None);
         self.notice.set_text(text);
-        self.notice.set_tooltip_text(Some(text));
+        set_tooltip_if_changed(&self.notice, Some(text));
         self.notice_bar.set_visible(true);
     }
     /// Resolve a native numeric field before changing its document or target.
@@ -2096,7 +2369,8 @@ impl Workspace {
                 .get()
                 .is_some_and(|(_, started)| started.elapsed() >= Duration::from_millis(240));
         if !folder && !photo {
-            self.open_progress.set_visible(false);
+            set_visible(&self.open_progress, false);
+            self.open_progress_folder.set(None);
             self.open_progress_pulse.set(None);
             return;
         }
@@ -2109,62 +2383,79 @@ impl Workspace {
             self.open_progress.pulse();
             self.open_progress_pulse.set(Some(Instant::now()));
         }
-        self.open_progress
-            .update_property(&[gtk::accessible::Property::Label(if folder {
-                "Opening recent folder"
-            } else {
-                "Opening photograph"
-            })]);
-        self.open_progress.set_visible(true);
+        if self.open_progress_folder.replace(Some(folder)) != Some(folder) {
+            self.open_progress
+                .update_property(&[gtk::accessible::Property::Label(if folder {
+                    "Opening recent folder"
+                } else {
+                    "Opening photograph"
+                })]);
+        }
+        set_visible(&self.open_progress, true);
     }
 
     fn update_status(&self) {
-        self.status.set_widget_name("document-status");
-        self.update_pointer_coordinates();
-        self.status.set_tooltip_text(None);
+        let mut tooltip = None;
+        if let Some(label) = self.edit_backend_status.upgrade() {
+            set_label(&label, self.worker.borrow().edit_backend_state().label());
+        }
         let tabs = self.tabs.borrow();
         let page = self.active_page();
         let on_photo = page == "editor";
         let editing = on_photo && !self.viewer.get();
+        self.worker
+            .borrow()
+            .set_edit_viewport(tabs.active.filter(|_| editing));
         let comparing = page == "compare";
         if let Some(align) = self
             .window
             .lookup_action("compare-align-centers")
             .and_downcast::<gio::SimpleAction>()
         {
-            align.set_enabled(comparing);
+            if align.is_enabled() != comparing {
+                align.set_enabled(comparing);
+            }
         }
         let show_photo_bar = on_photo
             && !self.window.is_fullscreen()
             && self.stack.visible_child_name().as_deref() == Some("canvas");
         let show_compare_bar = comparing && !self.comparison.fullscreen.get();
         let show_action_bar = show_photo_bar || show_compare_bar;
-        self.action_bar.set_visible(show_action_bar);
-        self.action_bar_start.set_visible_child_name(if comparing {
+        set_visible(&self.action_bar, show_action_bar);
+        let action_page = if comparing {
             "compare"
         } else if editing {
             "edit"
         } else {
             "viewer"
-        });
-        if comparing {
-            self.comparison_tools_revealer.set_visible(true);
-            self.comparison_filenames_revealer.set_visible(true);
+        };
+        if self.action_bar_start.visible_child_name().as_deref() != Some(action_page) {
+            self.action_bar_start.set_visible_child_name(action_page);
         }
-        self.comparison_tools_revealer.set_reveal_child(comparing);
-        self.comparison_filenames_revealer
-            .set_reveal_child(comparing);
+        if comparing {
+            set_visible(&self.comparison_tools_revealer, true);
+            set_visible(&self.comparison_filenames_revealer, true);
+        }
+        for revealer in [
+            &self.comparison_tools_revealer,
+            &self.comparison_filenames_revealer,
+        ] {
+            if revealer.reveals_child() != comparing {
+                revealer.set_reveal_child(comparing);
+            }
+        }
         if !comparing {
             if !self.comparison_tools_revealer.is_child_revealed() {
-                self.comparison_tools_revealer.set_visible(false);
+                set_visible(&self.comparison_tools_revealer, false);
             }
             if !self.comparison_filenames_revealer.is_child_revealed() {
-                self.comparison_filenames_revealer.set_visible(false);
+                set_visible(&self.comparison_filenames_revealer, false);
             }
         }
-        self.comparison.topbar.set_visible(true);
-        self.edit_actions.set_visible(editing);
-        self.edit_image.set_visible(
+        set_visible(&self.comparison.topbar, true);
+        set_visible(&self.edit_actions, editing);
+        set_visible(
+            &self.edit_image,
             on_photo
                 && self.provisional.ticket().is_none()
                 && tabs.active().is_some_and(|tab| tab.dimensions().is_some()),
@@ -2173,30 +2464,37 @@ impl Workspace {
             if self.header_document_title.text() != tab.title {
                 self.header_document_title.set_text(&tab.title);
                 self.header_document_title
-                    .set_tooltip_text(Some(&tab.title));
-                self.header_document_title
                     .update_property(&[gtk::accessible::Property::Label(&tab.title)]);
             }
+            set_tooltip_if_changed(&self.header_document_title, Some(&tab.title));
             if self.window_title.visible_child_name().as_deref() != Some("document") {
                 self.window_title.set_visible_child_name("document");
             }
         } else {
             if self.window_title.visible_child_name().as_deref() != Some("brand") {
                 self.window_title.set_visible_child_name("brand");
-                self.header_document_title.set_tooltip_text(None);
+                set_tooltip_if_changed(&self.header_document_title, None);
             }
         }
         let opening = self.opening_photo.get().is_some() && self.replacement_load.get().is_some()
             || tabs.active().is_some_and(|tab| self.photo_is_opening(tab));
         self.update_open_progress(opening);
+        self.preview_status_since.set(
+            tabs.active()
+                .and_then(|tab| tab.pending_since)
+                .filter(|started| started.elapsed() >= Duration::from_millis(150)),
+        );
+        drop(tabs);
+        self.schedule_pulse();
+        let tabs = self.tabs.borrow();
         let on_browser = page == "browser";
         self.browser.sync_thumb_zoom(on_browser);
         if on_browser {
-            self.status.set_text(&self.browser.status());
+            self.set_status_text(&self.browser.status(), None);
             return;
         }
         if comparing {
-            self.status.set_text(&self.comparison_status());
+            self.set_status_text(&self.comparison_status(), None);
             return;
         }
         let mut text = if let Some(t) = tabs.active() {
@@ -2224,7 +2522,7 @@ impl Workspace {
                 let percent = t.view().factor(d, size, self.canvas.scale_factor())
                     * f64::from(self.canvas.scale_factor())
                     * 100.;
-                if !self.zoom_has_draft() {
+                if !self.zoom_has_draft() && self.zoom.value() != percent.clamp(1., 6400.) {
                     self.zoom_sync.set(true);
                     self.zoom.set_value(percent);
                     self.zoom_sync.set(false);
@@ -2238,12 +2536,12 @@ impl Workspace {
                 } else {
                     "Saved"
                 };
-                self.status.set_tooltip_text(Some(match saved_state {
+                tooltip = Some(match saved_state {
                     "Saved" => "Project saved",
                     "Unsaved" => "Unsaved changes",
                     "Read only" => "Read only",
                     _ => "Unedited",
-                }));
+                });
                 if self.viewer.get() {
                     let exif_state = self.histogram.borrow();
                     let ready_exif = exif_state
@@ -2318,6 +2616,17 @@ impl Workspace {
                         text.push_str(" · ");
                         text.push_str(state);
                     }
+                    use crate::worker::EditBackendState::*;
+                    let indicator = match self.worker.borrow().edit_backend_state() {
+                        CpuFallbackBusy => Some("Edit: CPU fallback (GPU busy)"),
+                        CpuFallbackFault => Some("Edit: CPU fallback (GPU fault)"),
+                        GpuUnavailable => Some("Edit: GPU unavailable"),
+                        _ => None,
+                    };
+                    if let Some(indicator) = indicator {
+                        text.push_str(" · ");
+                        text.push_str(indicator);
+                    }
                     format!("{text} · {saved_state}")
                 }
             } else {
@@ -2333,9 +2642,15 @@ impl Workspace {
         if self.image_info.suppressed() {
             text.push_str(info_overlay::ENLARGE_READOUTS);
         }
-        self.status.set_text(&text);
-        self.zoom
-            .set_sensitive(tabs.active().is_some_and(|t| t.dimensions().is_some()));
+        self.set_status_text(&text, tooltip);
+        let can_zoom = tabs.active().is_some_and(|t| t.dimensions().is_some());
+        if self.zoom.root().get_sensitive() != can_zoom {
+            self.zoom.set_sensitive(can_zoom);
+        }
+    }
+    fn set_status_text(&self, text: &str, tooltip: Option<&str>) {
+        set_label(&self.status, text);
+        set_tooltip_if_changed(&self.status, tooltip);
     }
     fn update_actions(&self) {
         let geometry_reason = self
@@ -2351,7 +2666,7 @@ impl Workspace {
             });
         for button in self.geometry_buttons.borrow().iter() {
             button.set_sensitive(geometry_reason == Some(false));
-            button.set_tooltip_text(Some(match geometry_reason {
+            set_tooltip_if_changed(button, Some(match geometry_reason {
                 None => "Open an editable document before applying geometry.",
                 Some(true) => {
                     "Canvas geometry affects locked content. Explicitly unlock it before applying."
@@ -2372,13 +2687,16 @@ impl Workspace {
         }
     }
     fn update_action_hint(&self, id: &str, button: &gtk::Button) {
+        if !button.is_mapped() {
+            return;
+        }
         let action = actions::get(id);
         let tip = if let Some(reason) = self.reason(id) {
             format!("{} — {reason}", action.label)
         } else {
             self.action_hint(action)
         };
-        button.set_tooltip_text(Some(&tip));
+        set_tooltip_if_changed(button, Some(&tip));
     }
     fn change_view(
         self: &Rc<Self>,
@@ -2418,7 +2736,10 @@ impl Workspace {
             self.schedule_view_detail();
         }
         self.sync_canvas();
+        self.update_pointer_coordinates();
         self.update_status();
+        self.sync_zoom_presets();
+        self.warm_adjacent_photos();
     }
     fn zoom_to(self: &Rc<Self>, zoom: f64) {
         if let Some(id) = self.tabs.borrow().active {
@@ -2468,7 +2789,7 @@ impl Workspace {
         }
         self.edit_image.set_child(Some(&content));
         self.edit_image.set_action_name(Some(action));
-        self.edit_image.set_tooltip_text(Some(label));
+        set_tooltip_if_changed(&self.edit_image, Some(label));
         self.edit_image
             .update_property(&[gtk::accessible::Property::Label(label)]);
     }
@@ -2480,14 +2801,26 @@ impl Workspace {
         }
     }
     fn responsive(self: &Rc<Self>) {
-        self.pulse_hud();
-        self.allocate_image_info();
+        if self.header.is_mapped() {
+            let height = self
+                .header
+                .measure(gtk::Orientation::Vertical, self.window.width())
+                .1
+                .max(48);
+            if self.header_slot.height_request() != height {
+                self.header_slot.set_height_request(height);
+            }
+        }
         let size = (
             self.client_width(),
             self.window.height(),
             self.window.scale_factor(),
         );
-        let canvas_size = (self.canvas.width(), self.canvas.height());
+        let canvas_size = (
+            self.canvas.width(),
+            self.canvas.height(),
+            self.canvas.scale_factor(),
+        );
         let size_changed = self.last_size.replace(size) != size;
         let canvas_changed = self.last_canvas.replace(canvas_size) != canvas_size;
         if !size_changed && !canvas_changed {
@@ -2505,6 +2838,7 @@ impl Workspace {
             self.compact_action_bar(size.0);
         }
         self.layout_inspector();
+        self.allocate_image_info();
         self.sync_canvas();
         self.reissue_pending_fit();
         if canvas_changed && !self.browser.filmstrip_resizing.get() {
@@ -2522,6 +2856,9 @@ impl Workspace {
                 self.schedule_view_detail();
             }
         }
+        self.warm_adjacent_photos();
+        self.update_pointer_coordinates();
+        self.update_status();
     }
     fn client_width(&self) -> i32 {
         self.window
@@ -2767,5 +3104,94 @@ mod layout_tests {
         ] {
             assert_eq!(Workspace::default_dock_width(client), dock);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an owned private display"]
+    fn tooltips_defer_until_map_and_preserve_explicit_updates() {
+        gtk::test_synced(|| {
+            let deferred = gtk::Button::new();
+            let explicit = gtk::Button::new();
+            let cleared = gtk::Button::new();
+            let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            box_.append(&deferred);
+            box_.append(&explicit);
+            box_.append(&cleared);
+            let window = gtk::Window::new();
+            window.set_child(Some(&box_));
+            let notifications = Rc::new(Cell::new(0));
+            let observed = notifications.clone();
+            explicit.connect_notify_local(Some("tooltip-text"), move |_, _| {
+                observed.set(observed.get() + 1);
+            });
+
+            set_deferred_tooltip(&deferred, "Initial");
+            set_deferred_tooltip(&explicit, "Default");
+            assert!(deferred.tooltip_text().is_none() && explicit.tooltip_text().is_none());
+            set_tooltip_if_changed(&explicit, Some("Live"));
+            let writes = notifications.get();
+            assert!(writes > 0);
+            set_tooltip_if_changed(&explicit, Some("Live"));
+            assert_eq!(notifications.get(), writes);
+            set_deferred_tooltip(&cleared, "Default");
+            set_tooltip_if_changed(&cleared, Some("Live"));
+            set_tooltip_if_changed(&cleared, None);
+
+            window.present();
+            assert!(deferred.is_mapped() && explicit.is_mapped());
+            assert_eq!(deferred.tooltip_text().as_deref(), Some("Initial"));
+            assert_eq!(explicit.tooltip_text().as_deref(), Some("Live"));
+            assert!(cleared.is_mapped() && cleared.tooltip_text().is_none());
+            assert_eq!(notifications.get(), writes);
+            deferred.set_visible(false);
+            set_tooltip_if_changed(&deferred, None);
+            deferred.set_visible(true);
+            assert!(deferred.tooltip_text().is_none());
+            set_deferred_tooltip(&deferred, "Already mapped");
+            assert_eq!(deferred.tooltip_text().as_deref(), Some("Already mapped"));
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires an owned private display"]
+    fn cold_application_open_publishes_first_viewer_frame() {
+        gtk::test_synced(|| {
+            let app = crate::app::application_with_preferences(
+                crate::preferences::Preferences::default(),
+            );
+            app.set_flags(app.flags() | gio::ApplicationFlags::NON_UNIQUE);
+            app.register(None::<&gio::Cancellable>).unwrap();
+            assert!(app.windows().is_empty());
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../visualysium-formats/tests/data/common-raster/baseline.jpg");
+            app.open(&[gio::File::for_path(path)], "");
+            let window = app.active_window().expect("cold open creates a window");
+            let logo = find_named_widget(window.upcast_ref(), "welcome-logo").unwrap();
+            assert!(
+                !logo.is_visible(),
+                "the pending photo hides the Welcome logo"
+            );
+            let canvas = find_named_widget(window.upcast_ref(), "editor-canvas")
+                .and_downcast::<Canvas>()
+                .unwrap();
+            let status = find_named_widget(window.upcast_ref(), "document-status").unwrap();
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !canvas.is_mapped() || canvas.texture().is_none() {
+                context.iteration(false);
+                assert!(Instant::now() < deadline, "first Viewer frame timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(status.tooltip_text().as_deref(), Some("Unedited"));
+            assert!(!logo.is_mapped());
+            window.close();
+            assert!(app.windows().is_empty());
+        });
     }
 }

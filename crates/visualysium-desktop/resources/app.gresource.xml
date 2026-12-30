@@ -2,6 +2,11 @@
 <gresources>
   <gresource prefix="/io/github/visualysium/Visualysium">
     <file>style.css</file>
+    <file>icons/32x32/apps/io.github.visualysium.Visualysium.png</file>
+    <file>icons/48x48/apps/io.github.visualysium.Visualysium.png</file>
+    <file>icons/64x64/apps/io.github.visualysium.Visualysium.png</file>
+    <file>icons/128x128/apps/io.github.visualysium.Visualysium.png</file>
+    <file>icons/256x256/apps/io.github.visualysium.Visualysium.png</file>
     <file>icons/512x512/apps/io.github.visualysium.Visualysium.png</file>
     <file>brand/main_logo_black.png</file>
     <file>brand/main_logo.png</file>

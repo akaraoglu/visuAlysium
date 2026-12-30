@@ -199,7 +199,13 @@ pub fn develop_cancel(
     let (w, h, channels, fallback) = develop_rgb16_cancel(bytes, limits, cancel)?;
     cancel.check()?;
     let tile = normalize_rgb16(w, h, &channels, settings.exposure_ev, limits)?;
-    let provenance=format!("LibRaw {}; OpenMP_threads=1 output_bps=16 gamma=1,1 no_auto_bright=1 bright=1 output_color=1 half_size=0 exp_correc=0 use_auto_wb=0 camera_wb={} daylight_fallback={} highlight=3 user_qual=3 user_flip=0 black/white=camera EV={} applied once after normalization; linear Rec709 /65535 to Rec2020; RGB16 quantization and decoder headroom clipping",crate::native_capabilities()?.libraw_version,!fallback,fallback,settings.exposure_ev);
+    let provenance = format!(
+        "LibRaw {}; OpenMP_threads=1 output_bps=16 gamma=1,1 no_auto_bright=1 bright=1 output_color=1 half_size=0 exp_correc=0 use_auto_wb=0 camera_wb={} daylight_fallback={} highlight=3 user_qual=3 user_flip=0 black/white=camera EV={} applied once after normalization; linear Rec709 /65535 to Rec2020; RGB16 quantization and decoder headroom clipping",
+        crate::native_capabilities()?.libraw_version,
+        !fallback,
+        fallback,
+        settings.exposure_ev
+    );
     Ok((tile, provenance))
 }
 

@@ -73,6 +73,10 @@ pub struct NativeCapabilities {
     pub av1_encoder_registered: bool,
 }
 
+/// Explicit diagnostic for installed native codecs, including HEIF plugin registration.
+///
+/// Import and export enter their own native libraries on demand. Callers can
+/// open common raster formats without running this diagnostic at startup.
 pub fn native_capabilities() -> Result<NativeCapabilities, FormatError> {
     let mut flags = 0;
     // SAFETY: output is writable for one uint32_t and not retained. The bridge

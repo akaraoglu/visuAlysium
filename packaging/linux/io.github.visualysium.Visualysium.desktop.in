@@ -9,4 +9,4 @@ Terminal=false
 Categories=Graphics;Photography;
 MimeType=image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/jxl;image/svg+xml;image/heif;image/heic;image/avif;image/x-exr;image/x-nikon-nef;image/x-fuji-raf;
 StartupWMClass=io.github.visualysium.Visualysium
-DBusActivatable=false
+DBusActivatable=true
