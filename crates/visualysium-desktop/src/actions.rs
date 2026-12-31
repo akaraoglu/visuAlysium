@@ -202,7 +202,7 @@ pub const INVENTORY: &[Action] = &[
         ["<Shift>F6"]
     ),
     action!("viewer", "View Image", "View", "", []),
-    action!("edit-image", "Edit Image", "View", "", []),
+    action!("edit-image", "Edit Image", "View", "E", ["e"]),
     action!("histogram", "Histogram", "View", "", []),
     action!("properties", "EXIF", "View", "", []),
     action!("smoothing", "Smoothing", "View", "", []),
@@ -298,10 +298,11 @@ pub const INVENTORY: &[Action] = &[
         "Escape",
         ["Escape"]
     ),
+    action!("selection-copy", "Copy selection", "Selection", "", []),
     action!(
-        "selection-copy",
-        "Copy selection",
-        "Selection",
+        "copy-active-image",
+        "Copy Image",
+        "File",
         "Ctrl+C",
         ["<Primary>c"]
     ),
@@ -354,6 +355,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edit_image_and_action_search_have_distinct_defaults() {
+        assert_eq!(get("edit-image").shortcut_label(), "E");
+        assert_eq!(get("edit-image").keys, &["e"]);
+        assert_eq!(get("search").keys, &["<Primary>k"]);
+        let copy = get("copy-active-image");
+        assert_eq!((copy.label, copy.context), ("Copy Image", "File"));
+        assert_eq!(copy.shortcut_label(), "Ctrl+C");
+        assert_eq!(copy.keys, &["<Primary>c"]);
+        assert!(get("selection-copy").keys.is_empty());
+    }
+
+    #[test]
     fn image_readout_actions_use_exif_and_exclude_retired_chrome() {
         assert_eq!(get("properties").label, "EXIF");
         assert!(INVENTORY.iter().all(|action| {
@@ -387,6 +400,7 @@ mod tests {
             ("compare-pane-3", "<Primary>3"),
             ("compare-pane-4", "<Primary>4"),
             ("compare-selected", "p"),
+            ("edit-image", "e"),
         ] {
             assert!(get(id).keys.contains(&key));
             assert_eq!(

@@ -51,12 +51,9 @@ impl Workspace {
 
     pub(super) fn compact_action_bar(&self, width: i32) {
         let compact = (1..976).contains(&width);
-        self.comparison.back_label.set_visible(!compact);
         if compact {
-            self.comparison.back.add_css_class("compact-toggle");
             self.comparison.names.add_css_class("compact-toggle");
         } else {
-            self.comparison.back.remove_css_class("compact-toggle");
             self.comparison.names.remove_css_class("compact-toggle");
         }
     }
@@ -240,7 +237,6 @@ impl Workspace {
             self.fullscreen_rail.set(self.rail.is_visible());
         }
         self.header.set_visible(!fullscreen);
-        self.header_slot.set_visible(!fullscreen);
         self.status_row.set_visible(!fullscreen);
         self.fullscreen_exit.set_visible(false);
         if fullscreen && editor {
@@ -327,7 +323,9 @@ impl Workspace {
         if self.viewer.get() == viewer {
             return;
         }
-        let header_focused = self.edit_image.has_focus();
+        if viewer && self.guard_edit_transition("viewer") {
+            return;
+        }
         if !self.finish_input() {
             return;
         }
@@ -335,8 +333,8 @@ impl Workspace {
             return;
         }
         self.apply_viewer(viewer);
-        if header_focused {
-            self.edit_image.grab_focus();
+        if viewer && self.is_single_view() {
+            self.canvas.grab_focus();
         }
     }
 
@@ -379,7 +377,6 @@ impl Workspace {
             }
             self.update_comparison_overlay();
         }
-        self.update_image_toggle();
         self.clear_viewer_arrow_hold();
         if viewer {
             self.hud.add_css_class("viewer-zoom");
@@ -393,20 +390,13 @@ impl Workspace {
         self.show_inspector(!viewer && !self.split.is_collapsed());
         // A closed drawer on entry retains the default visible dock on widening.
         self.dock_visible.set(!viewer);
-        for (id, button) in self.buttons.borrow().iter() {
-            if id == "viewer" {
-                button.set_visible(!viewer);
-            }
-            if id == "editor" {
-                button.set_label(if viewer { "Viewer" } else { "Editing" });
-            }
-        }
         self.sync_filmstrip();
         self.rebuild_inspector();
         self.refresh_image_info();
         self.update_instrument_actions();
         self.update_tool_presentation();
         self.update_actions();
+        self.sync_header();
         self.update_status();
         self.reveal_hud();
         self.warm_adjacent_photos();
@@ -424,7 +414,7 @@ impl Workspace {
 
     pub(super) fn instrument_command(self: &Rc<Self>, id: &str) {
         match id {
-            "viewer" => self.set_viewer(!self.viewer.get()),
+            "viewer" => self.set_viewer(true),
             "edit-image" => self.set_viewer(false),
             "histogram" | "properties" => {
                 let visible = if id == "histogram" {

@@ -1,7 +1,162 @@
 use super::*;
 impl Workspace {
+    pub(super) fn selection_draft(&self) -> bool {
+        self.tabs.borrow().active().is_some_and(|tab| {
+            tab.selection_pending || tab.selection_preview.is_some() || tab.selection_apply_pending
+        }) || (self.active_tool.get() == "freehand" && !self.local.borrow().points.is_empty())
+    }
+
+    fn selection_ready_to_apply(&self) -> bool {
+        self.reason("selection-apply").is_none()
+            && self.tabs.borrow().active().is_some_and(|tab| {
+                !tab.selection_apply_pending
+                    && tab
+                        .selection_preview
+                        .as_ref()
+                        .is_some_and(|p| std::sync::Arc::strong_count(p) == 1)
+            })
+    }
+
+    pub(super) fn edit_in_flight(&self) -> bool {
+        self.redo_prompt.get()
+            || self.geometry_rebase_pending.get().is_some()
+            || self
+                .tabs
+                .borrow()
+                .active()
+                .is_some_and(|t| t.selection_pending || t.selection_apply_pending)
+    }
+
+    pub(super) fn transition_blocked(&self) -> bool {
+        if self.edit_in_flight() {
+            self.message("Wait for the current edit to finish.");
+            return true;
+        }
+        if self.viewer.get() {
+            return false;
+        }
+        let tool = self.active_tool.get();
+        let fields = self
+            .tool_pages
+            .child_by_name(tool)
+            .map(|panel| self.geometry_fields(tool, &panel))
+            .unwrap_or_default();
+        let invalid = fields
+            .into_iter()
+            .chain(stepper::steppers_in(self.inspector.upcast_ref()))
+            .find(|spin| {
+                spin.has_css_class("error")
+                    || spin.is_mapped()
+                        && inspector::spin_input(spin).map_or(true, |value| {
+                            let range = spin.adjustment();
+                            !(range.lower()..=range.upper()).contains(&value)
+                        })
+            });
+        if let Some(spin) = invalid {
+            self.message("Correct or cancel the invalid value before leaving editing.");
+            spin.grab_focus();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn block_replacement(&self, target: &Replacement) -> bool {
+        if self.active_move_reserved()
+            || matches!(target, Replacement::Photo(p) | Replacement::Target(p, _) if self.move_reserved(p))
+        {
+            self.message("Wait for the file move to finish.");
+            return true;
+        }
+        self.transition_blocked()
+    }
+
+    pub(super) fn guard_edit_transition(self: &Rc<Self>, destination: &'static str) -> bool {
+        if self.viewer.get() {
+            return false;
+        }
+        if self.transition_blocked() {
+            return true;
+        }
+        let tool = self.active_tool.get();
+        let selection = self.selection_draft();
+        let geometry = self.has_geometry_draft();
+        if !self.replacement_has_draft() {
+            return false;
+        }
+        let has_draft_prompt = gtk::Window::list_toplevels()
+            .into_iter()
+            .any(|w| w.is_mapped() && w.widget_name() == "draft-prompt");
+        if has_draft_prompt || destination == tool {
+            return true;
+        }
+        let source = self.replacement_source();
+        let dialog =
+            adw::MessageDialog::new(Some(&self.window), Some("Finish the current edit?"), None);
+        dialog.set_widget_name("draft-prompt");
+        dialog.add_response("keep", "Keep Editing");
+        dialog.set_close_response("keep");
+        dialog.set_default_response(Some("keep"));
+        dialog.add_response("discard", "Discard Preview");
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        let can_apply = !self.has_invalid_photo_input()
+            && self.local_before.borrow().is_none()
+            && !self.redo_prompt.get()
+            && (!geometry || self.geometry_apply_button().is_some())
+            && (!selection || self.selection_ready_to_apply());
+        if can_apply {
+            dialog.add_response("apply", "Apply");
+            dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+        }
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.transition_blocked()
+                || ui.replacement_source() != source
+                || ui.active_tool.get() != tool
+                || !ui.is_single_view()
+                || ui.viewer.get()
+            {
+                return;
+            }
+            match response {
+                "discard" => {
+                    ui.cancel_local();
+                    ui.cancel_selection();
+                    ui.local.borrow_mut().clear_selection_shape();
+                    ui.cancel_pending_numeric();
+                    ui.cancel_inspector_input();
+                    ui.cancel_draft();
+                }
+                "apply" if can_apply => {
+                    if geometry {
+                        if !ui.apply_geometry_for_replacement() {
+                            return;
+                        }
+                    } else if selection {
+                        if !ui.selection_ready_to_apply() || !ui.apply_selection_preview() {
+                            return;
+                        }
+                    } else if !ui.commit_pending_numeric() || !ui.finish_input() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+            if ui.transition_blocked() || ui.replacement_has_draft() {
+                return;
+            }
+            if destination == "viewer" {
+                ui.set_viewer(true);
+            } else {
+                ui.select_tool(destination);
+            }
+        });
+        dialog.present();
+        true
+    }
+
     pub(super) fn request_replacement(self: &Rc<Self>, target: Replacement) {
-        if self.replacement_busy() || self.close_prompt.get() {
+        if self.replacement_busy() || self.close_prompt.get() || self.block_replacement(&target) {
             return;
         }
         let previous = self
@@ -21,15 +176,24 @@ impl Workspace {
             self.start_replacement(target);
             return;
         }
+        let source = self.replacement_source();
         self.replacement_pending.set(true);
+        self.update_actions();
         let focus =
             gtk::prelude::GtkWindowExt::focus(&self.window).map(|widget| widget.downgrade());
+        let selection = self.selection_draft();
         let dialog = adw::MessageDialog::new(
             Some(&self.window),
-            Some("Save changes before switching?"),
-            Some(&format!(
-                "{title}\nSave the current project, discard your changes, or keep working."
-            )),
+            Some(if selection {
+                "Discard the selection draft and switch?"
+            } else {
+                "Save changes before switching?"
+            }),
+            Some(&if selection {
+                format!("{title}\nSwitching discards the selection draft and all unsaved changes. Cancel to keep editing.")
+            } else {
+                format!("{title}\nSave the current project, discard your changes, or keep working.")
+            }),
         );
         dialog.set_widget_name("replacement-prompt");
         dialog.set_modal(true);
@@ -42,23 +206,31 @@ impl Workspace {
         dialog.set_close_response("cancel");
         dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_response_enabled("save", !selection);
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
             let Some(ui) = weak.upgrade() else { return };
             ui.replacement_pending.set(false);
+            ui.update_actions();
             if let Some(widget) = focus.as_ref().and_then(glib::WeakRef::upgrade) {
                 widget.grab_focus();
             }
-            if ui.tabs.borrow().active != Some(id) {
+            if ui.replacement_source() != source || ui.block_replacement(&target) {
                 return;
             }
             match response {
                 "discard" => ui.start_replacement(target.clone()),
                 "save" => {
-                    if ui.has_invalid_photo_input() || ui.local_before.borrow().is_some() {
+                    if ui.selection_draft()
+                        || ui.has_invalid_photo_input()
+                        || ui.local_before.borrow().is_some()
+                    {
                         ui.message(
                             "Apply or correct the active draft before saving and switching images.",
                         );
+                        return;
+                    }
+                    if !ui.commit_pending_numeric() {
                         return;
                     }
                     ui.replacement_pending.set(true);
@@ -291,6 +463,7 @@ impl Workspace {
         dialog.present();
     }
     pub(super) fn remove_tab(self: &Rc<Self>, id: TabId) {
+        self.invalidate_navigation();
         self.worker.borrow_mut().cancel_tab(id);
         self.tabs.borrow_mut().remove(id);
         self.refresh(true);
@@ -416,6 +589,11 @@ impl Workspace {
         }
     }
     pub(super) fn start_save(self: &Rc<Self>, id: TabId, path: PathBuf) {
+        if self.move_reserved(&path) {
+            self.save_cancelled(id);
+            self.message("Wait for the file move to finish.");
+            return;
+        }
         if !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("vlys"))
@@ -450,6 +628,8 @@ impl Workspace {
             };
             t.job_cancel = CancelToken::default();
             t.saving = true;
+            t.saving_path = Some(path.clone());
+            t.previous_project_path = s.path().map(PathBuf::from);
             t.error = None;
             Job {
                 tab: id,
@@ -467,6 +647,8 @@ impl Workspace {
         if let Err((job, error)) = result {
             if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
                 t.saving = false;
+                t.saving_path = None;
+                t.previous_project_path = None;
                 t.close_after_save = false;
                 if let (Some(s), Task::Save { coordinator, .. }) = (t.session.as_mut(), job.task) {
                     s.saves = coordinator;
@@ -487,7 +669,7 @@ impl Workspace {
             .transient_for(&self.window)
             .modal(true)
             .destroy_with_parent(true)
-            .title("Search editor actions")
+            .title("Search actions")
             .default_width(width)
             .default_height(420.min((self.window.height() - 32).max(180)))
             .resizable(false)
@@ -498,7 +680,7 @@ impl Workspace {
         content.set_margin_start(16);
         content.set_margin_end(16);
         let entry = gtk::SearchEntry::new();
-        entry.set_placeholder_text(Some("Search actions, layers, view…"));
+        entry.set_placeholder_text(Some("Search actions"));
         content.append(&entry);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
@@ -547,13 +729,11 @@ impl Workspace {
                     } else {
                         ui.canvas.is_mapped() && ui.canvas.grab_focus()
                     };
-                    if !restored {
-                        let button = if mode == "compare" { "editor" } else { mode };
-                        if let Some((_, button)) =
-                            ui.buttons.borrow().iter().find(|(id, _)| id == button)
-                        {
-                            button.grab_focus();
-                        }
+                    if restored || ui.welcome_open.is_mapped() && ui.welcome_open.grab_focus() {
+                        return;
+                    }
+                    if let Some(search) = ui.search_button.get() {
+                        search.grab_focus();
                     }
                 }
             });

@@ -215,14 +215,13 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             "win.transform"
         ]
     );
-    let edit_image = named(&window, "edit-image")
+    let view_image = named(&window, "workspace-back")
         .downcast::<gtk::Button>()
         .unwrap();
-    let view_image = edit_image.clone();
     let inspector = named(&window, "inspector-scroll");
     let enter_edit = || {
-        assert!(edit_image.is_mapped());
-        edit_image.emit_clicked();
+        assert!(view_image.is_mapped());
+        activate(&window, "edit-image");
         until("Edit opens with the Photo Edit controls", || {
             rail.is_mapped()
                 && view_image.is_mapped()
@@ -610,12 +609,21 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
         rejected_text,
         "focus completion retains rejected input"
     );
+    let keep_invalid = || {
+        assert!(!gtk::Window::list_toplevels()
+            .iter()
+            .any(|w| w.widget_name() == "draft-prompt" && w.is_mapped()));
+        assert!(gtk::prelude::GtkWindowExt::focus(&window)
+            .is_some_and(|focus| focus.is_ancestor(&exposure)));
+    };
     activate(&window, "resize");
+    keep_invalid();
     assert!(
         spin(&window, "photo-value-0-0").has_css_class("error"),
         "invalid input blocks switching"
     );
     activate(&window, "viewer");
+    keep_invalid();
     assert!(rail.is_mapped(), "invalid input blocks leaving editing");
     assert!(!window
         .lookup_action("viewer")
@@ -1433,13 +1441,19 @@ fn native_direct_photo_and_six_tools_commit_cancel_and_undo() {
             .map(|label| label.text().to_string())
             .unwrap_or_default()
     };
-    until("replacement opens in Viewer", || {
+    until("replacement preserves Edit mode on the new project", || {
         active_title() == replacement_name
-            && edit_image.action_name().as_deref() == Some("win.edit-image")
-            && window.lookup_action("edit-image").unwrap().is_enabled()
-            && !rail.is_mapped()
+            && view_image.action_name().as_deref() == Some("win.viewer")
+            && !window.lookup_action("edit-image").unwrap().is_enabled()
+            && rail.is_mapped()
             && status.text().contains('×')
             && status.tooltip_text().as_deref() == Some("Project saved")
+    });
+    view_image.emit_clicked();
+    until("Back to Viewer switches replacement into Viewer", || {
+        view_image.action_name().as_deref() == Some("win.browser")
+            && window.lookup_action("edit-image").unwrap().is_enabled()
+            && !rail.is_mapped()
     });
     enter_edit();
     until("replacement has default inspector presentation", || {

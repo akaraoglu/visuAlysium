@@ -13,6 +13,7 @@ pub struct Entry {
     pub directory: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub stamp: Option<crate::worker::viewing::FileStamp>,
 }
 
 pub(crate) const UNKNOWN_SIZE: u64 = u64::MAX;
@@ -49,6 +50,7 @@ pub(crate) fn list_names(
             file_type.is_dir()
         };
         entries.push(Entry {
+            stamp: None,
             name: item.file_name().to_string_lossy().into_owned(),
             kind: if directory {
                 "Folder".into()
@@ -78,6 +80,7 @@ pub(crate) fn enrich(entries: &mut [Entry], cancel: &CancelToken) -> Result<(), 
                 entry.directory = metadata.is_dir();
                 entry.size = metadata.len();
                 entry.modified = metadata.modified().ok();
+                entry.stamp = metadata.is_file().then(|| metadata.into());
             }
         }
         return Ok(());
@@ -99,6 +102,7 @@ pub(crate) fn enrich(entries: &mut [Entry], cancel: &CancelToken) -> Result<(), 
                         entry.directory = metadata.is_dir();
                         entry.size = metadata.len();
                         entry.modified = metadata.modified().ok();
+                        entry.stamp = metadata.is_file().then(|| metadata.into());
                     }
                 }
                 cancel.check().map_err(|e| e.to_string())
@@ -337,6 +341,7 @@ mod tests {
 
     fn entry(name: &str, size: u64) -> Entry {
         Entry {
+            stamp: None,
             path: PathBuf::from(name),
             name: name.into(),
             kind: name.rsplit('.').next().unwrap().to_uppercase(),

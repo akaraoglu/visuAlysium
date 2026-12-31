@@ -752,7 +752,7 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
     show_row(&large_tree_row, &large);
     let native = native_window_id(&window);
     xdotool(&["windowfocus", &native]);
-    assert_eq!(search.placeholder_text().as_deref(), Some("Search"));
+    assert_eq!(search.placeholder_text().as_deref(), Some("Filter files"));
     assert!(!search.hexpands());
     assert!(
         (112..=200).contains(&search.width()),
@@ -805,7 +805,7 @@ fn native_slice_a_browse_controls_and_thousand_row_open() {
         gtk::Window::list_toplevels()
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-            .find(|candidate| candidate.title().as_deref() == Some("Search editor actions"))
+            .find(|candidate| candidate.title().as_deref() == Some("Search actions"))
     };
     let mut action_entry = None;
     until("action search entry", || {
@@ -2075,14 +2075,21 @@ fn native_browser_opens_real_folder_compares_and_retains_dirty_documents() {
         preview.paintable().is_none() && preview_empty.text().contains("3 items selected")
     });
     assert!(
+        !window
+            .lookup_action("compare-selected")
+            .unwrap()
+            .is_enabled(),
+        "mixed selection including a folder disables Compare instead of filtering silently"
+    );
+    selection.unselect_item(0);
+    assert_eq!(selection.selection().size(), 2);
+    assert!(
         window
             .lookup_action("compare-selected")
             .unwrap()
             .is_enabled(),
-        "folder does not count toward comparison eligibility"
+        "unselecting the folder re-enables Compare for the two photos"
     );
-    selection.unselect_item(0);
-    assert_eq!(selection.selection().size(), 2);
     grid.grab_focus();
     key(&window, gdk::Key::p, gdk::ModifierType::empty());
     let a = named(&window, "comparison-a").downcast::<Canvas>().unwrap();

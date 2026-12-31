@@ -3,6 +3,7 @@ use crate::{
     browser::Entry,
     canvas::{rgba_to_bgra_in_place, DisplayFrame},
     thumbnail_cache::{Cache, Stamp},
+    worker::viewing::FileStamp,
 };
 use std::{
     collections::VecDeque,
@@ -36,7 +37,7 @@ pub(crate) struct Request {
 pub(crate) struct Finished {
     pub request: Request,
     pub result: Result<(DisplayFrame, [u32; 2], String), String>,
-    pub observed: Option<(u64, Option<std::time::SystemTime>)>,
+    pub observed: Option<FileStamp>,
 }
 pub(crate) struct ThumbnailWorker {
     wake: super::CompletionWake,
@@ -123,7 +124,7 @@ const CPU_BUDGET: usize = 1024 << 20;
 const SCRATCH_BUDGET: usize = 1024 << 20;
 const PENDING_MULT: usize = 8;
 
-type Observed = Option<(u64, Option<std::time::SystemTime>)>;
+type Observed = Option<FileStamp>;
 
 enum Outcome {
     Complete(Decoded, Observed),
@@ -446,7 +447,7 @@ fn is_native(request: &Request) -> bool {
 }
 
 enum DecodeStep {
-    Complete(DecodedThumbnail, ObservedFacts),
+    Complete(DecodedThumbnail, FileStamp),
     Promote(Option<Tier>),
 }
 
@@ -476,7 +477,6 @@ fn decode_image(
 }
 
 type DecodedThumbnail = (DisplayFrame, [u32; 2], String);
-type ObservedFacts = (u64, Option<std::time::SystemTime>);
 
 fn decode_image_observed(
     request: &Request,
@@ -484,8 +484,6 @@ fn decode_image_observed(
     pool: Option<&Resources>,
     tier: Tier,
 ) -> Result<DecodeStep, String> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
     use std::{
         fs,
         io::{Cursor, Read, Seek},
@@ -521,17 +519,18 @@ fn decode_image_observed(
     };
     let observed_len = observed.len();
     let observed_modified = observed.modified().ok();
-    let matches = |meta: &fs::Metadata| {
-        #[cfg(unix)]
-        let same_inode = meta.dev() == observed.dev() && meta.ino() == observed.ino();
-        #[cfg(not(unix))]
-        let same_inode = true;
-        meta.is_file()
-            && same_inode
-            && meta.len() == expected_size.unwrap_or(observed_len)
-            && (expected_modified.is_none() || meta.modified().ok() == expected_modified)
-            && meta.modified().ok() == observed_modified
-    };
+    let source_stamp = FileStamp::from(observed.clone());
+    let matches =
+        |meta: &fs::Metadata| meta.is_file() && FileStamp::from(meta.clone()) == source_stamp;
+    if request
+        .entry
+        .stamp
+        .is_some_and(|stamp| stamp != source_stamp)
+        || expected_size.is_some_and(|size| size != observed_len)
+        || expected_modified.is_some() && expected_modified != observed_modified
+    {
+        return Err(CHANGED.into());
+    }
     let path_valid =
         || request.cancel.check().is_ok() && fs::metadata(path).is_ok_and(|meta| matches(&meta));
     let valid = |file: &fs::File| file.metadata().is_ok_and(|meta| matches(&meta)) && path_valid();
@@ -542,15 +541,12 @@ fn decode_image_observed(
         let file = file.as_ref().expect("native thumbnail opens file");
         let result = super::native_thumbnail(&canonical, &request.cancel, resources)?;
         return valid(file)
-            .then_some(DecodeStep::Complete(
-                result,
-                (observed_len, observed_modified),
-            ))
+            .then_some(DecodeStep::Complete(result, source_stamp))
             .ok_or_else(|| CHANGED.into());
     }
     let edge = request.edge.unwrap_or(256);
     let stamp = observed_modified.and_then(|time| Stamp::new(time, observed_len));
-    let cache = stamp.and_then(|stamp| Some((Cache::new(&canonical)?, stamp)));
+    let cache = stamp.and_then(|stamp| Some((Cache::new(&canonical, source_stamp)?, stamp)));
     let make_limits = |lane: &Resources| -> Result<ResourceLimits, String> {
         let mut work = lane.clone();
         work.ui = ResourcePool::bounded_by(edge as usize * edge as usize * 4, work.scratch.clone())
@@ -677,10 +673,7 @@ fn decode_image_observed(
                 match super::legacy_thumbnail(file, &fallback_limits, edge, &request.cancel) {
                     Ok(fallback) => {
                         return valid(file)
-                            .then_some(DecodeStep::Complete(
-                                fallback,
-                                (observed_len, observed_modified),
-                            ))
+                            .then_some(DecodeStep::Complete(fallback, source_stamp))
                             .ok_or_else(|| CHANGED.into());
                     }
                     Err(FormatError::Core(CoreError::ResourceLimit(LimitKind::BufferBytes)))
@@ -744,7 +737,7 @@ fn decode_image_observed(
         DisplayFrame::reserved_premultiplied(width, height, width as usize * 4, pixels, display)?;
     Ok(DecodeStep::Complete(
         (frame, source_dimensions, detail),
-        (observed_len, observed_modified),
+        source_stamp,
     ))
 }
 
@@ -784,6 +777,7 @@ mod tests {
             edge: None,
             speculative: false,
             entry: Arc::new(Entry {
+                stamp: None,
                 path: format!("{serial}.jpg").into(),
                 name: format!("{serial}.jpg"),
                 kind: "JPG".into(),
@@ -875,9 +869,10 @@ mod tests {
             }
             let meta = std::fs::metadata(&path).unwrap();
             let stamp = Stamp::new(meta.modified().unwrap(), meta.len()).unwrap();
-            let cache = Cache::new(&path.canonicalize().unwrap()).unwrap();
+            let cache = Cache::new(&path.canonicalize().unwrap(), meta.clone().into()).unwrap();
             let request = Request {
                 entry: Arc::new(Entry {
+                    stamp: None,
                     path,
                     name: name.into(),
                     kind: codec.to_uppercase(),
@@ -921,6 +916,7 @@ mod tests {
             let meta = std::fs::metadata(&path).unwrap();
             let request = Request {
                 entry: Arc::new(Entry {
+                    stamp: None,
                     path,
                     name: name.into(),
                     kind: "WEBP".into(),
@@ -966,6 +962,45 @@ mod tests {
                 assert!(cold.into_iter().zip(warm).all(|(a, b)| a.abs_diff(b) <= 3));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thumbnail_disk_misses_replacement_with_same_size_and_mtime() {
+        let Some(root) =
+            isolated_cache_root("thumbnail_disk_misses_replacement_with_same_size_and_mtime")
+        else {
+            return;
+        };
+        let path = root.join("photo.png");
+        let replacement = root.join("replacement.png");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/rgba16.png");
+        std::fs::copy(&source, &path).unwrap();
+        let mut request = request(1);
+        let entry = Arc::make_mut(&mut request.entry);
+        entry.path = path.clone();
+        entry.stamp = FileStamp::read(&path);
+        (entry.size, entry.modified) = entry.stamp.unwrap().size_and_modified();
+        let resources = Resources::default();
+        decode_image(&request, &resources, Tier::Normal)
+            .unwrap()
+            .unwrap();
+        crate::thumbnail_cache::flush_writes();
+        assert!(decode_image(&request, &resources, Tier::CacheOnly)
+            .unwrap()
+            .is_some());
+        std::fs::copy(&source, &replacement).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(request.entry.modified.unwrap())
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(decode_image(&request, &resources, Tier::CacheOnly).is_err());
+        Arc::make_mut(&mut request.entry).stamp = FileStamp::read(&path);
+        assert!(decode_image(&request, &resources, Tier::CacheOnly)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1042,6 +1077,7 @@ mod tests {
         let request = Request {
             edge: Some(384),
             entry: Arc::new(Entry {
+                stamp: None,
                 path,
                 name: "photo.png".into(),
                 kind: "PNG".into(),
@@ -1190,6 +1226,7 @@ mod tests {
             for serial in 0..2 {
                 assert!(pool.enqueue(Request {
                     entry: Arc::new(Entry {
+                        stamp: None,
                         path: path.clone(),
                         name: format!("large.{codec}"),
                         kind: codec.into(),
@@ -1533,6 +1570,7 @@ mod tests {
         pixels.savev(&path, "jpeg", &[]).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         let entry = Arc::new(Entry {
+            stamp: None,
             path,
             name: "photo.jpg".into(),
             kind: "JPG".into(),
@@ -1563,7 +1601,10 @@ mod tests {
             };
             let (_, dims, _) = done.result.unwrap();
             assert_eq!(dims, [320, 160]);
-            let (obs_size, obs_mod) = done.observed.expect("observed metadata returned");
+            let (obs_size, obs_mod) = done
+                .observed
+                .expect("observed metadata returned")
+                .size_and_modified();
             assert_eq!(obs_size, meta.len());
             assert_eq!(obs_mod, meta.modified().ok());
             let tiers: Vec<_> = starts.try_iter().collect();

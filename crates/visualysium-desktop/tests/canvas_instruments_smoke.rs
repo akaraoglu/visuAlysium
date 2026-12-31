@@ -332,6 +332,20 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
             .set_value(value);
         let state = status.tooltip_text().unwrap();
         activate(&window, "viewer");
+        let prompt = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
+            .find(|d| d.widget_name() == "draft-prompt")
+            .unwrap();
+        assert_eq!(
+            prompt.heading().as_deref(),
+            Some("Finish the current edit?")
+        );
+        assert_eq!(prompt.default_response().as_deref(), Some("keep"));
+        assert_eq!(prompt.close_response(), "keep");
+        assert!(prompt.has_response("apply"));
+        assert!(panel.is_mapped());
+        button(&prompt, "Discard Preview").emit_clicked();
         until("View clears geometry overlay", || {
             !panel.is_mapped() && draft_strip_is_clear(&window) == Some(true)
         });
@@ -339,7 +353,8 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         key(canvas.upcast_ref(), gdk::Key::Right);
         let controllers = canvas.observe_controllers();
         let drag = (0..controllers.n_items())
-            .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .find(|drag| drag.button() != gdk::BUTTON_SECONDARY)
             .unwrap();
         drag.emit_by_name::<()>("drag-begin", &[&100f64, &100f64]);
         drag.emit_by_name::<()>("drag-update", &[&20f64, &10f64]);
@@ -349,7 +364,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         activate(&window, "edit-image");
         until("Edit enters Move", || {
-            named(&window, "edit-image")
+            named(&window, "workspace-back")
                 .downcast::<gtk::Button>()
                 .unwrap()
                 .action_name()
@@ -366,7 +381,8 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     let geometry_smoke = || {
         let controllers = canvas.observe_controllers();
         let drag = (0..controllers.n_items())
-            .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+            .find(|drag| drag.button() != gdk::BUTTON_SECONDARY)
             .unwrap();
         for (tool, apply, field) in [
             ("crop", "Apply crop", "geometry-width"),
@@ -721,10 +737,13 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         .any(|w| w.widget_name() == "wipe-percent"));
     let grip = named(&window, "comparison-wipe-grip");
     assert!(grip.is_mapped() && grip.is_focusable());
-    let popover = descendants(&grip)
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::Popover>().ok())
-        .unwrap();
+    let popup = || {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "workspace-context-menu")
+            .and_downcast::<gtk::PopoverMenu>()
+    };
+    assert!(popup().is_none());
     let observed = || {
         let controllers = grip.observe_controllers();
         let toplevels: Vec<_> = gtk::Window::list_toplevels()
@@ -741,7 +760,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
             .collect();
         format!(
             "grip mapped={} realized={} size={}x{} focus={}; win_active={} toplevels={:?} window focus={:?} surface={:?}; \
-             key controllers={:?}; popover mapped={} realized={} size={}x{}",
+             key controllers={:?}; popover mapped={:?}",
             grip.is_mapped(),
             grip.is_realized(),
             grip.width(),
@@ -757,10 +776,7 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
                     .and_downcast::<gtk::EventControllerKey>())
                 .map(|c| c.propagation_phase())
                 .collect::<Vec<_>>(),
-            popover.is_mapped(),
-            popover.is_realized(),
-            popover.width(),
-            popover.height()
+            popup().map(|p| p.is_mapped())
         )
     };
     until_observed(
@@ -775,11 +791,16 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
         "Menu reaches a registered handler: {}",
         observed()
     );
-    until_observed("handle orientation menu", || popover.is_mapped(), observed);
-    let orientation = named(&popover, "wipe-orientation")
-        .downcast::<gtk::DropDown>()
-        .unwrap();
-    orientation.set_selected(1);
+    until_observed(
+        "handle orientation menu",
+        || popup().is_some_and(|p| p.is_mapped()),
+        observed,
+    );
+    let popover = popup().unwrap();
+    assert_eq!(popover.menu_model().unwrap().n_items(), 2);
+    let reference = window.lookup_action("reference-mode").unwrap();
+    reference.activate(Some(&"horizontal".to_variant()));
+    assert_eq!(reference.state().unwrap().str(), Some("horizontal"));
     popover.popdown();
     until("comparison popup closed", || !popover.is_mapped());
     assert!(key(&grip, gdk::Key::End), "End is handled");
@@ -788,7 +809,8 @@ fn native_canvas_drafts_curves_and_comparison_preserve_owned_file() {
     assert!(grip.tooltip_text().unwrap().contains("0"));
     let controllers = grip.observe_controllers();
     let drag = (0..controllers.n_items())
-        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .filter_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .find(|drag| drag.button() != gdk::BUTTON_SECONDARY)
         .unwrap();
     // Await live paint publication at both endpoints before using their
     // pixels as the exact reference for rapid divider motion.
@@ -978,7 +1000,8 @@ fn cycle12_usability_and_visual_qa(
     }
     let controllers = canvas.observe_controllers();
     let drag = (0..controllers.n_items())
-        .find_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .filter_map(|i| controllers.item(i).and_downcast::<gtk::GestureDrag>())
+        .find(|drag| drag.button() != gdk::BUTTON_SECONDARY)
         .unwrap();
 
     // 1. Crop: guides work + cycle with 'O', interior drag moves sub-rect (never collapses to 0x0),
@@ -1260,17 +1283,24 @@ fn transparent_wipe_stress(app: &adw::Application, other: &std::path::Path) {
     let paintable = gtk::WidgetPaintable::new(Some(&canvas));
     let grip = named(&window, "comparison-wipe-grip");
     activate(&window, "wipe");
-    let popover = descendants(&grip)
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::Popover>().ok())
+    until("wipe grip ready for context command", || {
+        grip.is_mapped() && grip.width() > 0
+    });
+    assert!(grip.grab_focus() && key(&grip, gdk::Key::Menu));
+    let menu = named(&window, "workspace-context-menu")
+        .downcast::<gtk::PopoverMenu>()
         .unwrap();
-    named(&popover, "wipe-orientation")
-        .downcast::<gtk::DropDown>()
+    until("orientation menu", || menu.is_mapped());
+    window
+        .lookup_action("reference-mode")
         .unwrap()
-        .set_selected(1);
+        .activate(Some(&"horizontal".to_variant()));
+    menu.popdown();
+    until("orientation menu closed", || menu.menu_model().is_none());
     let controllers = grip.observe_controllers();
     let drag = (0..controllers.n_items())
-        .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+        .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+        .find(|drag| drag.button() != gdk::BUTTON_SECONDARY)
         .unwrap();
     for fit in [true, false] {
         if fit {
@@ -1375,20 +1405,20 @@ fn transparent_wipe_stress(app: &adw::Application, other: &std::path::Path) {
     assert_eq!(status.tooltip_text(), dirty);
     assert_eq!(cursor(), history);
 
-    let toggle = named(&window, "edit-image")
+    let toggle = named(&window, "workspace-back")
         .downcast::<gtk::Button>()
         .unwrap();
     let before = named(&window, "comparison-before-chip");
     let after = named(&window, "comparison-after-chip");
     toggle.emit_clicked();
     until("Viewer resets comparison overlays", || {
-        toggle.action_name().as_deref() == Some("win.edit-image")
+        toggle.action_name().as_deref() == Some("win.browser")
             && !grip.is_mapped()
             && !before.is_mapped()
             && !after.is_mapped()
     });
     assert!(!window.lookup_action("wipe").unwrap().is_enabled());
-    toggle.emit_clicked();
+    activate(&window, "edit-image");
     until("Editor starts in Normal", || {
         toggle.action_name().as_deref() == Some("win.viewer")
             && !grip.is_mapped()

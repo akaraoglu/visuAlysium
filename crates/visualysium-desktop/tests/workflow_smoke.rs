@@ -411,10 +411,10 @@ fn native_workflow_forms_are_reachable_truthful_and_preserve_saved_document() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     // Real edits and history navigation prove Cancel retains the redo branch.
     activate(&window, "editor");
-    let mode_toggle = named(&window, "edit-image")
+    let mode_toggle = named(&window, "workspace-back")
         .downcast::<gtk::Button>()
         .unwrap();
-    assert_eq!(mode_toggle.action_name().as_deref(), Some("win.edit-image"));
+    assert_eq!(mode_toggle.action_name().as_deref(), Some("win.browser"));
     assert!(!window.lookup_action("undo").unwrap().is_enabled());
     activate(&window, "add-adjustment");
     assert_eq!(mode_toggle.action_name().as_deref(), Some("win.viewer"));

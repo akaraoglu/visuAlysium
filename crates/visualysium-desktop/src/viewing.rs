@@ -59,13 +59,17 @@ const MAX_RETAINED_ENTRIES: usize = 16;
 const MAX_RETAINED_BYTES: usize = 192 * 1024 * 1024;
 const MIN_GPU_PIXELS: u64 = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     identity: [u64; 3],
     times: [i64; 4],
 }
 
 impl FileStamp {
+    pub(crate) fn same_file(self, other: Self) -> bool {
+        self.identity[..2] != [0, 0] && self.identity[..2] == other.identity[..2]
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
         metadata.is_file().then(|| Self::from(metadata))
@@ -83,13 +87,16 @@ impl FileStamp {
         (self.identity[2], modified)
     }
 
-    pub(crate) fn matches_listing(
-        self,
-        bytes: u64,
-        modified: Option<std::time::SystemTime>,
-    ) -> bool {
-        let (size, stamp) = self.size_and_modified();
-        bytes == size && modified.is_some() && modified == stamp
+    pub(crate) fn thumbnail_key(self, path: &Path) -> Vec<u8> {
+        let mut key = path.as_os_str().as_encoded_bytes().to_vec();
+        key.push(0);
+        for value in self.identity {
+            key.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in self.times {
+            key.extend_from_slice(&value.to_le_bytes());
+        }
+        key
     }
 
     pub(crate) fn validate(self, path: &Path, file: &File) -> Result<(), String> {

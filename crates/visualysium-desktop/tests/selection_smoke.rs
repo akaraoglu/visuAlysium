@@ -403,6 +403,12 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
     ));
     std::fs::copy(&path, &other).unwrap();
     button(&contiguous, "Preview modification").emit_clicked();
+    until("prepared preview before guarded replacement", || {
+        window
+            .lookup_action("selection-apply")
+            .unwrap()
+            .is_enabled()
+    });
     let title_stack = descendants(window.upcast_ref())
         .into_iter()
         .find_map(|widget| {
@@ -419,30 +425,50 @@ fn native_selection_numeric_pointer_keys_preview_and_saved_coverage() {
             .map(|label| label.text().to_string())
             .unwrap_or_default()
     };
-    let open = |source: &Path| {
+    let open = |source: &Path, expect_prompt: bool| {
         gtk::prelude::WidgetExt::activate_action(
             &window,
             "win.open-file",
             Some(&gio::File::for_path(source).uri().to_variant()),
         )
         .unwrap();
+        if expect_prompt {
+            until("selection replacement prompt", || {
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .any(|w| w.widget_name() == "replacement-prompt" && w.is_visible())
+            });
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
+                .find(|w| w.widget_name() == "replacement-prompt" && w.is_visible())
+                .unwrap();
+            dialog.response("discard");
+            dialog.close();
+            until("replacement prompt closed", || !dialog.is_visible());
+        }
         let filename = source.file_name().unwrap().to_string_lossy();
         until(&format!("replacement {filename} ready"), || {
             active_title().as_str() == filename
                 && window.lookup_action("save").unwrap().is_enabled()
         });
     };
-    open(&other);
+    open(&other, true);
     assert!(!window
         .lookup_action("selection-apply")
         .unwrap()
         .is_enabled());
     assert!(saved(&window, &other).is_none());
-    open(&path);
+    open(&path, false);
     assert!(saved(&window, &path).is_none());
     std::fs::remove_file(other).unwrap();
     let unsupported_before = std::fs::read(&path).unwrap();
-    activate(&window, "edit-image");
+    assert_eq!(
+        window.lookup_action("viewer").unwrap().state(),
+        Some(false.to_variant()),
+        "opening a replacement project from Edit keeps the editor active"
+    );
+    assert!(!window.lookup_action("edit-image").unwrap().is_enabled());
     assert!(
         window.lookup_action("brush").is_none(),
         "removed brush stub action must remain absent"

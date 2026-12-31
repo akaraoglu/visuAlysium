@@ -1703,9 +1703,10 @@ impl Document {
     }
     pub fn apply_selection(
         &mut self,
-        prepared: PreparedMask,
+        prepared: impl std::borrow::Borrow<PreparedMask>,
         cancel: &CancelToken,
     ) -> Result<Commit, CoreError> {
+        let prepared = prepared.borrow();
         self.check(prepared.revision())?;
         prepared.validate(self.id, self.revision, self.page.root.id(), cancel)?;
         let page = apply_page_cancel(

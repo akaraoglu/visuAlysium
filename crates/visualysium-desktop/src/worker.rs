@@ -2411,6 +2411,39 @@ impl From<&str> for FrameError {
     }
 }
 
+// Clipboard output uses the same bounded pixel conversion as the canvas,
+// with a full-resolution region and no preview or view transforms.
+pub(crate) fn clipboard_frame(
+    path: &Path,
+    committed: Option<DocumentSnapshot>,
+    stamp: Option<viewing::FileStamp>,
+) -> Option<DisplayFrame> {
+    let cancel = CancelToken::default();
+    let snapshot = match committed {
+        Some(snapshot) => snapshot,
+        None => {
+            if stamp.is_some() && viewing::FileStamp::read(path) != stamp {
+                return None;
+            }
+            let Opened::Editable(session) = open(path, &cancel).ok()? else {
+                return None;
+            };
+            if stamp.is_some() && viewing::FileStamp::read(path) != stamp {
+                return None;
+            }
+            session.document.snapshot()
+        }
+    };
+    let identity = FrameIdentity::new(0, 0, &snapshot, None, 0);
+    render(
+        &create_edit_renderer(None).ok()?,
+        &snapshot,
+        &identity,
+        &cancel,
+    )
+    .ok()
+}
+
 fn render(
     renderer: &Renderer,
     snapshot: &DocumentSnapshot,
@@ -2678,6 +2711,7 @@ mod tests {
                     serial: 1,
                     folder: 0,
                     entry: Arc::new(crate::browser::Entry {
+                        stamp: None,
                         name: "baseline.jpg".into(),
                         kind: "jpg".into(),
                         size: path.metadata().unwrap().len(),

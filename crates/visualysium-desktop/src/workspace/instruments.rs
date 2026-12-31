@@ -403,6 +403,12 @@ impl Workspace {
         if self.viewer.get() {
             return;
         }
+        if mode != 0 {
+            if let Some(reason) = self.reason("before") {
+                self.message(&reason);
+                return;
+            }
+        }
         self.holding_before.set(false);
         self.clear_comparison_drag();
         if let Some(h) = horizontal {
@@ -410,11 +416,7 @@ impl Workspace {
             self.canvas.set_wipe_horizontal(h);
         }
         if let Some(t) = self.tabs.borrow_mut().active_mut() {
-            let was_off = t.comparison == 0;
             t.comparison = mode;
-            if mode == 2 && was_off && (t.wipe <= 0.02 || t.wipe >= 0.98) {
-                t.wipe = 0.5;
-            }
         }
         self.refresh(false);
     }
@@ -1702,13 +1704,19 @@ impl Workspace {
                 let w_px = (b[0] - a[0]).max(0.);
                 let h_px = (b[1] - a[1]).max(0.);
                 if draft.tool == "crop" {
-                    // 62% dark outer scrim keeping focus sharply on the framed crop area
-                    cr.set_source_rgba(0., 0., 0., 0.62);
-                    cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
-                    cr.rectangle(0., 0., size[0], size[1]);
-                    cr.rectangle(a[0], a[1], w_px, h_px);
-                    let _ = cr.fill();
-                    cr.set_fill_rule(gtk::cairo::FillRule::Winding);
+                    let is_full_frame = r[0] <= 0.5
+                        && r[1] <= 0.5
+                        && (r[0] + r[2] - f64::from(d[0])).abs() <= 0.5
+                        && (r[1] + r[3] - f64::from(d[1])).abs() <= 0.5;
+                    if !is_full_frame {
+                        // 62% dark outer scrim keeping focus sharply on the framed crop area
+                        cr.set_source_rgba(0., 0., 0., 0.62);
+                        cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+                        cr.rectangle(0., 0., size[0], size[1]);
+                        cr.rectangle(a[0], a[1], w_px, h_px);
+                        let _ = cr.fill();
+                        cr.set_fill_rule(gtk::cairo::FillRule::Winding);
+                    }
                 }
                 if draft.tool == "marquee"
                     && self.tool_choice_index("marquee", "Shape") == 1
@@ -2335,46 +2343,6 @@ impl Workspace {
         mode_menu.set_popover(Some(&mode_pop));
         group.append(&mode_menu);
         self.edit_actions.prepend(&group);
-
-        let popover = gtk::Popover::new();
-        let orientation = gtk::DropDown::from_strings(&["Vertical wipe", "Horizontal wipe"]);
-        orientation.set_widget_name("wipe-orientation");
-        orientation.set_focusable(true);
-        orientation.update_property(&[gtk::accessible::Property::Label(
-            "Comparison wipe orientation",
-        )]);
-        let weak = Rc::downgrade(self);
-        orientation.connect_selected_notify(move |d| {
-            if let Some(ui) = weak.upgrade() {
-                ui.wipe_horizontal.set(d.selected() == 1);
-                ui.canvas.set_wipe_horizontal(d.selected() == 1);
-                ui.update_comparison_overlay();
-            }
-        });
-        popover.set_child(Some(&orientation));
-        popover.set_parent(&self.comparison_grip);
-        let popup = popover.downgrade();
-        self.comparison_grip.connect_destroy(move |_| {
-            if let Some(popup) = popup.upgrade() {
-                popup.unparent();
-            }
-        });
-        let click = gtk::GestureClick::new();
-        click.set_button(3);
-        let popup = popover.clone();
-        click.connect_pressed(move |_, _, _, _| popup.popup());
-        self.comparison_grip.add_controller(click);
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |_, key, _, state| {
-            if key == gdk::Key::Menu
-                || (key == gdk::Key::F10 && state.contains(gdk::ModifierType::SHIFT_MASK))
-            {
-                popover.popup();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        self.comparison_grip.add_controller(keys);
     }
 }
 fn rect_handles(r: [f64; 4]) -> [[f64; 2]; 8] {

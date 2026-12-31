@@ -12,6 +12,52 @@ pub use native::{load_native, save_native, LoadOptions, LoadedProject, SaveOptio
 use std::ffi::{c_char, CStr};
 use visualysium_core::{CoreError, ResourceLimits};
 
+/// Move a local file only if the filesystem can atomically exclude an existing destination.
+pub fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|error| match error {
+            Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP => {
+                std::io::ErrorKind::Unsupported.into()
+            }
+            other => other.into(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (from, to);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rename_noreplace_preserves_competing_creation() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("visualysium-rename-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let from = dir.join("source");
+    let to = dir.join("destination");
+    fs::write(&from, b"photo").unwrap();
+    assert!(!to.exists());
+    std::thread::scope(|scope| {
+        scope.spawn(|| fs::write(&to, b"competitor").unwrap());
+    });
+    assert_eq!(
+        rename_noreplace(&from, &to).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&from).unwrap(), b"photo");
+    assert_eq!(fs::read(&to).unwrap(), b"competitor");
+    fs::remove_file(&to).unwrap();
+    rename_noreplace(&from, &to).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), b"photo");
+    fs::remove_file(to).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 mod ffi {
     use std::ffi::c_char;
     extern "C" {

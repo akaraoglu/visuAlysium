@@ -11,6 +11,7 @@ use visualysium_core::CancelToken;
 #[derive(Clone, Copy)]
 pub(crate) enum PrepareAction {
     Tool(&'static str),
+    Orientation(u8),
     Save(bool),
     Export,
 }
@@ -51,6 +52,8 @@ pub struct Tab {
     pub serial: u64,
     pub opening: bool,
     pub saving: bool,
+    pub saving_path: Option<PathBuf>,
+    pub previous_project_path: Option<PathBuf>,
     pub pending_since: Option<Instant>,
     pub error: Option<String>,
     pub render_cancel: CancelToken,
@@ -89,6 +92,8 @@ impl Tab {
             serial: 0,
             opening: true,
             saving: false,
+            saving_path: None,
+            previous_project_path: None,
             pending_since: Some(Instant::now()),
             error: None,
             render_cancel: CancelToken::default(),

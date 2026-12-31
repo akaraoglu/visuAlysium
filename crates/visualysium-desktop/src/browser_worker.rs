@@ -863,6 +863,7 @@ mod tests {
                 .rev()
                 .map(|i| {
                     Arc::new(Entry {
+                        stamp: None,
                         path: path.join(format!("{i:04}.jpg")),
                         name: format!("{i:04}.jpg"),
                         kind: "JPG".into(),

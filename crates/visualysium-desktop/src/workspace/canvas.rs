@@ -56,9 +56,7 @@ impl Provisional {
             .borrow()
             .as_ref()
             .filter(|(id, _)| *id == ticket)
-            .is_none_or(|(_, (path, bytes, modified))| {
-                source.path == *path && source.stamp.matches_listing(*bytes, *modified)
-            })
+            .is_none_or(|(_, (path, stamp))| source.path == *path && Some(source.stamp) == *stamp)
     }
 
     pub(super) fn clear(&self, ticket: TabId) {

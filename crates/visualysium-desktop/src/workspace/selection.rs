@@ -3,6 +3,31 @@ use super::*;
 use crate::selection::{Coverage, Request, Shape};
 use std::sync::Arc;
 
+fn apply_prepared_selection(tab: &mut Tab) -> Option<Result<(), CoreError>> {
+    let Some(prepared) = tab.selection_preview.as_ref() else {
+        return Some(Err(CoreError::StalePreimage));
+    };
+    tab.selection_apply_pending = Arc::strong_count(prepared) > 1;
+    if tab.selection_apply_pending {
+        return None;
+    }
+    let result = tab
+        .session
+        .as_mut()
+        .ok_or(CoreError::StalePreimage)
+        .and_then(|s| {
+            s.document
+                .apply_selection(prepared.as_ref(), &tab.selection_cancel)
+                .map(|_| ())
+        });
+    if result.is_ok() {
+        tab.selection_preview = None;
+    } else {
+        tab.selection_cancel = CancelToken::default();
+    }
+    Some(result)
+}
+
 impl Workspace {
     pub(super) fn selection_controls(self: &Rc<Self>, panel: &gtk::Box, id: &'static str) {
         for (label, name) in [
@@ -163,25 +188,20 @@ impl Workspace {
                     {
                         return;
                     }
-                    match operation {
+                    let close = match operation {
                         0 => {
                             ui.prepare_modification(id);
                             generation
                                 .set(ui.tabs.borrow().active().map_or(0, |t| t.selection_serial));
+                            false
                         }
                         1 => ui.apply_selection_preview(),
                         _ => {
                             ui.cancel_selection();
+                            true
                         }
-                    }
-                    if operation == 2
-                        || operation == 1
-                            && ui
-                                .tabs
-                                .borrow()
-                                .active()
-                                .is_none_or(|t| t.selection_preview.is_none())
-                    {
+                    };
+                    if close {
                         if let Some(window) = window.upgrade() {
                             window.close();
                         }
@@ -310,36 +330,21 @@ impl Workspace {
         }
         cancelled
     }
-    pub(super) fn apply_selection_preview(self: &Rc<Self>) {
+    pub(super) fn apply_selection_preview(self: &Rc<Self>) -> bool {
         let weak = Rc::downgrade(self);
         if self.review_redo_branch(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.apply_selection_preview();
             }
         }) {
-            return;
+            return false;
         }
         let result = {
             let mut tabs = self.tabs.borrow_mut();
-            let Some(t) = tabs.active_mut() else { return };
-            let Some(prepared) = t.selection_preview.take() else {
-                return;
+            let Some(t) = tabs.active_mut() else {
+                return false;
             };
-            match Arc::try_unwrap(prepared) {
-                Ok(prepared) => {
-                    t.selection_apply_pending = false;
-                    t.session.as_mut().map(|s| {
-                        s.document
-                            .apply_selection(prepared, &t.selection_cancel)
-                            .map(|_| ())
-                    })
-                }
-                Err(prepared) => {
-                    t.selection_preview = Some(prepared);
-                    t.selection_apply_pending = true;
-                    None
-                }
-            }
+            apply_prepared_selection(t)
         };
         match result {
             Some(Ok(())) => {
@@ -353,15 +358,18 @@ impl Workspace {
                 self.local.borrow_mut().clear_selection_shape();
                 self.schedule_active();
                 self.refresh(true);
+                true
             }
             Some(Err(e)) => {
                 self.message(&format!("Selection was not applied: {e}"));
                 self.schedule_active();
                 self.refresh(false);
+                false
             }
             None => {
                 self.message("Applying after coverage readback finishes…");
                 self.refresh(false);
+                false
             }
         }
     }
@@ -573,5 +581,60 @@ impl Workspace {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn pending_and_failed_selection_apply_never_authorize_continuation() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/rgba16.png");
+        let cancel = CancelToken::default();
+        let Opened::Editable(session) = open(&path, &cancel).unwrap() else {
+            panic!()
+        };
+        let snapshot = session.document.snapshot();
+        let history = session.document.capture_project().unwrap();
+        let scratch = MemoryBlobStore::default();
+        let renderer = Renderer::new(
+            RendererConfig {
+                threads: 1,
+                ..Default::default()
+            },
+            Arc::new(MemoryBlobStore::default()),
+            None,
+        )
+        .unwrap();
+        let prepared = prepare_selection(
+            &snapshot,
+            Request::All.borrowed([2, 1]),
+            &renderer,
+            &scratch,
+            &ResourceLimits::default(),
+            &cancel,
+        )
+        .unwrap();
+        let mut tab = Tab::loading(1, "photo".into(), Some(path));
+        tab.session = Some(session);
+        let preview = Arc::new(prepared);
+        tab.selection_preview = Some(preview.clone());
+        assert!(apply_prepared_selection(&mut tab).is_none());
+        assert!(tab.selection_apply_pending);
+        drop(preview);
+        tab.selection_cancel.cancel();
+        assert!(apply_prepared_selection(&mut tab).unwrap().is_err());
+        assert!(tab.selection_preview.is_some());
+        assert!(!tab.selection_apply_pending);
+        let document = &tab.session.as_ref().unwrap().document;
+        assert_eq!(document.revision(), snapshot.revision);
+        assert_eq!(document.snapshot().state_id, snapshot.state_id);
+        let after = document.capture_project().unwrap();
+        assert_eq!(after.history().len(), history.history().len());
+        assert_eq!(after.cursor(), history.cursor());
+        apply_prepared_selection(&mut tab).unwrap().unwrap();
+        assert!(tab.selection_preview.is_none());
     }
 }

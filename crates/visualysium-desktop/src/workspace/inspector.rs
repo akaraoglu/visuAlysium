@@ -3050,8 +3050,12 @@ impl Workspace {
         connect_local_spin_text(
             &spin,
             move |spin| {
-                weak.upgrade()
-                    .is_some_and(|ui| !ui.redo_prompt.get() && ui.accepts_numeric_input(spin))
+                weak.upgrade().is_some_and(|ui| {
+                    !ui.redo_prompt.get()
+                        && ui.accepts_numeric_input(spin)
+                        && ui.window.visible_dialog().is_none()
+                        && !ui.context_menu.is_open()
+                })
             },
             move |_, from_blur| {
                 if from_blur && source.get() != Some(NumericInput::Spin) {
@@ -3494,6 +3498,12 @@ impl Workspace {
         }
     }
 
+    pub(super) fn commit_pending_numeric(self: &Rc<Self>) -> bool {
+        self.pending_numeric
+            .get()
+            .is_none_or(|pending| self.numeric_finish(pending.target, true))
+    }
+
     pub(super) fn cancel_pending_numeric(self: &Rc<Self>) -> bool {
         let Some(pending) = self.pending_numeric.take() else {
             return false;
@@ -3535,17 +3545,17 @@ impl Workspace {
                 .and_then(|o| editor::parameters(&o.kind).get(parameter).map(|p| p.value)),
         }
     }
-    fn numeric_finish(self: &Rc<Self>, target: NumericTarget, commit: bool) {
+    fn numeric_finish(self: &Rc<Self>, target: NumericTarget, commit: bool) -> bool {
         if self.rebuilding_inspector.get() {
-            return;
+            return false;
         }
         let Some(pending) = PendingNumeric::take(&self.pending_numeric, target) else {
-            return;
+            return false;
         };
         if !commit {
             self.cancel_live_preview_draft(target.tab(), true);
             self.restore_numeric(target);
-            return;
+            return true;
         }
         self.numeric_pending_style(target, false);
         self.live_preview_dirty.set(false);
@@ -3560,7 +3570,7 @@ impl Workspace {
                 drop(tabs);
                 self.message("The editing target changed. Repeat the edit on its current state.");
                 self.rebuild_inspector();
-                return;
+                return false;
             };
             (
                 target.edit(session, pending.value, pending.point_x),
@@ -3568,7 +3578,7 @@ impl Workspace {
             )
         };
         let Some(old) = self.numeric_value(target) else {
-            return;
+            return false;
         };
         let unchanged = match target {
             NumericTarget::Opacity { .. } => (old / 100.) as f32 == (pending.value / 100.) as f32,
@@ -3576,7 +3586,7 @@ impl Workspace {
         };
         if unchanged && pending.point_x.is_none() && !had_live_preview {
             self.restore_numeric(target);
-            return;
+            return true;
         }
         let edit = match edit {
             Ok(edit) => edit,
@@ -3589,7 +3599,7 @@ impl Workspace {
                         widget.add_css_class("error");
                     }
                 }
-                return;
+                return false;
             }
         };
         // Auxiliary settings on a virtual neutral family are local defaults.
@@ -3618,11 +3628,11 @@ impl Workspace {
                         })
                 };
                 if let Some(result) = stored {
-                    if let Err(error) = result {
+                    if let Err(error) = &result {
                         self.message(&error.to_string());
                     }
                     self.rebuild_inspector();
-                    return;
+                    return result.is_ok();
                 }
             }
         }
@@ -3675,6 +3685,7 @@ impl Workspace {
                 self.sync_curve_resets(tab, layer, instance, scope, channel);
             }
         }
+        applied.get()
     }
 }
 pub(super) fn heading(text: &str) -> gtk::Label {

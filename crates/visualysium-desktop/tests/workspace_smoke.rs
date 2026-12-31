@@ -139,7 +139,44 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     app.register(None::<&gio::Cancellable>).unwrap();
     let window = visualysium_desktop::create_window(&app);
     window.present();
-    until(|| window.is_mapped());
+    until(|| window.is_mapped() && window.width() > 0);
+    let named = |name: &str| {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .unwrap()
+    };
+    let header = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("workspace-header"))
+        .unwrap();
+    let actions = named("header-actions").downcast::<gtk::Box>().unwrap();
+    let search = named("search");
+    let menu = named("main-menu").downcast::<gtk::MenuButton>().unwrap();
+    let back = named("workspace-back").downcast::<gtk::Button>().unwrap();
+    assert_eq!(actions.spacing(), 4);
+    assert_eq!(actions.first_child().unwrap(), search);
+    assert_eq!(actions.last_child().unwrap(), menu);
+    assert_eq!(
+        search.tooltip_text().as_deref(),
+        Some("Search actions · Ctrl+K")
+    );
+    assert!(menu.menu_model().is_none() && menu.popover().is_none());
+    assert!(!back.is_visible());
+    assert!(!window.lookup_action("edit-image").unwrap().is_enabled());
+    assert!(descendants(header.upcast_ref())
+        .iter()
+        .all(|w| !w.has_css_class("workspace-modes") && w.widget_name() != "edit-image"));
+    let header_bounds = || {
+        assert_eq!(header.height(), 48);
+        [search.clone(), menu.clone().upcast()].map(|control| {
+            let bounds = control.compute_bounds(&header).unwrap();
+            assert_eq!((bounds.width(), bounds.height()), (32., 32.));
+            (bounds.x(), bounds.width())
+        })
+    };
+    until(|| header.height() > 0 && search.width() > 0);
+    let welcome = header_bounds();
     let film = window.lookup_action("filmstrip").unwrap();
     assert_eq!(film.state().and_then(|state| state.get()), Some(true));
     assert!(!film.is_enabled(), "Welcome has no eligible image set");
@@ -170,6 +207,81 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     )
     .unwrap();
     until(|| canvas.texture().is_some() && status_unedited(&window));
+    assert_eq!(header_bounds(), welcome);
+    assert_eq!(back.tooltip_text().as_deref(), Some("Back to Browse"));
+    assert!(window.lookup_action("edit-image").unwrap().is_enabled());
+    assert!(named("viewer-hint").is_visible());
+    assert!(!descendants(canvas.upcast_ref())
+        .iter()
+        .any(|w| w.is::<gtk::PopoverMenu>()));
+    let show_menu = |command: Option<&str>| {
+        assert!(canvas.grab_focus());
+        let controllers = canvas.observe_controllers();
+        assert!((0..controllers.n_items())
+            .filter_map(|i| controllers
+                .item(i)
+                .and_downcast::<gtk::EventControllerKey>())
+            .any(|keys| keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::Menu, &0u32, &gdk::ModifierType::empty()]
+            )));
+        let popup = named("workspace-context-menu")
+            .downcast::<gtk::PopoverMenu>()
+            .unwrap();
+        assert!(popup.parent().is_some_and(|host| host.is::<gtk::Overlay>()));
+        until(|| popup.is_mapped());
+        assert!(!popup.has_arrow());
+        let model = popup.menu_model().unwrap();
+        if let Some(id) = command {
+            assert!(window.lookup_action(id).unwrap().is_enabled());
+            activate(&window, id);
+        }
+        popup.popdown();
+        until(|| !popup.is_mapped() && popup.menu_model().is_none());
+        if command != Some("quick-rotate-ccw") {
+            assert!(canvas.has_focus());
+        }
+        model
+    };
+    assert_eq!(show_menu(Some("copy-path")).n_items(), 4);
+    assert!(!named("viewer-hint").is_visible());
+    for id in [
+        "quick-rotate-ccw",
+        "quick-rotate-cw",
+        "quick-flip-h",
+        "quick-flip-v",
+        "copy-image",
+        "open-with",
+        "show-in-files",
+        "copy-path",
+    ] {
+        assert!(!window.lookup_action(id).unwrap().is_enabled(), "{id}");
+    }
+    assert!(
+        !window.lookup_action("trash-file").unwrap().is_enabled(),
+        "trash-file stays disabled outside an open context menu"
+    );
+    assert_eq!(status(&window), "Path copied");
+    let copied = glib::MainContext::default()
+        .block_on(window.clipboard().read_text_future())
+        .unwrap()
+        .unwrap();
+    assert_eq!(Path::new(copied.as_str()), file.path().unwrap());
+    menu.popup();
+    until(|| menu.popover().is_some_and(|p| p.is_mapped()));
+    let top = menu.menu_model().unwrap().item_link(0, "section").unwrap();
+    assert_eq!(
+        top.item_attribute_value(0, "action", None).unwrap().str(),
+        Some("win.edit-image")
+    );
+    assert_eq!(
+        top.item_attribute_value(0, "hidden-when", None)
+            .unwrap()
+            .str(),
+        Some("action-disabled")
+    );
+    menu.popdown();
+    until(|| !menu.popover().unwrap().is_mapped());
     let opening = canvas.texture().unwrap();
     let notice = descendants(window.upcast_ref())
         .into_iter()
@@ -205,13 +317,38 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     });
     let label = notice.first_child().and_downcast::<gtk::Label>().unwrap();
     assert!(label.text().is_empty() && label.tooltip_text().is_none());
+    let original_bytes = std::fs::read(&clean).unwrap();
+    show_menu(Some("quick-rotate-ccw"));
+    until(|| {
+        back.action_name().as_deref() == Some("win.viewer")
+            && window.lookup_action("undo").unwrap().is_enabled()
+    });
+    assert_eq!(std::fs::read(&clean).unwrap(), original_bytes);
+    activate(&window, "undo");
+    until(|| !window.lookup_action("undo").unwrap().is_enabled());
+    back.emit_clicked();
+    until(|| back.action_name().as_deref() == Some("win.browser"));
     open(&runtime.join("second-missing-photo.tiff"));
     until(|| notice.is_mapped());
     activate(&window, "browser");
     until(|| !notice.is_mapped() && !canvas.is_mapped());
     assert!(footbar.is_mapped());
+    assert_eq!(header_bounds(), welcome);
+    assert!(!back.is_visible());
+    assert!(!window.lookup_action("edit-image").unwrap().is_enabled());
+    activate(&window, "comparison");
+    until(|| back.is_mapped());
+    assert_eq!(header_bounds(), welcome);
+    assert_eq!(back.action_name().as_deref(), Some("win.browser"));
+    assert!(!window.lookup_action("edit-image").unwrap().is_enabled());
+    assert!(!descendants(window.upcast_ref())
+        .iter()
+        .any(|w| w.widget_name() == "comparison-return"));
+    back.emit_clicked();
+    until(|| !back.is_mapped());
     open(&original_path);
     until(|| canvas.is_mapped() && status_unedited(&window));
+    assert!(!named("viewer-hint").is_visible());
     let opening = canvas.texture().unwrap();
     activate(&window, "actual");
     activate(&window, "pan-right");
@@ -293,10 +430,17 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         !coordinates.is_mapped(),
         "leaving Viewer canvas hides RGB readout"
     );
-    activate(&window, "edit-image");
+    assert!(canvas.grab_focus());
+    let keys = window.observe_controllers();
+    assert!((0..keys.n_items())
+        .filter_map(|i| keys.item(i).and_downcast::<gtk::EventControllerKey>())
+        .any(|key| key.emit_by_name::<bool>(
+            "key-pressed",
+            &[&gdk::Key::e, &0u32, &gdk::ModifierType::empty()]
+        )));
     until(|| {
         descendants(window.upcast_ref()).iter().any(|w| {
-            w.widget_name() == "edit-image"
+            w.widget_name() == "workspace-back"
                 && w.is_mapped()
                 && w.downcast_ref::<gtk::Button>()
                     .is_some_and(|button| button.action_name().as_deref() == Some("win.viewer"))
@@ -320,6 +464,10 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
             .into_iter()
             .any(|w| w.widget_name() == "photo-value-0-0" && w.is_mapped())
     });
+    assert_eq!(header_bounds(), welcome);
+    assert_eq!(back.tooltip_text().as_deref(), Some("Back to Viewer"));
+    assert!(!window.lookup_action("edit-image").unwrap().is_enabled());
+    assert_eq!(show_menu(None).n_items(), 4);
     assert_eq!(canvas.inspection_view().zoom, 1.);
     until(|| window.lookup_action("wipe").unwrap().is_enabled());
     activate(&window, "wipe");
@@ -341,13 +489,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
         opening,
         "committed Core edit must publish a fresh texture"
     );
-    let named = |name: &str| {
-        descendants(window.upcast_ref())
-            .into_iter()
-            .find(|widget| widget.widget_name() == name)
-            .unwrap()
-    };
-    let toggle = named("edit-image").downcast::<gtk::Button>().unwrap();
+    let toggle = back;
     let grip = named("comparison-wipe-grip");
     let before = named("comparison-before-chip");
     let after = named("comparison-after-chip");
@@ -428,7 +570,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     );
     assert!(grip.is_mapped() && before.is_mapped() && after.is_mapped());
     toggle.emit_clicked();
-    until(|| toggle.action_name().as_deref() == Some("win.edit-image"));
+    until(|| toggle.action_name().as_deref() == Some("win.browser"));
     assert!(image_bar.is_mapped());
     assert!(!inspector_pane.is_mapped());
     assert!(!undo.is_mapped() && !redo.is_mapped());
@@ -453,7 +595,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     until(|| {
         canvas.is_mapped()
             && !browser_modes.is_mapped()
-            && toggle.action_name().as_deref() == Some("win.edit-image")
+            && toggle.action_name().as_deref() == Some("win.browser")
             && status(&window).ends_with("Unsaved")
     });
     assert!(canvas.grab_focus());
@@ -472,8 +614,8 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     assert!(!canvas.is_mapped(), "Viewer Escape leaves the canvas");
     until(|| browser_modes.is_mapped());
     activate(&window, "editor");
-    until(|| toggle.is_mapped() && toggle.action_name().as_deref() == Some("win.edit-image"));
-    toggle.emit_clicked();
+    until(|| toggle.is_mapped() && toggle.action_name().as_deref() == Some("win.browser"));
+    activate(&window, "edit-image");
     until(|| toggle.action_name().as_deref() == Some("win.viewer"));
     assert!(!grip.is_mapped() && !before.is_mapped() && !after.is_mapped());
     activate(&window, "wipe");
@@ -490,7 +632,7 @@ fn native_workspace_opens_compares_edits_and_cancels_dirty_close() {
     let search = gtk::Window::list_toplevels()
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-        .find(|w| w.title().as_deref() == Some("Search editor actions"))
+        .find(|w| w.title().as_deref() == Some("Search actions"))
         .unwrap();
     search.close();
     // Quit cancellation retains the actual document and its live canvas.

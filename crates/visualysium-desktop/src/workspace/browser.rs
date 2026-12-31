@@ -1,7 +1,7 @@
 use super::*;
 use crate::browser::{self, Entry, Sort};
 use crate::icons::{self, Icons};
-use crate::worker::{browser_worker as bw, thumbnail_worker as tw};
+use crate::worker::{browser_worker as bw, thumbnail_worker as tw, viewing::FileStamp};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 struct Directory {
@@ -22,6 +22,7 @@ const RAM_THUMB_MAX_SLOTS: usize = 2_048;
 const RAM_THUMB_MAX_BYTES: usize = 224 << 20;
 
 struct Thumbnail {
+    stamp: Option<FileStamp>,
     path: PathBuf,
     size: u64,
     modified: Option<std::time::SystemTime>,
@@ -29,7 +30,12 @@ struct Thumbnail {
     bytes: usize,
     pixels: Result<(gdk::Texture, [u32; 2], String), String>,
 }
-type ThumbnailVariant = (u64, Option<std::time::SystemTime>, Option<u32>);
+type ThumbnailVariant = (
+    u64,
+    Option<std::time::SystemTime>,
+    Option<FileStamp>,
+    Option<u32>,
+);
 type ThumbnailLink = Option<usize>;
 
 #[derive(Default)]
@@ -54,10 +60,12 @@ impl ThumbnailCache {
         if entry.size == browser::UNKNOWN_SIZE && entry.modified.is_none() {
             return variants
                 .iter()
-                .find(|&(&(_, _, cached_edge), _)| cached_edge == edge)
+                .find(|&(&(_, _, _, cached_edge), _)| cached_edge == edge)
                 .map(|(_, &index)| index);
         }
-        variants.get(&(entry.size, entry.modified, edge)).copied()
+        variants
+            .get(&(entry.size, entry.modified, entry.stamp, edge))
+            .copied()
     }
 
     fn get(&self, entry: &Entry, edge: Option<u32>) -> Option<&Thumbnail> {
@@ -79,8 +87,9 @@ impl ThumbnailCache {
             .get(&entry.path)
             .into_iter()
             .flatten()
-            .filter(move |&(&(size, modified, _), _)| {
-                unknown || (size == entry.size && modified == entry.modified)
+            .filter(move |&(&(size, modified, stamp, _), _)| {
+                unknown
+                    || (stamp == entry.stamp && size == entry.size && modified == entry.modified)
             })
             .map(|(_, &index)| self.node(index))
     }
@@ -128,7 +137,12 @@ impl ThumbnailCache {
             .thumbnail;
         self.total_bytes = self.total_bytes.saturating_sub(thumbnail.bytes);
         let variants = self.paths.get_mut(&thumbnail.path).expect("thumbnail path");
-        variants.remove(&(thumbnail.size, thumbnail.modified, thumbnail.edge));
+        variants.remove(&(
+            thumbnail.size,
+            thumbnail.modified,
+            thumbnail.stamp,
+            thumbnail.edge,
+        ));
         if variants.is_empty() {
             self.paths.remove(&thumbnail.path);
         }
@@ -144,7 +158,12 @@ impl ThumbnailCache {
     }
 
     fn insert(&mut self, thumbnail: Thumbnail) {
-        let variant = (thumbnail.size, thumbnail.modified, thumbnail.edge);
+        let variant = (
+            thumbnail.size,
+            thumbnail.modified,
+            thumbnail.stamp,
+            thumbnail.edge,
+        );
         if let Some(&index) = self
             .paths
             .get(&thumbnail.path)
@@ -187,7 +206,7 @@ impl ThumbnailCache {
         }
     }
 }
-pub(super) type FileSignature = (PathBuf, u64, Option<std::time::SystemTime>);
+pub(super) type FileSignature = (PathBuf, Option<FileStamp>);
 pub(super) type PreviewPixels = (gdk::Texture, [u32; 2], String);
 
 #[derive(Default)]
@@ -426,7 +445,7 @@ impl LocationHistory {
 }
 
 fn signature(entry: &Entry) -> FileSignature {
-    (entry.path.clone(), entry.size, entry.modified)
+    (entry.path.clone(), entry.stamp)
 }
 
 fn scroll_ring(
@@ -485,9 +504,9 @@ impl Folder {
             thumbnail.path.parent() != Some(folder)
                 || lookup_entry(entries, &thumbnail.path).is_some_and(|entry| {
                     !entry.directory
-                        && ((entry.size == browser::UNKNOWN_SIZE && entry.modified.is_none())
-                            || (entry.size == thumbnail.size
-                                && entry.modified == thumbnail.modified))
+                        && entry.stamp == thumbnail.stamp
+                        && entry.size == thumbnail.size
+                        && entry.modified == thumbnail.modified
                 })
         });
     }
@@ -495,15 +514,19 @@ impl Folder {
     fn insert_thumbnail(
         &mut self,
         request: &tw::Request,
-        observed: Option<(u64, Option<std::time::SystemTime>)>,
+        observed: Option<FileStamp>,
         pixels: PreviewPixels,
     ) {
-        let (size, modified) = observed.unwrap_or((request.entry.size, request.entry.modified));
+        let stamp = observed.or(request.entry.stamp);
+        let (size, modified) = stamp
+            .map(FileStamp::size_and_modified)
+            .unwrap_or((request.entry.size, request.entry.modified));
         let bytes = (pixels.0.width().max(0) as usize)
             .saturating_mul(pixels.0.height().max(0) as usize)
             .saturating_mul(4);
         self.cache.insert(Thumbnail {
             path: request.entry.path.clone(),
+            stamp,
             size,
             modified,
             edge: request.edge,
@@ -525,18 +548,19 @@ impl Folder {
         true
     }
 
-    fn accepts_thumbnail(
-        &self,
-        request: &tw::Request,
-        observed: Option<(u64, Option<std::time::SystemTime>)>,
-    ) -> bool {
-        let (size, modified) = observed.unwrap_or((request.entry.size, request.entry.modified));
+    fn accepts_thumbnail(&self, request: &tw::Request, observed: Option<FileStamp>) -> bool {
+        let stamp = observed.or(request.entry.stamp);
+        let (size, modified) = stamp
+            .map(FileStamp::size_and_modified)
+            .unwrap_or((request.entry.size, request.entry.modified));
         request.folder == self.published_folder_epoch
             && request.cancel.check().is_ok()
             && lookup_entry(&self.entries, &request.entry.path).is_some_and(|entry| {
                 !entry.directory
                     && ((entry.size == browser::UNKNOWN_SIZE && entry.modified.is_none())
-                        || (entry.size == size && entry.modified == modified))
+                        || (entry.stamp == stamp
+                            && entry.size == size
+                            && entry.modified == modified))
             })
     }
 
@@ -880,6 +904,8 @@ pub(super) struct Browser {
     icon_theme_handler: RefCell<Option<(gtk::IconTheme, glib::SignalHandlerId)>>,
     place_buttons: RefCell<Vec<(PathBuf, gtk::Button)>>,
     custom_favorites: RefCell<Vec<PathBuf>>,
+    favorites: RefCell<HashMap<PathBuf, bool>>,
+    favorites_busy: Cell<bool>,
     nav_toggle: gtk::Button,
     folder_menu: gtk::MenuButton,
     pin_favorite_btn: gtk::Button,
@@ -966,6 +992,7 @@ pub(super) struct Browser {
     pub recent_folder_open: RefCell<Option<(PathBuf, Instant)>>,
     recents: RefCell<Vec<PathBuf>>,
     primary: RefCell<Option<PathBuf>>,
+    reselect: RefCell<Vec<PathBuf>>,
     file_focus: RefCell<Option<(PathBuf, glib::WeakRef<gtk::Widget>)>>,
     file_rows: RefCell<HashMap<usize, glib::WeakRef<gtk::ListItem>>>,
     state: RefCell<Folder>,
@@ -1343,8 +1370,9 @@ impl Browser {
         search.set_size_request(-1, 30);
         search.set_halign(gtk::Align::End);
         search.set_valign(gtk::Align::Center);
-        search.set_placeholder_text(Some("Search"));
-        search.update_property(&[gtk::accessible::Property::Label("Search filenames")]);
+        search.set_placeholder_text(Some("Filter files"));
+        search.set_tooltip_text(Some("Filter files · Ctrl+F"));
+        search.update_property(&[gtk::accessible::Property::Label("Filter files")]);
         location_row.append(&search);
         let location_error = gtk::Label::new(None);
         location_error.add_css_class("error");
@@ -1825,7 +1853,9 @@ impl Browser {
             icons: Rc::default(),
             icon_theme_handler: RefCell::new(None),
             place_buttons: RefCell::default(),
-            custom_favorites: RefCell::new(load_recent_locations(&pinned_favorites_file())),
+            custom_favorites: RefCell::default(),
+            favorites: RefCell::default(),
+            favorites_busy: Cell::new(true),
             nav_toggle,
             folder_menu,
             pin_favorite_btn,
@@ -1917,6 +1947,7 @@ impl Browser {
             recent_folder_open: RefCell::new(None),
             recents: RefCell::new(load_recent_locations(&recent_locations_file())),
             primary: RefCell::new(None),
+            reselect: RefCell::default(),
             file_focus: RefCell::new(None),
             file_rows: RefCell::new(HashMap::new()),
             state: RefCell::new(Folder::default()),
@@ -1935,6 +1966,20 @@ impl Browser {
     pub(super) fn is_scrolling(&self) -> bool {
         self.scroll_state.is_active_at(Instant::now())
     }
+    pub(super) fn listing_identity(
+        &self,
+        paths: &[PathBuf],
+    ) -> (u64, Vec<Option<crate::worker::viewing::FileStamp>>) {
+        let state = self.state.borrow();
+        (
+            state.published_generation,
+            paths
+                .iter()
+                .map(|path| lookup_entry(&state.entries, path).and_then(|e| e.stamp))
+                .collect(),
+        )
+    }
+
     pub fn selected(&self) -> Vec<PathBuf> {
         if self.listing_hidden.get() {
             return Vec::new();
@@ -1984,7 +2029,7 @@ impl Browser {
             .filter(|entry| browser::image_candidate(entry))
             .map(|entry| entry.path.clone())
     }
-    fn preview_entry(&self) -> Option<std::sync::Arc<Entry>> {
+    pub(super) fn preview_entry(&self) -> Option<std::sync::Arc<Entry>> {
         if self.listing_hidden.get() || self.selection.selection().size() != 1 {
             return None;
         }
@@ -2116,6 +2161,14 @@ impl Browser {
         parts.join(" · ")
     }
 
+    pub(super) fn folder_title(&self) -> String {
+        self.state
+            .borrow()
+            .path
+            .as_deref()
+            .map_or_else(|| "Browse".into(), path_leaf_name)
+    }
+
     pub(super) fn viewer_position(&self, path: &std::path::Path) -> Option<(usize, usize)> {
         let state = self.state.borrow();
         let snapshot = state.snapshot.as_ref()?;
@@ -2170,6 +2223,10 @@ impl Browser {
             false
         }
     }
+    pub(super) fn current_folder(&self) -> Option<PathBuf> {
+        self.state.borrow().path.clone()
+    }
+
     pub(super) fn has_open_menu(&self) -> bool {
         [&self.sort_menu, &self.folder_menu]
             .into_iter()
@@ -2380,37 +2437,22 @@ impl Browser {
         }
         let index = *state.snapshot.as_ref()?.positions.get(path)?;
         let entry = state.visible.get(index as usize)?;
-        let metadata = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-        let live_len = metadata.len();
-        let live_modified = metadata.modified().ok()?;
-        let stamp = viewing::FileStamp::from(metadata);
-        let key = if let Some(modified) = entry.modified {
-            if !stamp.matches_listing(entry.size, Some(modified)) {
-                return None;
-            }
-            signature(entry)
-        } else if entry.size == browser::UNKNOWN_SIZE {
-            (entry.path.clone(), live_len, Some(live_modified))
-        } else {
+        let stamp = FileStamp::read(path)?;
+        if entry.stamp.is_some_and(|listed| listed != stamp) {
             return None;
-        };
+        }
+        let key = (entry.path.clone(), Some(stamp));
         let decode = self.preview_decode.borrow();
         let pixels = decode
             .pixels
             .as_ref()
-            .filter(|(cached, _)| *cached == key || *cached == signature(entry))
+            .filter(|(cached, _)| *cached == key)
             .map(|(_, pixels)| pixels)
             .or_else(|| {
                 state
                     .cache
                     .variants(entry)
-                    .filter(|node| {
-                        node.thumbnail
-                            .modified
-                            .is_some_and(|m| stamp.matches_listing(node.thumbnail.size, Some(m)))
-                            || (node.thumbnail.size == browser::UNKNOWN_SIZE
-                                && node.thumbnail.modified.is_none())
-                    })
+                    .filter(|node| node.thumbnail.stamp == Some(stamp))
                     .filter_map(|node| node.thumbnail.pixels.as_ref().ok())
                     .max_by_key(|pixels| pixels.0.width().max(pixels.0.height()))
             })?;
@@ -2507,17 +2549,55 @@ impl Workspace {
     }
 
     fn populate_places(self: &Rc<Self>) {
-        clear_box(&self.browser.places);
-        self.browser.place_buttons.borrow_mut().clear();
-        let builtins = Self::builtin_favorite_entries();
-        let builtin_norms: Vec<PathBuf> = builtins
-            .iter()
-            .map(|(_, p, _)| p.canonicalize().unwrap_or_else(|_| p.clone()))
-            .collect();
-        for (label, path, icons) in builtins {
-            self.append_favorite_button(label, &path, icons, false);
-        }
-        let custom = self.browser.custom_favorites.borrow().clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(|| {
+                let builtins = Self::builtin_favorite_entries();
+                let mut favorites = HashMap::new();
+                for (_, path, _) in &builtins {
+                    favorites.insert(path.clone(), false);
+                    if let Ok(normalized) = path.canonicalize() {
+                        favorites.insert(normalized, false);
+                    }
+                }
+                let mut custom = Vec::new();
+                let mut missing = HashSet::new();
+                for path in load_locations(&pinned_favorites_file(), true) {
+                    let normalized = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if favorites.contains_key(&normalized) {
+                        continue;
+                    }
+                    if !path.is_dir() {
+                        missing.insert(normalized.clone());
+                    }
+                    favorites.insert(path, true);
+                    favorites.insert(normalized.clone(), true);
+                    custom.push(normalized);
+                }
+                (builtins, favorites, custom, missing)
+            })
+            .await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.browser.favorites_busy.set(false);
+            let Ok((builtins, favorites, custom, missing)) = result else {
+                ui.message("Favorites couldn’t be loaded.");
+                return;
+            };
+            ui.browser.favorites.replace(favorites);
+            clear_box(&ui.browser.places);
+            ui.browser.place_buttons.borrow_mut().clear();
+            for (label, path, icons) in builtins {
+                ui.append_favorite_button(label, &path, icons, false);
+            }
+            ui.append_custom_places(&custom, &missing);
+            ui.browser.custom_favorites.replace(custom);
+            ui.refresh_folder_menu();
+        });
+    }
+
+    fn append_custom_places(self: &Rc<Self>, custom: &[PathBuf], missing: &HashSet<PathBuf>) {
         let custom_names: Vec<String> = custom
             .iter()
             .map(|p| {
@@ -2527,10 +2607,6 @@ impl Workspace {
             })
             .collect();
         for (index, path) in custom.iter().enumerate() {
-            let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if builtin_norms.iter().any(|b| b == &norm) {
-                continue;
-            }
             let base = &custom_names[index];
             let dup = custom_names
                 .iter()
@@ -2549,12 +2625,12 @@ impl Workspace {
             } else {
                 base.clone()
             };
-            let icons: &[&str] = if path.is_dir() {
+            let icons: &[&str] = if !missing.contains(path) {
                 &["folder-symbolic"]
             } else {
                 &["dialog-warning-symbolic", "folder-symbolic"]
             };
-            self.append_favorite_button(&label, path, icons, true);
+            self.append_favorite_button(&label, path, icons, missing.contains(path));
         }
         let current = {
             let state = self.browser.state.borrow();
@@ -2568,12 +2644,12 @@ impl Workspace {
         label: &str,
         path: &std::path::Path,
         icons: &'static [&'static str],
-        custom: bool,
+        missing: bool,
     ) {
         let button = gtk::Button::new();
         button.add_css_class("flat");
         button.add_css_class("favorite-row");
-        if custom && !path.is_dir() {
+        if missing {
             button.add_css_class("favorite-missing");
         }
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -2596,38 +2672,6 @@ impl Workspace {
                 ui.open_folder(destination.clone());
             }
         });
-        if custom {
-            let remove_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            remove_box.add_css_class("folder-menu-popover");
-            let remove_btn = folder_menu_row("Remove from Favorites", None);
-            remove_box.append(&remove_btn);
-            let ctx = gtk::Popover::new();
-            ctx.set_autohide(true);
-            ctx.set_has_arrow(false);
-            ctx.set_parent(&button);
-            ctx.set_child(Some(&remove_box));
-            let weak = Rc::downgrade(self);
-            let target = path.to_path_buf();
-            let pop = ctx.downgrade();
-            remove_btn.connect_clicked(move |_| {
-                if let Some(pop) = pop.upgrade() {
-                    pop.popdown();
-                }
-                if let Some(ui) = weak.upgrade() {
-                    ui.remove_custom_favorite(&target);
-                }
-            });
-            let right_click = gtk::GestureClick::new();
-            right_click.set_button(3);
-            let pop = ctx.downgrade();
-            right_click.connect_pressed(move |_, _, x, y| {
-                if let Some(pop) = pop.upgrade() {
-                    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-                    pop.popup();
-                }
-            });
-            button.add_controller(right_click);
-        }
         self.browser.places.append(&button);
         self.browser
             .place_buttons
@@ -2644,21 +2688,11 @@ impl Workspace {
             btn.set_sensitive(false);
             return;
         };
-        let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let is_builtin = Self::builtin_favorite_entries()
-            .iter()
-            .any(|(_, p, _)| p.canonicalize().unwrap_or_else(|_| p.clone()) == norm);
-        if is_builtin {
+        let Some(is_custom) = self.favorite_state(&path) else {
             btn.set_label("Already in Favorites");
             btn.set_sensitive(false);
             return;
-        }
-        let is_custom = self
-            .browser
-            .custom_favorites
-            .borrow()
-            .iter()
-            .any(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == norm);
+        };
         btn.set_label(if is_custom {
             "Remove from Favorites"
         } else {
@@ -2671,46 +2705,53 @@ impl Workspace {
         let Some(path) = self.browser.state.borrow().path.clone() else {
             return;
         };
-        let norm = path.canonicalize().unwrap_or(path);
-        let prior = self.browser.custom_favorites.borrow().clone();
-        let mut updated = prior.clone();
-        let removed = if let Some(pos) = updated
-            .iter()
-            .position(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == norm)
-        {
-            updated.remove(pos);
-            true
-        } else {
-            updated.push(norm.clone());
-            false
-        };
-        if !save_recent_locations(&pinned_favorites_file(), &updated) {
-            self.browser.custom_favorites.replace(prior);
-            self.message("Favorites couldn’t be saved.");
-            return;
-        }
-        self.browser.custom_favorites.replace(updated);
-        self.populate_places();
-        self.message(if removed {
-            "Removed folder from Favorites."
-        } else {
-            "Pinned folder to Favorites."
-        });
+        self.toggle_folder_favorite(path);
     }
 
-    fn remove_custom_favorite(self: &Rc<Self>, path: &std::path::Path) {
-        let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let prior = self.browser.custom_favorites.borrow().clone();
-        let mut updated = prior.clone();
-        updated.retain(|p| p != path && p.canonicalize().unwrap_or_else(|_| p.clone()) != norm);
-        if !save_recent_locations(&pinned_favorites_file(), &updated) {
-            self.browser.custom_favorites.replace(prior);
-            self.message("Favorites couldn’t be saved.");
-            return;
+    pub(super) fn favorite_state(&self, path: &std::path::Path) -> Option<bool> {
+        if self.browser.favorites_busy.get() {
+            return None;
         }
-        self.browser.custom_favorites.replace(updated);
-        self.populate_places();
-        self.message("Removed folder from Favorites.");
+        match self.browser.favorites.borrow().get(path) {
+            Some(false) => None, // Built-in location
+            Some(true) => Some(true),
+            None => Some(false),
+        }
+    }
+
+    pub(super) fn toggle_folder_favorite(self: &Rc<Self>, path: PathBuf) {
+        let Some(removed) = self.favorite_state(&path) else {
+            return;
+        };
+        self.browser.favorites_busy.set(true);
+        let mut updated = self.browser.custom_favorites.borrow().clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let saved = gio::spawn_blocking(move || {
+                let normalized = path.canonicalize().unwrap_or(path);
+                if removed {
+                    updated.retain(|p| p != &normalized);
+                } else if !updated.contains(&normalized) {
+                    updated.push(normalized);
+                }
+                save_recent_locations(&pinned_favorites_file(), &updated)
+            })
+            .await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            if !matches!(saved, Ok(true)) {
+                ui.browser.favorites_busy.set(false);
+                ui.message("Favorites couldn’t be saved.");
+                return;
+            }
+            ui.populate_places();
+            ui.message(if removed {
+                "Removed folder from Favorites."
+            } else {
+                "Pinned folder to Favorites."
+            });
+        });
     }
 
     fn sync_folder_tree(&self) {
@@ -3141,7 +3182,209 @@ impl Workspace {
         }
     }
 
+    fn browser_context_request(
+        self: &Rc<Self>,
+        root: &gtk::Widget,
+        point: Option<(f64, f64)>,
+    ) -> bool {
+        use context_menu::TargetKind;
+        if self.context_menu.is_open() || self.replacement_in_progress() {
+            return false;
+        }
+        let picked = match point {
+            Some((x, y)) => root.pick(x, y, gtk::PickFlags::DEFAULT),
+            None => gtk::prelude::GtkWindowExt::focus(&self.window),
+        };
+        let hit = |w: &gtk::Widget| picked.as_ref().is_some_and(|p| p == w || p.is_ancestor(w));
+        let show = |anchor: &gtk::Widget, kind, path| {
+            let local = point.and_then(|(x, y)| {
+                root.compute_point(anchor, &gtk::graphene::Point::new(x as f32, y as f32))
+                    .map(|p| (f64::from(p.x()), f64::from(p.y())))
+            });
+            self.show_file_menu(anchor, local, kind, path)
+        };
+        if root == self.browser.places.upcast_ref::<gtk::Widget>() {
+            let button = self
+                .browser
+                .place_buttons
+                .borrow()
+                .iter()
+                .find(|(_, b)| hit(b.upcast_ref()))
+                .cloned();
+            return button.is_some_and(|(path, button)| {
+                show(button.upcast_ref(), TargetKind::Folder, Some(path))
+            });
+        }
+        let tree = root == self.browser.tree_scroll.upcast_ref::<gtk::Widget>();
+        let film = root == self.browser.filmstrip.upcast_ref::<gtk::Widget>();
+        let fallback = if point.is_none()
+            && picked
+                .as_ref()
+                .is_some_and(|p| p == self.browser.files_view())
+        {
+            self.selected_browser_activation_index()
+        } else {
+            None
+        };
+        let items = if tree {
+            self.browser
+                .tree_rows
+                .borrow()
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect()
+        } else {
+            self.browser
+                .bound_tiles()
+                .into_iter()
+                .chain(self.browser.bound_rows())
+                .collect::<Vec<_>>()
+        };
+        for item in items {
+            let Some(child) = item
+                .child()
+                .filter(|c| c.is_mapped() && c.has_css_class("film-tile") == film)
+            else {
+                continue;
+            };
+            if fallback != Some(item.position()) && !child.parent().is_some_and(|w| hit(&w)) {
+                continue;
+            }
+            if tree {
+                let Some(object) = item
+                    .item()
+                    .and_downcast::<gtk::TreeListRow>()
+                    .and_then(|r| r.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return false;
+                };
+                let path = object.borrow::<Directory>().path.clone();
+                return show(&child, TargetKind::Folder, Some(path));
+            }
+            let Some(entry) = self.browser.item_entry(&item) else {
+                return false;
+            };
+            if film {
+                return show(&child, TargetKind::Film, Some(entry.path.clone()));
+            }
+            if self.browser.listing_hidden.get() {
+                return false;
+            }
+            let position = item.position();
+            if !self.browser.selection.is_selected(position) {
+                self.browser.primary.replace(Some(entry.path.clone()));
+                self.browser.selection.select_item(position, true);
+                self.browser.page_anchor.set(Some(position));
+                self.browser.browse_cursor.set(Some(position));
+            }
+            let selected = self.browser.selection.selection();
+            let state = self.browser.state.borrow();
+            let entries = (0..selected.size())
+                .filter_map(|i| state.visible.get(selected.nth(i as u32) as usize));
+            let kind = TargetKind::browse(
+                browser::image_candidate(&entry),
+                entry.directory,
+                entries.map(|e| (browser::image_candidate(e), e.directory)),
+            );
+            drop(state);
+            return show(&child, kind, Some(entry.path.clone()));
+        }
+        !tree
+            && !film
+            && show(
+                root,
+                TargetKind::Background,
+                self.browser.state.borrow().path.clone(),
+            )
+    }
+
+    pub(super) fn browser_menu_state(&self) -> (usize, usize, bool) {
+        let sort = self.browser.sorting.get();
+        (
+            self.browser.show.selected() as usize,
+            sort.criterion,
+            sort.descending,
+        )
+    }
+
+    pub(super) fn browser_menu_change(self: &Rc<Self>, view: bool, index: usize) {
+        if view {
+            self.browser.show.set_selected(index as u32);
+        } else if self
+            .browser
+            .set_sorting(self.browser.sorting.get().commit(index))
+        {
+            self.filter_browser();
+        }
+    }
+
+    pub(super) fn files_changed(self: &Rc<Self>, removed: &[PathBuf], select: Vec<PathBuf>) {
+        let mut state = self.browser.state.borrow_mut();
+        for path in removed {
+            if let Some((_, cancel, _)) = state.thumb_pending.remove(path) {
+                cancel.cancel();
+            }
+        }
+        state.cache.retain(|t| !removed.contains(&t.path));
+        let mut preview = self.browser.preview_decode.borrow_mut();
+        if preview
+            .target
+            .as_ref()
+            .is_some_and(|((p, ..), _)| removed.contains(p))
+        {
+            if let Some((_, cancel)) = preview.active.take() {
+                cancel.cancel();
+            }
+            *preview = PreviewDecode::default();
+        }
+        drop(preview);
+        if (state.requested.is_none() || state.requested == state.path)
+            && removed
+                .iter()
+                .chain(&select)
+                .any(|p| p.parent() == state.path.as_deref())
+        {
+            drop(state);
+            if let Some(name) = select.first().and_then(|p| p.file_name()) {
+                let query = self.browser.search.text().to_lowercase();
+                if !name.to_string_lossy().to_lowercase().contains(&query) {
+                    self.browser.changing.set(true);
+                    self.browser.search.set_text("");
+                    self.browser.changing.set(false);
+                }
+            }
+            self.browser.reselect.replace(select);
+            self.request_browser_view(true);
+        }
+    }
+
+    pub(super) fn trash_neighbor(
+        &self,
+        path: &std::path::Path,
+        paths: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let state = self.browser.state.borrow();
+        let at = state.visible.iter().position(|e| e.path == path)?;
+        state.visible[at + 1..]
+            .iter()
+            .chain(state.visible[..at].iter().rev())
+            .find(|e| browser::image_candidate(e) && !paths.contains(&e.path))
+            .map(|e| e.path.clone())
+    }
+
     pub(super) fn connect_browser(self: &Rc<Self>) {
+        for root in [
+            self.browser.scroll.upcast_ref::<gtk::Widget>(),
+            self.browser.empty.upcast_ref(),
+            self.browser.tree_scroll.upcast_ref(),
+            self.browser.places.upcast_ref(),
+            self.browser.filmstrip.upcast_ref(),
+        ] {
+            self.install_context_request(root, true, |ui, root, point| {
+                ui.browser_context_request(root, point)
+            });
+        }
         let weak = Rc::downgrade(self);
         let last = Cell::new(None);
         observe_layout(&self.window, move |_| {
@@ -3202,7 +3445,7 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         self.window.connect_focus_widget_notify(move |window| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.is_browser() {
+                if !ui.is_browser() || ui.context_menu.is_open() {
                     return;
                 }
                 let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else {
@@ -3585,10 +3828,6 @@ impl Workspace {
             let norm = normalize_nav_key(key);
             let mods = modifiers & gtk::accelerator_get_default_mod_mask();
             if let Some(ui) = weak.upgrade() {
-                if mods.is_empty() && matches!(key, gdk::Key::p | gdk::Key::P) {
-                    ui.compare_selected();
-                    return glib::Propagation::Stop;
-                }
                 let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 if (mods - gdk::ModifierType::SHIFT_MASK).is_empty()
                     && matches!(
@@ -3839,6 +4078,20 @@ impl Workspace {
             glib::Propagation::Proceed
         });
         self.browser.metadata_preview.add_controller(keys);
+        self.install_context_request(
+            self.browser.metadata_preview.upcast_ref(),
+            true,
+            |ui, anchor, point| {
+                ui.browser.activatable_preview().is_some_and(|entry| {
+                    ui.show_file_menu(
+                        anchor,
+                        point,
+                        context_menu::TargetKind::Photo,
+                        Some(entry.path.clone()),
+                    )
+                })
+            },
+        );
         let click = gtk::GestureClick::new();
         let weak = Rc::downgrade(self);
         click.connect_released(move |_, presses, _, _| {
@@ -4175,10 +4428,14 @@ impl Workspace {
                 ui.expand_directory(&row);
             }
         });
+        let weak = Rc::downgrade(self);
         factory.connect_unbind(move |_, object| {
             let item = object
                 .downcast_ref::<gtk::ListItem>()
                 .expect("tree list item");
+            if let Some(ui) = weak.upgrade() {
+                ui.context_menu.unbind(item);
+            }
             if let Some((row, handler)) = expanded_handlers
                 .borrow_mut()
                 .remove(&(item.as_ptr() as usize))
@@ -4333,6 +4590,7 @@ impl Workspace {
         factory.connect_unbind(move |_, object| {
             if let Some(ui) = weak.upgrade() {
                 let item = object.downcast_ref::<gtk::ListItem>().expect("tile item");
+                ui.context_menu.unbind(item);
                 ui.browser
                     .tiles
                     .borrow_mut()
@@ -4424,6 +4682,7 @@ impl Workspace {
         factory.connect_unbind(move |_, object| {
             if let Some(ui) = weak.upgrade() {
                 let item = object.downcast_ref::<gtk::ListItem>().expect("file row");
+                ui.context_menu.unbind(item);
                 let key = item.as_ptr() as usize;
                 ui.browser.tiles.borrow_mut().remove(&key);
                 ui.browser.file_rows.borrow_mut().remove(&key);
@@ -4438,6 +4697,16 @@ impl Workspace {
 
     fn set_mode_at(self: &Rc<Self>, name: &str, folder: Option<PathBuf>) {
         let previous = self.active_page();
+        if name == "editor" && !self.viewer.get() && self.active_move_reserved() {
+            self.message("Wait for the file move to finish.");
+            return;
+        }
+        if previous == "editor" && name != "editor" && self.transition_blocked() {
+            return;
+        }
+        if name != "browser" {
+            self.back_forward_mode.set(None);
+        }
         if name != "editor" {
             self.browser.recent_folder_open.take();
         }
@@ -4502,30 +4771,6 @@ impl Workspace {
             self.sync_filmstrip_deferred();
         } else {
             self.sync_filmstrip();
-        }
-        let active_pill = if name == "compare" { "editor" } else { name };
-        for (id, button) in self.buttons.borrow().iter() {
-            if ["browser", "editor", "comparison"].contains(&id.as_str()) {
-                let pressed = id == active_pill;
-                if pressed {
-                    button.add_css_class("active");
-                } else {
-                    button.remove_css_class("active");
-                }
-                button.remove_css_class("suggested-action");
-                if id == "editor" {
-                    button.set_label(if name == "compare" || self.viewer.get() {
-                        "Viewer"
-                    } else {
-                        "Editing"
-                    });
-                }
-                button.update_state(&[gtk::accessible::State::Pressed(if pressed {
-                    gtk::AccessibleTristate::True
-                } else {
-                    gtk::AccessibleTristate::False
-                })]);
-            }
         }
         self.comparison_reset_interaction();
         match name {
@@ -5105,7 +5350,8 @@ impl Workspace {
                             Ok((frame, dims, description)) => {
                                 let pixels = (frame.texture().upcast(), dims, description);
                                 state.insert_thumbnail(&request, observed, pixels.clone());
-                                preview.pixels = Some((signature(&request.entry), pixels));
+                                preview.pixels =
+                                    Some(((request.entry.path.clone(), observed), pixels));
                             }
                             Err(error)
                                 if error == tw::UI_FULL
@@ -5257,10 +5503,9 @@ impl Workspace {
                 state.from_location_entry = false;
                 state.message.clear();
             }
-            if self.browser.show.selected() != 0 {
-                self.paint_tiles();
-            }
+            self.paint_tiles();
             self.browser_metadata();
+            self.update_actions();
             self.update_status();
             return;
         }
@@ -5321,6 +5566,21 @@ impl Workspace {
             }
         }
         drop(history);
+        let reselect = self.browser.reselect.take();
+        let mut indices = reselect
+            .iter()
+            .filter_map(|path| snapshot.positions.get(path).map(|&at| (path, at)));
+        if let Some((path, at)) = indices.next() {
+            bits.remove_all();
+            bits.add(at);
+            for (_, other) in indices {
+                bits.add(other);
+            }
+            anchor = Some(path.clone());
+            self.browser.primary.replace(Some(path.clone()));
+            self.browser.browse_cursor.set(Some(at));
+            self.browser.page_anchor.set(Some(at));
+        }
         let film_anchor = self.browser_scroll_anchor(true);
         let scroll = self.browser.scroll.vadjustment().value();
         let film_scroll = self.browser.filmstrip.hadjustment().value();
@@ -7092,7 +7352,7 @@ impl Workspace {
                     .is_none_or(|(cached, (texture, ..))| {
                         cached != &identity || texture != &pixels.0
                     });
-                decode.pixels = Some((identity, pixels.clone()));
+                decode.pixels = Some(((identity.0, thumb.stamp), pixels.clone()));
                 if changed {
                     self.browser.metadata_preview.set_paintable(Some(&pixels.0));
                 }
@@ -7298,6 +7558,7 @@ impl Workspace {
         let (size, modified) = stamp.size_and_modified();
         let mut state = self.browser.state.borrow_mut();
         let entry = Entry {
+            stamp: Some(stamp),
             path: path.to_path_buf(),
             name: path
                 .file_name()
@@ -7323,6 +7584,7 @@ impl Workspace {
             .saturating_mul(4);
         state.cache.insert(Thumbnail {
             path: path.to_path_buf(),
+            stamp: Some(stamp),
             size,
             modified,
             edge: None,
@@ -7675,6 +7937,10 @@ fn pinned_favorites_file() -> PathBuf {
 }
 
 fn load_recent_locations(file: &std::path::Path) -> Vec<PathBuf> {
+    load_locations(file, false)
+}
+
+fn load_locations(file: &std::path::Path, favorites: bool) -> Vec<PathBuf> {
     use std::io::Read;
     let mut text = String::new();
     if std::fs::File::open(file)
@@ -7724,11 +7990,12 @@ fn load_recent_locations(file: &std::path::Path) -> Vec<PathBuf> {
                 .path()
                 .filter(|path| path.is_absolute())
             {
-                let keep = match path.metadata() {
-                    Ok(metadata) => metadata.is_dir() || metadata.is_file(),
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                };
-                if keep && paths.len() < 8 && !paths.contains(&path) {
+                let keep = favorites
+                    || match path.metadata() {
+                        Ok(metadata) => metadata.is_dir() || metadata.is_file(),
+                        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                    };
+                if keep && (favorites || paths.len() < 8) && !paths.contains(&path) {
                     paths.push(path);
                 }
             }
@@ -7760,6 +8027,181 @@ fn save_recent_locations(file: &std::path::Path, paths: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and XDG directories"]
+    fn context_menu_native_smoke() {
+        fn until(label: &str, ready: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !ready() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "timed out waiting for {label}"
+                );
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        adw::init().unwrap();
+        let app = crate::app::application();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = build_workspace(&app, None);
+        assert!(!ui.context_menu.is_open());
+        ui.window.present();
+        let dir = std::env::temp_dir().join(format!("visualysium-menu-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../visualysium-formats/tests/data/common-raster/rgba16.png");
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::copy(&fixture, dir.join(name)).unwrap();
+        }
+        ui.open_folder(dir.clone());
+        let b = &ui.browser;
+        let tile = |at, film| {
+            b.bound_tiles()
+                .into_iter()
+                .find(|i| {
+                    i.position() == at
+                        && i.child().is_some_and(|w| {
+                            w.is_mapped() && w.width() > 0 && w.has_css_class("film-tile") == film
+                        })
+                })
+                .and_then(|i| i.child())
+        };
+        let request = |at, film| {
+            until("allocated thumbnail", || tile(at, film).is_some());
+            let child = tile(at, film).unwrap();
+            let root = if film { &b.filmstrip } else { &b.scroll };
+            let rect = child.compute_bounds(root).unwrap();
+            let xy = (
+                (rect.x() + rect.width() / 2.) as f64,
+                (rect.y() + rect.height() / 2.) as f64,
+            );
+            assert!(ui.browser_context_request(root.upcast_ref(), Some(xy)));
+            assert!(ui.context_menu.is_open());
+        };
+        until("folder", || b.selection.n_items() == 3);
+        b.selection.select_range(0, 2, true);
+        b.page_anchor.set(Some(0));
+        let before = b.selected();
+        request(1, false);
+        assert_eq!(b.selected(), before);
+        assert_eq!(b.page_anchor.get(), Some(0));
+        let action = |name| ui.window.lookup_action(name).unwrap();
+        assert!(action("compare-selected").is_enabled());
+        ui.context_menu.clear();
+        request(2, false);
+        assert_eq!(b.selected(), [dir.join("c.png")]);
+        until("rename", || action("rename-file").is_enabled());
+        action("rename-file").activate(None);
+        ui.context_menu.clear();
+        let prompt = |name: &str| {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .find(|w| w.widget_name() == name && w.is_visible())
+                .unwrap()
+                .downcast::<adw::MessageDialog>()
+                .unwrap()
+        };
+        let rename = prompt("rename-prompt");
+        let entry = rename
+            .extra_child()
+            .unwrap()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        assert_eq!(entry.selection_bounds(), Some((0, 1)));
+        entry.set_text("renamed.png");
+        rename.response("rename");
+        rename.close();
+        until("rename closed", || !rename.is_visible());
+        until("renamed selection", || {
+            b.selected() == [dir.join("renamed.png")]
+        });
+        request(2, false);
+        until("copy ready", || action("copy-image").is_enabled());
+        action("copy-image").activate(None);
+        ui.context_menu.clear();
+        until("clipboard", || {
+            ui.window
+                .clipboard()
+                .formats()
+                .contains_type(gdk::Texture::static_type())
+        });
+        request(2, false);
+        until("trash", || action("trash-file").is_enabled());
+        action("trash-file").activate(None);
+        ui.context_menu.clear();
+        let trash = prompt("trash-prompt");
+        assert_eq!(trash.default_response().as_deref(), Some("cancel"));
+        trash.response("cancel");
+        trash.close();
+        until("trash closed", || !trash.is_visible());
+        assert!(dir.join("renamed.png").is_file());
+        let paths = vec![
+            dir.join("a.png"),
+            dir.join("b.png"),
+            dir.join("renamed.png"),
+        ];
+        b.filmstrip_requested.set(true);
+        ui.compare_paths(paths.clone(), "browser");
+        until("comparison filmstrip", || {
+            ui.film_selected_paths().len() == 3
+        });
+        let selected = ui.film_selected_paths();
+        request(1, true);
+        assert!(tile(1, true).unwrap().has_css_class("context-focus"));
+        assert_eq!(ui.film_selected_paths(), selected);
+        assert_eq!(ui.comparison_member_paths(), paths);
+        assert!(ui.is_compare());
+        ui.context_menu.clear();
+        assert!(!tile(1, true).unwrap().has_css_class("context-focus"));
+        assert!(ui.show_pane_menu(1, None));
+        until("pane command ready", || action("remove-pane").is_enabled());
+        action("remove-pane").activate(None);
+        ui.context_menu.clear();
+        assert_eq!(
+            ui.comparison_member_paths(),
+            [paths[0].clone(), paths[2].clone()]
+        );
+        ui.set_mode("browser");
+        request(0, false);
+        assert!(!action("rename-file").is_enabled());
+        assert!(!action("trash-file").is_enabled());
+        ui.context_menu.clear();
+
+        let batch_dir = dir.join("batch");
+        std::fs::create_dir(&batch_dir).unwrap();
+        let batch = ["first.png", "second.png", "third.png"].map(|name| batch_dir.join(name));
+        for path in &batch {
+            std::fs::copy(&fixture, path).unwrap();
+        }
+        let data_home = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        assert!(data_home.starts_with(std::env::temp_dir()));
+        ui.open_folder(batch_dir);
+        until("batch file identities", || {
+            b.listing_identity(&batch).1.iter().all(Option::is_some)
+        });
+        b.selection.select_range(0, 3, true);
+        assert_eq!(b.selected(), batch);
+        request(1, false);
+        until("batch Trash", || action("trash-file").is_enabled());
+        action("trash-file").activate(None);
+        ui.context_menu.clear();
+        std::fs::write(&batch[1], b"changed").unwrap();
+        prompt("trash-prompt").response("trash");
+        until("survivors selected", || b.selected() == batch[1..]);
+        let summary = prompt("trash-failure");
+        assert!(summary.body().contains("1 failed, 1 unattempted"));
+        assert!(!batch[0].exists());
+        assert_eq!(std::fs::read(&batch[1]).unwrap(), b"changed");
+        assert!(batch[2].is_file());
+        summary.response("retry");
+        let retry = prompt("trash-prompt");
+        assert_eq!(retry.body(), "second.png\nthird.png");
+        retry.response("cancel");
+        ui.window.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn preview_edge_fits_orientation_buckets_and_caps() {
@@ -7917,8 +8359,17 @@ mod tests {
         let file = root.join("recent_locations.json");
         assert!(save_recent_locations(
             &file,
-            &[first.clone(), missing, second.clone(), first.clone()]
+            &[
+                first.clone(),
+                missing.clone(),
+                second.clone(),
+                first.clone()
+            ]
         ));
+        assert_eq!(
+            load_locations(&file, true),
+            [first.clone(), missing, second.clone()]
+        );
         assert_eq!(load_recent_locations(&file), [first, second]);
         std::fs::write(&file, "{\"version\": 9, \"locations\": []}").unwrap();
         assert!(load_recent_locations(&file).is_empty());
@@ -7927,6 +8378,7 @@ mod tests {
     #[test]
     fn thumbnail_completion_survives_view_churn_but_not_identity_changes() {
         let entry = std::sync::Arc::new(Entry {
+            stamp: None,
             path: "image.png".into(),
             name: "image.png".into(),
             kind: "PNG".into(),
@@ -8108,9 +8560,68 @@ mod tests {
         }
         assert_eq!(children.n_items(), 0);
     }
+    #[cfg(unix)]
+    #[test]
+    fn refresh_drops_same_size_same_mtime_replacement_thumbnails_and_preview() {
+        let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("photo.png");
+        let other = dir.join("replacement");
+        std::fs::write(&path, b"first").unwrap();
+        let list = || {
+            std::sync::Arc::new(
+                browser::list(&dir, &CancelToken::default())
+                    .unwrap()
+                    .pop()
+                    .unwrap(),
+            )
+        };
+        let original = list();
+        let mut state = Folder::default();
+        for edge in [None, Some(512)] {
+            state.cache.insert(Thumbnail {
+                path: path.clone(),
+                stamp: original.stamp,
+                size: original.size,
+                modified: original.modified,
+                edge,
+                bytes: 0,
+                pixels: Err("cached".into()),
+            });
+        }
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::File::open(&other)
+            .unwrap()
+            .set_modified(original.modified.unwrap())
+            .unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let refreshed = list();
+        assert_eq!(
+            (original.size, original.modified),
+            (refreshed.size, refreshed.modified)
+        );
+        assert_ne!(signature(&original), signature(&refreshed));
+        assert!(state.cache.get(&refreshed, None).is_none());
+        assert_eq!(state.cache.variants(&refreshed).count(), 0);
+        state.retain_thumbnails(std::slice::from_ref(&refreshed), &dir);
+        assert!(state.cache.paths.is_empty());
+        state.entries = std::sync::Arc::new(vec![refreshed]);
+        let stale = tw::Request {
+            serial: 1,
+            folder: state.published_folder_epoch,
+            entry: original.clone(),
+            edge: None,
+            speculative: false,
+            cancel: CancelToken::default(),
+        };
+        assert!(!state.accepts_thumbnail(&stale, original.stamp));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn refresh_reuses_identity_and_invalidates_changes_vanished_files_and_folders() {
         let entry = |path: &str, size, modified| Entry {
+            stamp: None,
             path: path.into(),
             name: path.into(),
             kind: "PNG".into(),
@@ -8130,6 +8641,7 @@ mod tests {
         for e in &original {
             state.cache.insert(Thumbnail {
                 path: e.path.clone(),
+                stamp: e.stamp,
                 size: e.size,
                 modified: e.modified,
                 edge: None,
@@ -8154,6 +8666,7 @@ mod tests {
     fn thumbnail_lru_evicts_capacity_and_pressure_in_touch_order() {
         let mut state = Folder::default();
         let entry = |index: usize| Entry {
+            stamp: None,
             path: format!("{index}.jpg").into(),
             name: format!("{index}.jpg"),
             kind: "JPG".into(),
@@ -8163,6 +8676,7 @@ mod tests {
         };
         let thumb = |index, edge| Thumbnail {
             path: entry(index).path,
+            stamp: None,
             size: 1,
             modified: None,
             edge,
@@ -8398,8 +8912,10 @@ mod tests {
         // UNKNOWN_SIZE thumbnail decoded during readdir-first Partial survives
         // enrichment seamlessly when observed metadata matches the enriched Entry,
         // and still rejects a modified file.
-        let mtime = Some(std::time::UNIX_EPOCH + Duration::from_secs(100));
+        let stamp = FileStamp::read(&std::env::current_exe().unwrap()).unwrap();
+        let (size, mtime) = stamp.size_and_modified();
         let partial_entry = std::sync::Arc::new(Entry {
+            stamp: None,
             path: "a.jpg".into(),
             name: "a.jpg".into(),
             kind: "JPG".into(),
@@ -8408,7 +8924,8 @@ mod tests {
             modified: None,
         });
         let enriched_entry = std::sync::Arc::new(Entry {
-            size: 4096,
+            stamp: Some(stamp),
+            size,
             modified: mtime,
             ..(*partial_entry).clone()
         });
@@ -8430,11 +8947,13 @@ mod tests {
             speculative: false,
             cancel: CancelToken::default(),
         };
-        assert!(state.accepts_thumbnail(&req, Some((4096, mtime))));
-        assert!(!state.accepts_thumbnail(&req, Some((9999, mtime))));
+        assert!(state.accepts_thumbnail(&req, Some(stamp)));
+        state.entries = std::sync::Arc::new(vec![changed_entry.clone()]);
+        assert!(!state.accepts_thumbnail(&req, Some(stamp)));
         state.cache.insert(Thumbnail {
             path: partial_entry.path.clone(),
-            size: 4096,
+            stamp: Some(stamp),
+            size,
             modified: mtime,
             edge: None,
             bytes: 0,
@@ -8449,6 +8968,7 @@ mod tests {
     fn ram_thumbnail_cache_respects_byte_budget_and_scroll_throttle() {
         let mut cache = ThumbnailCache::default();
         let entry = |i: usize| Entry {
+            stamp: None,
             path: format!("{i}.jpg").into(),
             name: format!("{i}.jpg"),
             kind: "JPG".into(),
@@ -8460,6 +8980,7 @@ mod tests {
         for i in 0..5 {
             cache.insert(Thumbnail {
                 path: entry(i).path,
+                stamp: None,
                 size: 1,
                 modified: None,
                 edge: None,

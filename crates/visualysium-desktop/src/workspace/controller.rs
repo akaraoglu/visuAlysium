@@ -34,10 +34,43 @@ fn next_secondary_open(
 }
 
 impl Workspace {
+    pub(super) fn editable_photo_ready(&self) -> bool {
+        self.is_single_view()
+            && !self.replacement_in_progress()
+            && !self.active_move_reserved()
+            && self.provisional.ticket().is_none()
+            && self.tabs.borrow().active().is_some_and(|t| {
+                !t.opening
+                    && t.readonly.is_none()
+                    && !t.saving
+                    && (t.session.is_some()
+                        || t.viewing.as_ref().is_some_and(|v| v.preparing.is_none()))
+            })
+    }
+
     pub(super) fn reason(&self, id: &str) -> Option<String> {
         let a = actions::get(id);
         if let Some(r) = a.unavailable {
             return Some(r.into());
+        }
+        if self.active_move_reserved()
+            && (matches!(id, "save" | "save-as" | "edit-image" | "undo" | "redo")
+                || matches!(a.context, "Tools" | "Layer" | "Adjustments" | "Selection"))
+        {
+            return Some("Wait for the file move to finish.".into());
+        }
+        if id == "copy-active-image" {
+            return self.active_image().err().map(str::to_owned);
+        }
+        if id == "edit-image" {
+            let ready = self.viewer.get() && self.editable_photo_ready();
+            return (!ready).then(|| "Open an editable photograph in Viewer first.".into());
+        }
+        if id == "editor" && !self.has_retained_photo() {
+            return Some("Open a photograph first.".into());
+        }
+        if matches!(id, "browser" | "viewer" | "editor") && self.navigation_busy() {
+            return Some("Wait for the current operation to finish.".into());
         }
         if id == "filmstrip" {
             return self.filmstrip_unavailable().map(str::to_owned);
@@ -91,7 +124,7 @@ impl Workspace {
             return None;
         }
         if self.replacement_origin.borrow().is_some()
-            && matches!(id, "edit-image" | "save" | "save-as" | "export" | "viewer")
+            && matches!(id, "save" | "save-as" | "export" | "viewer")
         {
             return Some("Wait for the photograph to finish opening.".into());
         }
@@ -113,15 +146,7 @@ impl Workspace {
             return (mode != "editor" || !self.viewer.get())
                 .then(|| "Open Image Viewer to keep zoom and pan across photos.".into());
         }
-        if [
-            "viewer",
-            "edit-image",
-            "histogram",
-            "properties",
-            "smoothing",
-        ]
-        .contains(&id)
-        {
+        if ["viewer", "histogram", "properties", "smoothing"].contains(&id) {
             return (mode != "editor").then(|| "Open the image workspace first.".into());
         }
         if a.context == "Tools" {
@@ -168,7 +193,11 @@ impl Workspace {
             return match id {
                 "compare-selected" => {
                     let count = if self.is_browser() {
-                        self.browser.selected_images().len()
+                        let images = self.browser.selected_images().len();
+                        if images != self.browser.selected().len() {
+                            return Some("Only photos can be compared.".into());
+                        }
+                        images
                     } else {
                         self.film_selected_paths().len()
                     };
@@ -411,7 +440,9 @@ impl Workspace {
             return;
         }
         match id {
-            "browser" => self.set_mode("browser"),
+            "browser" => {
+                self.back_to_browser();
+            }
             "editor" => {
                 self.set_mode("editor");
                 self.set_viewer(true);
@@ -429,7 +460,7 @@ impl Workspace {
             "folder-refresh" => self.folder_refresh(),
             "browser-nav" => self.toggle_browser_nav(),
             "open-selected" => self.open_selected(),
-            "compare-selected" => self.compare_selected(),
+            "compare-selected" if self.allow_context_compare() => self.compare_selected(),
             "previous-image" => self.adjacent_image(false),
             "next-image" => self.adjacent_image(true),
             "filmstrip" => {
@@ -464,7 +495,9 @@ impl Workspace {
                 }),
                 false,
             ),
-            "selection-apply" => self.apply_selection_preview(),
+            "selection-apply" => {
+                self.apply_selection_preview();
+            }
             "selection-cancel" => {
                 self.cancel_selection();
             }
@@ -472,6 +505,7 @@ impl Workspace {
                 self.cancel_selection();
                 self.edit_now(|s| s.undo(id == "redo"), true);
             }
+            "copy-active-image" => self.copy_active_image(),
             "search" => self.search_dialog(),
             "help" => self.workflow_help(),
             "about" => self.about_workflow(),
@@ -738,6 +772,10 @@ impl Workspace {
 
     pub(super) fn open_path(self: &Rc<Self>, path: PathBuf) {
         self.browser.close_menus();
+        if self.move_reserved(&path) {
+            self.message("Wait for the file move to finish.");
+            return;
+        }
         if self
             .browser
             .directory_at(&path)
@@ -768,7 +806,7 @@ impl Workspace {
                 || self.replacement_needs_confirmation())
     }
 
-    fn replacement_in_progress(&self) -> bool {
+    pub(super) fn replacement_in_progress(&self) -> bool {
         self.replacement_pending.get() || self.replacement_load.get().is_some()
     }
 
@@ -785,7 +823,7 @@ impl Workspace {
         self.replacement_drafts().into_iter().any(|draft| draft)
     }
 
-    fn replacement_drafts(&self) -> [bool; 4] {
+    fn replacement_drafts(&self) -> [bool; 6] {
         [
             self.tabs
                 .borrow()
@@ -795,10 +833,12 @@ impl Workspace {
             self.has_invalid_photo_input(),
             self.has_geometry_draft(),
             self.local_before.borrow().is_some(),
+            self.selection_draft(),
+            self.pending_numeric.get().is_some(),
         ]
     }
 
-    fn replacement_source(&self) -> Option<ReplacementSource> {
+    pub(super) fn replacement_source(&self) -> Option<ReplacementSource> {
         let drafts = self.replacement_drafts();
         let tabs = self.tabs.borrow();
         let tab = tabs.active()?;
@@ -818,6 +858,18 @@ impl Workspace {
             dirty: tab.dirty(),
             saving: tab.saving,
             drafts,
+            selection_serial: tab.selection_serial,
+            selection_preview: tab.selection_preview.is_some(),
+            polygon: if self.active_tool.get() == "freehand" {
+                self.local
+                    .borrow()
+                    .points
+                    .iter()
+                    .map(|point| point.map(f64::to_bits))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -834,7 +886,7 @@ impl Workspace {
         target: Replacement,
         origin: Option<progressive_canvas::Origin>,
     ) {
-        if self.replacement_load.get().is_some() {
+        if self.replacement_load.get().is_some() || self.block_replacement(&target) {
             return;
         }
         if matches!(target, Replacement::Canvas(..)) {
@@ -851,13 +903,21 @@ impl Workspace {
         self.replacement_notice_generation
             .set(self.notice_generation.get());
         self.replacement_source.replace(self.replacement_source());
-        let preserve_edit = matches!(target, Replacement::Photo(_))
-            && origin.as_ref().map_or_else(
-                || self.active_page() == "editor" && !self.viewer.get(),
-                |o| o.page == "editor" && !o.viewer,
-            );
-        self.replacement_preserve_edit.set(preserve_edit);
-        let viewer_origin = matches!(target, Replacement::Photo(_))
+        let tool = match &target {
+            Replacement::Target(_, tool) => *tool,
+            Replacement::Photo(_)
+                if origin.as_ref().map_or_else(
+                    || self.active_page() == "editor" && !self.viewer.get(),
+                    |o| o.page == "editor" && !o.viewer,
+                ) =>
+            {
+                Some("photography")
+            }
+            _ => None,
+        };
+        self.replacement_tool.set(tool);
+        let preserve_edit = tool.is_some();
+        let viewer_origin = !matches!(target, Replacement::Canvas(..))
             && !preserve_edit
             && origin.as_ref().map_or_else(
                 || self.active_page() == "editor" && self.viewer.get(),
@@ -876,7 +936,7 @@ impl Workspace {
             self.replacement_preserved_view.set(None);
         }
         let (title, path, task) = match target {
-            Replacement::Photo(path) => (
+            Replacement::Photo(path) | Replacement::Target(path, _) => (
                 path.file_name().map_or_else(
                     || "Document".into(),
                     |name| name.to_string_lossy().into_owned(),
@@ -926,6 +986,7 @@ impl Workspace {
             }
             (id, cancel, previous.is_none())
         };
+        self.invalidate_navigation();
         self.replacement_load.set(Some(id));
         self.replacement_edge.set(edge.map(|edge| (id, edge)));
         self.begin_photo_open(id);
@@ -968,7 +1029,7 @@ impl Workspace {
         self.schedule_queued_open();
         self.replacement_edge.set(None);
         self.replacement_preserved_view.set(None);
-        self.replacement_preserve_edit.set(false);
+        self.replacement_tool.set(None);
         self.replacement_source.take();
         self.opening_photo.set(None);
         self.provisional.clear(ticket);
@@ -1040,7 +1101,7 @@ impl Workspace {
         self.replacement_load.set(None);
         self.schedule_queued_open();
         self.replacement_preserved_view.set(None);
-        self.replacement_preserve_edit.set(false);
+        self.replacement_tool.set(None);
         self.replacement_source.take();
         self.opening_photo.set(None);
         if let Some(origin) = origin {
@@ -1085,7 +1146,6 @@ impl Workspace {
         self: &Rc<Self>,
         id: TabId,
         histogram: Option<instruments::ReadoutFrame>,
-        draft_confirmed: bool,
     ) {
         let active = self.tabs.borrow().active;
         let current = self.replacement_source();
@@ -1096,56 +1156,20 @@ impl Workspace {
             *authorized == current
         };
         drop(authorized);
-        if !matches {
+        if !matches || self.transition_blocked() {
             self.reject_replacement(
                 id,
                 "The current image changed while opening. Your work is retained; try opening again.",
             );
-        } else if !draft_confirmed && active != Some(id) && self.replacement_has_draft() {
-            self.confirm_ready_draft_replacement(id, histogram);
         } else {
             self.histogram.borrow_mut().frame = histogram;
             self.accept_replacement(id);
         }
     }
 
-    fn confirm_ready_draft_replacement(
-        self: &Rc<Self>,
-        id: TabId,
-        histogram: Option<instruments::ReadoutFrame>,
-    ) {
-        let dialog = adw::MessageDialog::new(
-            Some(&self.window),
-            Some("Discard the current draft?"),
-            Some(
-                "The next image is ready. Confirm that you want to discard the current draft and switch.",
-            ),
-        );
-        dialog.set_modal(true);
-        dialog.add_responses(&[
-            ("cancel", "Keep working"),
-            ("discard", "Discard and switch"),
-        ]);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
-            let Some(ui) = weak.upgrade() else { return };
-            if ui.replacement_load.get() != Some(id) {
-                return;
-            }
-            if response == "discard" {
-                ui.finish_replacement(id, histogram.clone(), true);
-            } else {
-                ui.reject_replacement(id, "Opening cancelled. The current image is retained.");
-            }
-        });
-        dialog.present();
-    }
-
     fn accept_replacement(self: &Rc<Self>, id: TabId) {
-        let preserve_edit = self.replacement_preserve_edit.replace(false);
+        self.invalidate_navigation();
+        let requested_tool = self.replacement_tool.take();
         let preserved_view = self.replacement_preserved_view.take();
         let mut tabs = self.tabs.borrow_mut();
         if let Some(previous) = tabs.active.filter(|previous| *previous != id) {
@@ -1154,9 +1178,9 @@ impl Workspace {
             self.actual_tabs.borrow_mut().remove(&previous);
         }
         tabs.active = Some(id);
-        let viewer = tabs
-            .active()
-            .is_some_and(|tab| tab.source.is_some() && !(preserve_edit && tab.session.is_some()));
+        let viewer = tabs.active().is_some_and(|tab| {
+            tab.source.is_some() && !(requested_tool.is_some() && tab.session.is_some())
+        });
         let mut needs_view_detail = false;
         if viewer && self.keep_view.get() {
             if let (Some((prev_view, prev_dims)), Some(tab)) = (preserved_view, tabs.active_mut()) {
@@ -1185,6 +1209,7 @@ impl Workspace {
         let reveal = self.opening_photo.get().is_some();
         self.opening_photo.set(None);
         self.cancel_local();
+        self.local.borrow_mut().clear_selection_shape();
         let next_tool = if viewer { "navigate" } else { "photography" };
         if !viewer {
             self.build_tools();
@@ -1243,6 +1268,8 @@ impl Workspace {
         self.update_pointer_coordinates();
         if viewer {
             self.note_viewer_image_committed(id);
+        } else if let Some(tool @ ("crop" | "resize")) = requested_tool {
+            self.select_tool(tool);
         }
     }
 
@@ -1293,6 +1320,10 @@ impl Workspace {
     }
 
     pub(super) fn prepare_view(self: &Rc<Self>, action: PrepareAction) -> bool {
+        if self.active_move_reserved() {
+            self.message("Wait for the file move to finish.");
+            return true;
+        }
         let job = {
             let mut tabs = self.tabs.borrow_mut();
             let Some(tab) = tabs.active_mut() else {
@@ -1342,6 +1373,7 @@ impl Workspace {
     pub(super) fn run_prepared_action(self: &Rc<Self>, id: TabId, action: PrepareAction) {
         match action {
             PrepareAction::Tool(tool) => self.select_tool(tool),
+            PrepareAction::Orientation(kind) => self.quick_orientation(kind),
             PrepareAction::Save(save_as) => self.save_tab(id, save_as),
             PrepareAction::Export => self.export_dialog(),
         }
@@ -1919,6 +1951,8 @@ impl Workspace {
                     result,
                 } => {
                     t.saving = false;
+                    t.saving_path = None;
+                    t.previous_project_path = None;
                     if let Some(s) = t.session.as_mut() {
                         s.saves = coordinator;
                         match result {
@@ -1992,7 +2026,7 @@ impl Workspace {
                 self.request_document_render(done.tab, false);
                 return;
             }
-            self.finish_replacement(done.tab, staged_histogram, false);
+            self.finish_replacement(done.tab, staged_histogram);
             return;
         }
         if opened || first_render {
@@ -2016,6 +2050,7 @@ impl Workspace {
             }
         }
         if closed {
+            self.invalidate_navigation();
             self.worker.borrow_mut().cancel_tab(done.tab);
             self.tabs.borrow_mut().remove(done.tab);
         }
@@ -2110,6 +2145,7 @@ impl Workspace {
             t.selection_cancel.cancel();
             t.selection_preview = None;
             t.selection_pending = false;
+            t.selection_apply_pending = false;
             t.render_cancel.cancel();
             t.job_cancel.cancel();
             if let Some(view) = t.viewing.as_mut() {

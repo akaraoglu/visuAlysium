@@ -257,6 +257,12 @@ fn shared_factor(scales: impl Iterator<Item = f64>, requested: f64) -> f64 {
     }
     requested.clamp(low, high)
 }
+// Once a secondary drag crosses the threshold, returning to its origin
+// must not turn the release into a context click.
+fn pending_pane_click(pending: bool, x: f64, y: f64, threshold: i32) -> bool {
+    pending && x.abs().max(y.abs()) < f64::from(threshold)
+}
+
 struct Drag {
     last: [f64; 2],
     single: bool,
@@ -420,11 +426,6 @@ pub(super) fn action_spacer() -> gtk::Box {
     gtk::Box::builder().hexpand(true).build()
 }
 
-#[cfg(test)]
-fn show_back_caption(strip: i32, caption: i32, link: i32) -> bool {
-    strip >= caption + link + 3 * 32 + 8
-}
-
 fn overlay_direction_icon(right_to_left: bool) -> gtk::DrawingArea {
     let icon = gtk::DrawingArea::builder()
         .content_width(28)
@@ -574,11 +575,9 @@ pub(super) struct Comparison {
     pub panes: [Pane; 4],
     grid: gtk::Grid,
     pub topbar: gtk::Box,
-    pub back: gtk::Button,
-    pub back_label: gtk::Label,
     targets: gtk::Box,
     hud: gtk::Box,
-    linked: gtk::ToggleButton,
+    pub(super) linked: gtk::ToggleButton,
     pub names: gtk::ToggleButton,
     pub smoothing: gtk::ToggleButton,
     pub details: gtk::ToggleButton,
@@ -589,8 +588,8 @@ pub(super) struct Comparison {
     quick_overlay: Cell<bool>,
     quick_overlay_saved: Cell<Option<(bool, bool)>>,
     quick_overlay_release_source: RefCell<Option<glib::SourceId>>,
-    overlay: gtk::ToggleButton,
-    overlay_reverse: gtk::ToggleButton,
+    pub(super) overlay: gtk::ToggleButton,
+    pub(super) overlay_reverse: gtk::ToggleButton,
     overlay_divider: gtk::Separator,
     overlay_group: gtk::Box,
     opacity_menu: gtk::MenuButton,
@@ -609,7 +608,18 @@ impl Comparison {
         self.overlay.is_active() || self.overlay_reverse.is_active()
     }
 
-    fn overlay_ready(&self) -> bool {
+    pub(super) fn occupied(&self) -> usize {
+        self.panes[..self.count.get()]
+            .iter()
+            .filter(|pane| pane.state.borrow().path.is_some())
+            .count()
+    }
+
+    pub(super) fn rtl(&self) -> bool {
+        self.grid.direction() == gtk::TextDirection::Rtl
+    }
+
+    pub(super) fn overlay_ready(&self) -> bool {
         self.panes[..2].iter().all(|pane| {
             let state = pane.state.borrow();
             state.path.is_some()
@@ -624,15 +634,6 @@ impl Comparison {
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let back = gtk::Button::new();
-        let back_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        back_content.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
-        let back_label = gtk::Label::new(Some("Back to Browser"));
-        back_content.append(&back_label);
-        back.set_child(Some(&back_content));
-        back.update_property(&[gtk::accessible::Property::Label("Back to Browser")]);
-        set_deferred_tooltip(&back, "Back to Browser");
-        back.set_widget_name("comparison-return");
         tools.append(&action_spacer());
         let linked = gtk::ToggleButton::with_label("Link views");
         linked.add_css_class("flat");
@@ -915,8 +916,6 @@ impl Comparison {
             panes,
             grid,
             topbar,
-            back,
-            back_label,
             targets,
             hud: shelf,
             linked,
@@ -1040,22 +1039,37 @@ impl Workspace {
             pane.canvas.add_controller(click.clone());
             let drag = gtk::GestureDrag::new();
             drag.set_button(0);
+            let pending = Rc::new(Cell::new(None));
+            let begin = pending.clone();
+            let cancel = pending.clone();
+            pane.canvas.connect_unmap(move |_| cancel.set(None));
+            let cancel = pending.clone();
+            self.window.connect_is_active_notify(move |window| {
+                if !window.is_active() {
+                    cancel.set(None);
+                }
+            });
             let weak = Rc::downgrade(self);
-            drag.connect_drag_begin(move |g, _, _| {
+            drag.connect_drag_begin(move |g, x, y| {
                 if let Some(ui) = weak.upgrade() {
+                    begin.set((g.current_button() == 3).then_some((x, y)));
                     if ![1, 3].contains(&g.current_button()) {
                         g.set_state(gtk::EventSequenceState::Denied);
                         return;
                     }
-                    ui.comparison.active.set(side);
-                    ui.comparison.panes[side].canvas.grab_focus();
-                    if !ui.comparison_geometry(side).is_some_and(|geometry| {
-                        ui.comparison.panes[side].state.borrow().view.can_pan(
-                            geometry.image,
-                            geometry.viewport,
-                            geometry.gtk,
-                        )
-                    }) {
+                    if begin.get().is_none() {
+                        ui.comparison.active.set(side);
+                        ui.comparison.panes[side].canvas.grab_focus();
+                    }
+                    if begin.get().is_none()
+                        && !ui.comparison_geometry(side).is_some_and(|geometry| {
+                            ui.comparison.panes[side].state.borrow().view.can_pan(
+                                geometry.image,
+                                geometry.viewport,
+                                geometry.gtk,
+                            )
+                        })
+                    {
                         g.set_state(gtk::EventSequenceState::Denied);
                         return;
                     }
@@ -1081,9 +1095,19 @@ impl Workspace {
             });
             let weak = Rc::downgrade(self);
             let click_for_drag = click.downgrade();
+            let motion = pending.clone();
             drag.connect_drag_update(move |g, x, y| {
                 if let Some(ui) = weak.upgrade() {
                     let canvas = &ui.comparison.panes[side].canvas;
+                    if pending_pane_click(
+                        motion.get().is_some(),
+                        x,
+                        y,
+                        canvas.settings().gtk_dnd_drag_threshold(),
+                    ) {
+                        return;
+                    }
+                    motion.set(None);
                     if canvas.drag_check_threshold(0, 0, x as i32, y as i32) {
                         if let Some(click) = click_for_drag.upgrade() {
                             click.reset();
@@ -1111,13 +1135,38 @@ impl Workspace {
                 }
             });
             let weak = Rc::downgrade(self);
-            drag.connect_drag_end(move |_, _, _| {
+            let release = pending.clone();
+            drag.connect_drag_end(move |gesture, x, y| {
                 if let Some(ui) = weak.upgrade() {
+                    let start = release
+                        .take()
+                        .filter(|_| ui.comparison.drag.borrow().is_some());
                     ui.comparison_reset_drag();
+                    if let Some((sx, sy)) = start {
+                        let canvas = &ui.comparison.panes[side].canvas;
+                        if pending_pane_click(
+                            true,
+                            x,
+                            y,
+                            canvas.settings().gtk_dnd_drag_threshold(),
+                        ) {
+                            if context_menu::secondary_release(gesture)
+                                && canvas.is_mapped()
+                                && canvas.contains(sx + x, sy + y)
+                                && ui.window.is_active()
+                            {
+                                ui.show_pane_menu(side, Some((sx + x, sy + y)));
+                            }
+                        } else {
+                            // A coalesced release can be the first event over the threshold.
+                            ui.comparison_change(side, Change::Pan([x, y]), true);
+                        }
+                    }
                 }
             });
             let weak = Rc::downgrade(self);
             drag.connect_cancel(move |_, _| {
+                pending.set(None);
                 if let Some(ui) = weak.upgrade() {
                     ui.comparison_reset_drag();
                 }
@@ -1233,12 +1282,6 @@ impl Workspace {
             pane.canvas.add_controller(drop);
         }
         // Buttons keep the remembered pane even while a native field owns focus.
-        let weak = Rc::downgrade(self);
-        self.comparison.back.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_mode("browser");
-            }
-        });
         for container in [&self.comparison.targets, &self.comparison.hud] {
             let mut child = container.first_child();
             while let Some(widget) = child {
@@ -1370,6 +1413,29 @@ impl Workspace {
             .collect()
     }
 
+    pub(super) fn pane_image(
+        &self,
+        side: usize,
+    ) -> Option<(PathBuf, Option<DocumentSnapshot>, Option<FileStamp>)> {
+        let state = self.comparison.panes.get(side)?.state.borrow();
+        if side >= self.comparison.count.get()
+            || state.opening
+            || state.showing_previous_choice
+            || state.texture.is_none()
+        {
+            return None;
+        }
+        Some((
+            state.path.clone()?,
+            state.snapshot.clone(),
+            state.opened_file,
+        ))
+    }
+
+    pub(super) fn pane_path(&self, side: usize) -> Option<PathBuf> {
+        self.comparison.panes.get(side)?.state.borrow().path.clone()
+    }
+
     pub(super) fn comparison_active_path(&self) -> Option<PathBuf> {
         let active = self.comparison.active.get().min(3);
         self.comparison.panes[active]
@@ -1381,6 +1447,9 @@ impl Workspace {
     }
 
     pub(super) fn compare_paths(self: &Rc<Self>, paths: Vec<PathBuf>, origin: &'static str) {
+        if paths.iter().any(|path| self.move_reserved(path)) || self.transition_blocked() {
+            return;
+        }
         if !(2..=4).contains(&paths.len()) {
             self.message("Select 2–4 files to compare. More than four are never truncated.");
             return;
@@ -1407,9 +1476,9 @@ impl Workspace {
         } else {
             self.reset_comparison_overlay();
             self.reset_notice();
-            if self.comparison.active.get() >= paths.len() {
-                self.comparison.active.set(0);
-            }
+            self.comparison
+                .active
+                .set(self.comparison.active.get().min(paths.len() - 1));
         }
         self.comparison.count.set(paths.len());
         for side in 0..4 {
@@ -1425,11 +1494,20 @@ impl Workspace {
         }
         self.sync_comparison();
         self.sync_filmstrip();
+        if already_comparing {
+            self.comparison.panes[self.comparison.active.get()]
+                .canvas
+                .grab_focus();
+        }
     }
 
     pub(super) fn compare_selected(self: &Rc<Self>) {
         if self.is_browser() {
             let paths = self.browser.selected_images();
+            if paths.len() != self.browser.selected().len() {
+                self.message("Only photos can be compared.");
+                return;
+            }
             self.compare_paths(paths, "browser");
             return;
         }
@@ -1455,6 +1533,9 @@ impl Workspace {
         self.compare_paths(paths, origin);
     }
     fn choose_comparison(self: &Rc<Self>, side: usize, path: PathBuf) {
+        if self.move_reserved(&path) {
+            return;
+        }
         self.reset_comparison_overlay();
         self.worker.borrow_mut().cancel_tab(IDS[side]);
         self.comparison
@@ -1988,7 +2069,9 @@ impl Workspace {
             self.reset_comparison_overlay();
         }
         comparison.overlay_group.set_visible(has_pair);
-        comparison.overlay_group.set_sensitive(has_pair);
+        comparison
+            .overlay_group
+            .set_sensitive(has_pair && comparison.overlay_ready());
         comparison.overlay_divider.set_visible(has_pair);
         for (i, pane) in comparison.panes.iter().enumerate() {
             let state = pane.state.borrow();
@@ -2178,6 +2261,7 @@ impl Workspace {
         if self.is_compare() {
             for (id, action) in self.actions.borrow().iter() {
                 match id.as_str() {
+                    "copy-active-image" => action.set_enabled(self.active_image().is_ok()),
                     "properties" => action.set_state(&comparison.details.is_active().to_variant()),
                     "histogram" => action.set_state(&comparison.histogram.is_active().to_variant()),
                     "smoothing" => action.set_state(&comparison.smoothing.is_active().to_variant()),
@@ -2197,7 +2281,7 @@ impl Workspace {
         comparison.opacity.set_sensitive(overlay_ready);
         comparison.opacity_menu.set_sensitive(overlay_ready);
         if overlay_ready {
-            let rtl = comparison.grid.direction() == gtk::TextDirection::Rtl;
+            let rtl = comparison.rtl();
             let (destination, source) =
                 overlay_pair(0, 1, rtl != comparison.overlay_reverse.is_active());
             let source = comparison.panes[source].state.borrow();
@@ -2223,6 +2307,8 @@ impl Workspace {
             }
         }
         if self.is_compare() {
+            self.sync_header();
+            self.sync_target_actions();
             self.set_status_text(&self.comparison_status(), None);
             self.schedule_comparison_readouts();
         }
@@ -2619,9 +2705,6 @@ impl Workspace {
         self.comparison_reset_interaction();
         self.comparison.fullscreen.set(enabled);
         self.header.set_visible(!enabled);
-        if let Some(host) = self.header.parent() {
-            host.set_visible(!enabled);
-        }
         self.action_bar.set_visible(!enabled && self.is_compare());
         if enabled {
             self.window.fullscreen();
@@ -2750,6 +2833,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn right_click_never_pans_or_rearms_after_crossing_threshold() {
+        let pending = pending_pane_click(true, -7., 7., 8);
+        assert!(pending);
+        let dragging = pending_pane_click(pending, 0., -8., 8);
+        assert!(!dragging);
+        assert!(!pending_pane_click(dragging, 0., 0., 8));
+        assert!(!pending_pane_click(true, 9., 0., 8));
+        assert!(pane_only(true, false, true));
+    }
+
+    #[test]
     fn delayed_readouts_survive_view_cancellation_but_not_source_switch() {
         let mut pane = PaneState::default();
         pane.restart_render();
@@ -2790,12 +2884,6 @@ mod tests {
         assert!(!row_overflows(1061., 1061.5, 1061, 0));
     }
 
-    #[test]
-    fn back_caption_yields_space_for_link_and_both_chevrons() {
-        assert!(show_back_caption(284, 108, 72));
-        assert!(!show_back_caption(283, 108, 72));
-        assert!(!show_back_caption(284, 160, 72));
-    }
     #[test]
     fn replacement_cancel_and_every_frame_stamp_reject_stale_pixels() {
         let session = editor::blank(12, 8).unwrap();

@@ -136,10 +136,54 @@ fn transform_changed(delta: Homography) -> bool {
     delta != Homography::default()
 }
 
+fn apply_canvas_orientation(session: &mut editor::Session, kind: u8) -> Result<(), CoreError> {
+    session.cancel()?;
+    let geometry = match kind {
+        0 => CanvasEdit::Rotate { quarter_turns: 3 },
+        1 => CanvasEdit::Rotate { quarter_turns: 1 },
+        _ => CanvasEdit::flip(session.document.snapshot().state.canvas(), kind == 2)?,
+    };
+    session.apply_canvas(geometry)
+}
+
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn quick_orientation_is_one_reversible_edit_on_an_import() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/images/ramp16.tiff");
+        for kind in 0..4 {
+            let Opened::Editable(mut session) =
+                crate::worker::open(&path, &CancelToken::default()).unwrap()
+            else {
+                panic!("expected editable fixture");
+            };
+            let original = session.snapshot();
+            let size = original.state.canvas();
+            let cursor = session.document.capture_project().unwrap().cursor();
+            apply_canvas_orientation(&mut session, kind).unwrap();
+            assert_eq!(
+                session.document.capture_project().unwrap().cursor(),
+                cursor + 1
+            );
+            let edited = session.snapshot();
+            let result = edited.state.canvas();
+            assert_eq!(
+                (result.width, result.height),
+                if kind < 2 {
+                    (size.height, size.width)
+                } else {
+                    (size.width, size.height)
+                }
+            );
+            assert_ne!(edited.state_id, original.state_id);
+            session.undo(false).unwrap();
+            assert_eq!(session.snapshot().state_id, original.state_id);
+        }
+    }
+
     #[test]
     fn affine_inputs_compose_about_the_canvas_center_and_detect_changes() {
         let size = [40, 20];
@@ -649,15 +693,16 @@ impl Workspace {
         fit_inspector_controls(self.tool_pages.upcast_ref());
     }
     pub(super) fn select_tool(self: &Rc<Self>, id: &str) {
-        if !self.finish_input() {
-            return;
-        }
         let open_curves = id == "curves";
         let tool = if open_curves { "photography" } else { id };
         let Some(&(id, _, _)) = TOOLS.iter().find(|(id, _, _)| *id == tool) else {
             return;
         };
-        if self.prepare_view(PrepareAction::Tool(if open_curves { "curves" } else { id })) {
+        let destination = if open_curves { "curves" } else { id };
+        if self.guard_edit_transition(destination)
+            || !self.finish_input()
+            || self.prepare_view(PrepareAction::Tool(destination))
+        {
             return;
         }
         if self.viewer.get() {
@@ -1008,16 +1053,7 @@ impl Workspace {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.geometry_edit("rotate", move |s| {
-                        s.cancel()?;
-                        let current = s.document.snapshot().state.canvas().clone();
-                        let geometry = match kind {
-                            0 => CanvasEdit::Rotate { quarter_turns: 3 },
-                            1 => CanvasEdit::Rotate { quarter_turns: 1 },
-                            _ => CanvasEdit::flip(&current, kind == 2)?,
-                        };
-                        s.apply_canvas(geometry)
-                    });
+                    ui.apply_orientation(kind);
                 }
             });
         }
@@ -1990,6 +2026,28 @@ impl Workspace {
         }
         fields.iter().all(|spin| !spin.has_css_class("error"))
     }
+    pub(super) fn quick_orientation(self: &Rc<Self>, kind: u8) {
+        if !self.viewer.get()
+            && (self.replacement_has_draft()
+                || self.pending_numeric.get().is_some()
+                || self.selection_draft())
+        {
+            self.message("Finish the current edit before changing orientation.");
+            return;
+        }
+        if self.prepare_view(PrepareAction::Orientation(kind)) {
+            return;
+        }
+        self.select_tool("rotate");
+        if !self.viewer.get() && self.active_tool.get() == "rotate" {
+            self.apply_orientation(kind);
+        }
+    }
+
+    fn apply_orientation(self: &Rc<Self>, kind: u8) {
+        self.geometry_edit("rotate", move |s| apply_canvas_orientation(s, kind));
+    }
+
     fn geometry_edit(
         self: &Rc<Self>,
         id: &'static str,
@@ -2199,29 +2257,33 @@ impl Workspace {
                 }))
     }
 
-    pub(super) fn apply_geometry_for_replacement(&self) -> bool {
+    pub(super) fn geometry_apply_button(&self) -> Option<gtk::Button> {
         let tool = self.active_tool.get();
         let label = match tool {
             "crop" => "Apply crop",
             "rotate" => "Apply straighten",
             "resize" => "Apply resize",
             "transform" => "Apply transform",
-            _ => return false,
+            _ => return None,
         };
         if !matches!(self.geometry_changed(tool), Ok(true)) {
-            return false;
+            return None;
         }
-        if let Some(button) = self
-            .geometry_buttons
+        self.geometry_buttons
             .borrow()
             .iter()
-            .find(|button| button.label().as_deref() == Some(label) && button.is_sensitive())
+            .find(|button| button.label().as_deref() == Some(label) && button.get_sensitive())
             .cloned()
-        {
-            button.emit_clicked();
-            return true;
-        }
-        false
+    }
+
+    pub(super) fn apply_geometry_for_replacement(&self) -> bool {
+        let (Some(button), Some(before)) = (self.geometry_apply_button(), self.geometry_binding())
+        else {
+            return false;
+        };
+        button.emit_clicked();
+        self.geometry_binding()
+            .is_some_and(|after| after.tab == before.tab && after.revision != before.revision)
     }
 
     pub(super) fn transform_delta(&self, size: [u32; 2]) -> Result<Homography, CoreError> {

@@ -4,7 +4,7 @@
   color: @v_ink;
 }
 
-/* 1. Compact 40px Main Header Bar & Recessed Mode Switcher */
+/* 1. Workspace header */
 .workspace-header { min-height: 0; padding: 0; box-shadow: inset 0 -1px @v_line; }
 .workspace-header > windowhandle > box { min-height: 40px; padding: 0 10px; }
 .workspace-header button { min-height: 28px; min-width: 28px; padding: 0 8px; border-radius: 6px; }
@@ -14,29 +14,6 @@
 .tool-options button,
 .browser-location button,
 .selection-bar button:not(.suggested-action) { background: transparent; box-shadow: none; }
-.workspace-modes {
-  background: @v_stage;
-  border: 1px solid @v_line;
-  border-radius: 7px;
-  padding: 2px;
-}
-.workspace-modes button {
-  min-width: 60px;
-  min-height: 24px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 5px;
-  font-size: 12.5px;
-  font-weight: 500;
-}
-.workspace-modes button:not(.active) { color: @v_quiet; }
-.workspace-modes button.active {
-  background: @v_selected;
-  color: @v_selected_ink;
-  font-weight: 600;
-  box-shadow: inset 0 0 0 1px @v_selected_rule;
-}
-
 /* 2. Compact 44px Edit Tool Rail */
 .tool-rail { min-width: 44px; padding: 6px 0; box-shadow: inset -1px 0 @v_line; }
 .tool-rail:dir(rtl) { box-shadow: inset 1px 0 @v_line; }
@@ -691,8 +668,7 @@ scale.thumb-zoom-scale slider {
 .editor.theme-gray:not(.high-contrast) .workspace-welcome .recent-parent {
   color: #E0E3E6;
 }
-.editor.theme-gray:not(.high-contrast) .workspace-welcome button:not(:disabled):active,
-.editor.theme-gray:not(.high-contrast) .workspace-header .workspace-modes button.active {
+.editor.theme-gray:not(.high-contrast) .workspace-welcome button:not(:disabled):active {
   color: #FFFFFF;
 }
 .editor.theme-light:not(.high-contrast) .workspace-welcome .welcome-drop-cue,
@@ -716,7 +692,7 @@ scale.thumb-zoom-scale slider {
 .numeric { font-feature-settings: "tnum"; }
 .heading { font-size: 1.05em; font-weight: 600; }
 
-/* 11. Unified Secondary Action Bar (34px) & Bar Toggles */
+/* 11. Unified Secondary Action Bar (38px) & Bar Toggles */
 .workspace-header, .tool-options, .tool-rail, .status-bar,
 .inspector, .browser-location,
 .browser-navigation, .browser-preview, .selection-bar {
@@ -728,7 +704,7 @@ scale.thumb-zoom-scale slider {
   padding: 3px 8px;
   background: @v_dock;
   color: @v_dock_ink;
-  border-bottom: 1px solid @v_line;
+  box-shadow: inset 0 -1px @v_line;
 }
 .secondary-action-bar separator, .comparison-hud separator {
   min-width: 1px;
@@ -747,7 +723,6 @@ scale.thumb-zoom-scale slider {
   font-size: 12.5px;
 }
 .secondary-action-bar > button { padding: 0; }
-.secondary-action-bar #comparison-return { padding: 0 6px; }
 .secondary-action-bar #comparison-settings > button { padding: 0 4px; }
 .secondary-action-bar .comparison-overlay-directions {
   border-radius: 6px;
@@ -805,7 +780,6 @@ scale.thumb-zoom-scale slider {
   color: @v_selected_ink;
   box-shadow: inset 0 -2px @v_selected_rule;
 }
-.editor #comparison-return.compact-toggle,
 .editor #comparison-filenames.compact-toggle {
   padding: 0 6px;
 }
@@ -1103,7 +1077,7 @@ scale.thumb-zoom-scale slider {
 
 /* Single 38px Native-Explorer Browse Header */
 .browser-location {
-  min-height: 38px;
+  min-height: 30px;
   padding: 4px 10px;
   background: @v_dock;
   box-shadow: inset 0 -1px @v_line;
@@ -1260,6 +1234,8 @@ button.view-sort-row:checked {
 }
 
 #browser-search {
+  padding: 0 8px;
+  border: 0;
   min-width: 148px;
   min-height: 30px;
   border-radius: 7px;
@@ -1411,6 +1387,10 @@ button.view-sort-row:checked {
   background: @v_selected;
   box-shadow: 0 2px 8px @v_lift;
 }
+.film-tile.context-focus {
+  outline: 2px solid @v_selected_rule;
+  outline-offset: -2px;
+}
 .film-compare-badge {
   min-width: 18px;
   min-height: 18px;
@@ -1459,7 +1439,6 @@ button.view-sort-row:checked {
 .editor button:focus-visible { outline: 2px solid @v_focus; outline-offset: -2px; }
 .editor .workspace-welcome button.suggested-action:focus-visible { outline-color: @v_primary_ink; }
 .editor .tool-rail button.selected-action:focus-visible,
-.editor .workspace-modes button.active:focus-visible,
 .editor .inspector-tabs button:checked:focus-visible,
 #browser-folder-tree > row:selected:focus-visible,
 .browser-rows > row:selected:focus-visible,
@@ -1518,7 +1497,7 @@ button.view-sort-row:checked {
   outline-offset: -2px;
 }
 .editor.high-contrast .workspace-header button.header-control:disabled { opacity: 0.72; }
-.editor.high-contrast .secondary-action-bar { border-color: @v_dock_ink; }
+.editor.high-contrast .secondary-action-bar { box-shadow: inset 0 -1px @v_dock_ink; }
 .editor.high-contrast .secondary-action-bar separator { background: @v_dock_ink; }
 .editor.high-contrast .comparison-hud {
   background: @v_dock;
@@ -1760,15 +1739,6 @@ button.view-sort-row:checked {
   background: @headerbar_bg_color;
   color: @headerbar_fg_color;
   box-shadow: inset 0 -1px @borders;
-}
-.editor.theme-system:not(.high-contrast) .workspace-modes {
-  background: alpha(@window_fg_color, 0.06);
-  border-color: transparent;
-}
-.editor.theme-system:not(.high-contrast) .workspace-modes button.active {
-  background: @card_bg_color;
-  color: @window_fg_color;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 0 1px alpha(@window_fg_color, 0.10);
 }
 .editor.theme-system:not(.high-contrast) .status-bar {
   background: @window_bg_color;

@@ -264,12 +264,12 @@ pub(crate) fn flush_writes() {
 }
 
 impl Cache {
-    pub fn new(canonical: &Path) -> Option<Self> {
-        Some(Self::at(root_path()?, canonical))
+    pub fn new(canonical: &Path, source: crate::worker::viewing::FileStamp) -> Option<Self> {
+        Some(Self::at(root_path()?, &source.thumbnail_key(canonical)))
     }
 
-    fn at(root: PathBuf, canonical: &Path) -> Self {
-        let digest = cache_path_digest(canonical.as_os_str().as_encoded_bytes());
+    fn at(root: PathBuf, key: &[u8]) -> Self {
+        let digest = cache_path_digest(key);
         let name = digest
             .iter()
             .fold(String::with_capacity(68), |mut hex, byte| {
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn golden_v1_round_trip_rejects_wrong_stamp_edge_version_and_corruption() {
         let root = TestRoot::new();
-        let cache = Cache::at(root.0.clone(), Path::new("/p"));
+        let cache = Cache::at(root.0.clone(), b"/p");
         let limits = ResourceLimits::default();
         let cancel = CancelToken::default();
         let stamp = Stamp {
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn reader_sees_old_record_until_atomic_commit_and_cancel_keeps_it() {
         let root = TestRoot::new();
-        let cache = Cache::at(root.0.clone(), Path::new("/p"));
+        let cache = Cache::at(root.0.clone(), b"/p");
         let limits = ResourceLimits::default();
         let cancel = CancelToken::default();
         let stamp = Stamp {
@@ -944,8 +944,8 @@ mod tests {
             modified: 42,
             size: 128,
         };
-        let cache_a = Cache::at(root_a.0.clone(), Path::new("/same/photo.jpg"));
-        let cache_b = Cache::at(root_b.0.clone(), Path::new("/same/photo.jpg"));
+        let cache_a = Cache::at(root_a.0.clone(), b"/same/photo.jpg");
+        let cache_b = Cache::at(root_b.0.clone(), b"/same/photo.jpg");
         cache_a.write(
             stamp,
             2,
