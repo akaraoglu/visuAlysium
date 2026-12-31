@@ -1,6 +1,6 @@
 # Locked Cargo license inventory
 
-Generated from `cargo metadata --locked --offline --filter-platform x86_64-unknown-linux-gnu` for Visualysium v0.3.0.
+Generated from `cargo metadata --locked --offline --filter-platform x86_64-unknown-linux-gnu` for Visualysium v0.4.0.
 Records declared crate licenses for the locked Linux dependency graph.
 
 | Package | Version | Declared license |
